@@ -1,0 +1,893 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  VERSION,
+  ModelRuntime,
+  SettingsManager,
+  SessionManager,
+  DefaultResourceLoader,
+  createAgentSession,
+} from "@earendil-works/pi-coding-agent";
+
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const SUPPORTED_APIS = [
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+  "google-generative-ai",
+];
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function readJsonFile(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(filePath, obj, mode = 0o600) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { encoding: "utf8", mode });
+  fs.renameSync(tmp, filePath);
+}
+
+function ensureAgentDir(agentDir) {
+  if (typeof agentDir !== "string" || !agentDir.trim()) {
+    throw new Error("Missing agent_dir");
+  }
+  const resolved = path.resolve(agentDir);
+  fs.mkdirSync(resolved, { recursive: true });
+  return resolved;
+}
+
+function sanitizeCustomProviderForView(id, cfg) {
+  if (!cfg || typeof cfg !== "object") return null;
+  const models = Array.isArray(cfg.models)
+    ? cfg.models
+        .filter((m) => m && typeof m === "object" && typeof m.id === "string")
+        .map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          api: m.api || null,
+          baseUrl: m.baseUrl || null,
+          reasoning: Boolean(m.reasoning),
+          contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : 128000,
+          maxTokens: typeof m.maxTokens === "number" ? m.maxTokens : 16384,
+        }))
+    : [];
+  return {
+    id,
+    name: cfg.name || id,
+    baseUrl: cfg.baseUrl || "",
+    api: cfg.api || "openai-completions",
+    authHeader: Boolean(cfg.authHeader),
+    hasApiKey: Boolean(cfg.apiKey),
+    models,
+  };
+}
+
+async function buildCatalog(agentDir) {
+  const authPath = path.join(agentDir, "auth.json");
+  const modelsPath = path.join(agentDir, "models.json");
+  const settingsManager = SettingsManager.create(agentDir, agentDir);
+  const modelRuntime = await ModelRuntime.create({
+    authPath,
+    modelsPath,
+    allowModelNetwork: false,
+  });
+
+  const rawAuth = readJsonFile(authPath, {});
+  const rawModels = readJsonFile(modelsPath, {});
+  const rawProviders =
+    rawModels && typeof rawModels.providers === "object" && rawModels.providers
+      ? rawModels.providers
+      : {};
+
+  const providers = [];
+  const configuredProviders = [];
+
+  for (const prov of modelRuntime.getProviders()) {
+    const pid = prov.id;
+    const status = modelRuntime.getProviderAuthStatus(pid) || {};
+    const hasStoredKey = Boolean(rawAuth[pid] && rawAuth[pid].key);
+    const customCfg = rawProviders[pid] || null;
+    const configured = Boolean(
+      modelRuntime.hasConfiguredAuth(pid) ||
+        status.configured ||
+        hasStoredKey ||
+        (customCfg && customCfg.apiKey)
+    );
+    if (configured) {
+      configuredProviders.push(pid);
+    }
+    const models = modelRuntime.getModels(pid).map((m) => ({
+      id: m.id,
+      name: m.name || m.id,
+      api: m.api || null,
+      reasoning: Boolean(m.reasoning),
+      context_window: typeof m.contextWindow === "number" ? m.contextWindow : null,
+      max_tokens: typeof m.maxTokens === "number" ? m.maxTokens : null,
+    }));
+
+    providers.push({
+      id: pid,
+      name: prov.name || (customCfg && customCfg.name) || pid,
+      configured,
+      has_stored_key: hasStoredKey || Boolean(customCfg && customCfg.apiKey),
+      is_custom: Boolean(customCfg && customCfg.baseUrl && customCfg.models),
+      base_url: (customCfg && customCfg.baseUrl) || "",
+      api: (customCfg && customCfg.api) || (models[0] && models[0].api) || "",
+      models,
+    });
+  }
+
+  // Sort configured providers first, then alphabetical
+  providers.sort((a, b) => {
+    if (a.configured !== b.configured) return a.configured ? -1 : 1;
+    return a.id.localeCompare(b.id);
+  });
+
+  const customProvidersView = {};
+  for (const [pid, cfg] of Object.entries(rawProviders)) {
+    const clean = sanitizeCustomProviderForView(pid, cfg);
+    if (clean) customProvidersView[pid] = clean;
+  }
+
+  return {
+    ok: true,
+    sdk_version: VERSION,
+    settings: {
+      defaultProvider: settingsManager.getDefaultProvider() || null,
+      defaultModel: settingsManager.getDefaultModel() || null,
+      defaultThinkingLevel: settingsManager.getDefaultThinkingLevel() || "medium",
+    },
+    thinking_levels: THINKING_LEVELS,
+    apis: SUPPORTED_APIS,
+    configured_providers: configuredProviders.sort(),
+    providers,
+    custom_providers: customProvidersView,
+    models_error: modelRuntime.getError() || null,
+  };
+}
+
+async function handleStatus(req) {
+  const agentDir = ensureAgentDir(req.agent_dir);
+  const cat = await buildCatalog(agentDir);
+  return {
+    ok: true,
+    available: true,
+    sdk_version: cat.sdk_version,
+    agent_dir: agentDir,
+    default_provider: cat.settings.defaultProvider,
+    default_model: cat.settings.defaultModel,
+    thinking_level: cat.settings.defaultThinkingLevel,
+    configured_providers: cat.configured_providers,
+    providers_count: cat.providers.length,
+    models_error: cat.models_error,
+  };
+}
+
+async function handleConfigure(req) {
+  const agentDir = ensureAgentDir(req.agent_dir);
+  const authPath = path.join(agentDir, "auth.json");
+  const modelsPath = path.join(agentDir, "models.json");
+
+  // 1. Update auth.json if provider_auth provided
+  if (req.provider_auth && typeof req.provider_auth === "object") {
+    const pid = String(req.provider_auth.provider || "").trim();
+    if (!pid || !SAFE_ID_RE.test(pid)) {
+      return { ok: false, code: "invalid_provider", error: "无效的模型提供商 ID。" };
+    }
+    const rawAuth = readJsonFile(authPath, {});
+    const apiKey = req.provider_auth.api_key;
+    if (apiKey === null || apiKey === "") {
+      delete rawAuth[pid];
+    } else if (typeof apiKey === "string") {
+      rawAuth[pid] = { type: "api_key", key: apiKey.trim() };
+    }
+    writeJsonAtomic(authPath, rawAuth, 0o600);
+  }
+
+  // 2. Update models.json if custom_provider or delete_custom_provider provided
+  if (typeof req.delete_custom_provider === "string" && req.delete_custom_provider.trim()) {
+    const delId = req.delete_custom_provider.trim();
+    const rawModels = readJsonFile(modelsPath, { providers: {} });
+    if (rawModels.providers && typeof rawModels.providers === "object") {
+      delete rawModels.providers[delId];
+    }
+    writeJsonAtomic(modelsPath, rawModels, 0o600);
+  }
+
+  if (req.custom_provider && typeof req.custom_provider === "object") {
+    const cp = req.custom_provider;
+    const pid = String(cp.id || "").trim();
+    if (!pid || !SAFE_ID_RE.test(pid)) {
+      return { ok: false, code: "invalid_provider", error: "自定义提供商 ID 仅支持字母、数字、点、连字符和下划线。" };
+    }
+    const baseUrl = String(cp.baseUrl || "").trim();
+    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+      return { ok: false, code: "invalid_base_url", error: "Base URL 须以 http:// 或 https:// 开头。" };
+    }
+    const rawModels = readJsonFile(modelsPath, {});
+    if (!rawModels.providers || typeof rawModels.providers !== "object") {
+      rawModels.providers = {};
+    }
+    const prev = rawModels.providers[pid] || {};
+    const entry = { ...prev };
+    if (cp.name) entry.name = String(cp.name).trim();
+    if (baseUrl) entry.baseUrl = baseUrl;
+    if (cp.api && SUPPORTED_APIS.includes(cp.api)) {
+      entry.api = cp.api;
+    } else if (!entry.api) {
+      entry.api = "openai-completions";
+    }
+    if (typeof cp.authHeader === "boolean") {
+      entry.authHeader = cp.authHeader;
+    }
+    if (typeof cp.apiKey === "string") {
+      if (cp.apiKey.trim()) {
+        entry.apiKey = cp.apiKey.trim();
+      } else if (cp.clearApiKey) {
+        delete entry.apiKey;
+      }
+    }
+    if (Array.isArray(cp.models)) {
+      const cleanedModels = [];
+      for (const item of cp.models) {
+        if (!item || typeof item !== "object") continue;
+        const mid = String(item.id || "").trim();
+        if (!mid) continue;
+        cleanedModels.push({
+          id: mid,
+          name: String(item.name || mid).trim(),
+          reasoning: Boolean(item.reasoning),
+          input: ["text", "image"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: Number(item.contextWindow) > 0 ? Number(item.contextWindow) : 128000,
+          maxTokens: Number(item.maxTokens) > 0 ? Number(item.maxTokens) : 16384,
+        });
+      }
+      if (cleanedModels.length > 0) {
+        entry.models = cleanedModels;
+      }
+    }
+    rawModels.providers[pid] = entry;
+    writeJsonAtomic(modelsPath, rawModels, 0o600);
+  }
+
+  // 3. Update settings.json via SettingsManager
+  const settingsManager = SettingsManager.create(agentDir, agentDir);
+  if (
+    typeof req.default_provider === "string" &&
+    req.default_provider.trim() &&
+    typeof req.default_model === "string" &&
+    req.default_model.trim()
+  ) {
+    settingsManager.setDefaultModelAndProvider(req.default_provider.trim(), req.default_model.trim());
+  }
+  if (typeof req.default_thinking_level === "string" && THINKING_LEVELS.includes(req.default_thinking_level)) {
+    settingsManager.setDefaultThinkingLevel(req.default_thinking_level);
+  }
+  await settingsManager.flush();
+
+  return await buildCatalog(agentDir);
+}
+
+async function callStudioApi(studioApi, method, apiPath, body = null) {
+  const url = `${studioApi.base_url.replace(/\/+$/, "")}${apiPath}`;
+  const headers = { Authorization: `Bearer ${studioApi.token}` };
+  let payload;
+  if (body !== null && body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
+  const resp = await fetch(url, { method, headers, body: payload });
+  const raw = await resp.text();
+  let data = null;
+  try {
+    data = raw ? JSON.parse(raw) : {};
+  } catch {
+    data = { raw: raw.slice(0, 1500) };
+  }
+  if (!resp.ok) {
+    const msg = (data && (data.error || data.detail)) || `HTTP ${resp.status}`;
+    const rawDetail = data && data.detail !== undefined && data.detail !== null ? data.detail : undefined;
+    const detail =
+      rawDetail === undefined
+        ? undefined
+        : typeof rawDetail === "string"
+          ? rawDetail
+          : JSON.stringify(rawDetail);
+    return {
+      ok: false,
+      status: resp.status,
+      code: data && data.code ? String(data.code) : undefined,
+      error: String(msg),
+      detail,
+    };
+  }
+  return { ok: true, status: resp.status, data };
+}
+
+function toolResult(obj) {
+  const text = JSON.stringify(obj, null, 2);
+  const capped = text.length > 24000 ? text.slice(0, 24000) + "\n...[truncated]" : text;
+  return { content: [{ type: "text", text: capped }], details: {} };
+}
+
+function emitEvent(obj) {
+  try {
+    process.stderr.write("PI_EVENT " + JSON.stringify(obj) + "\n");
+  } catch {
+    // Ignore closed stderr pipe
+  }
+}
+
+function buildStudioTools(studioApi, tracker) {
+  const run = async (name, fn, detail = "") => {
+    emitEvent({ type: "tool_start", tool: name, detail: String(detail || "").slice(0, 120) });
+    try {
+      const out = await fn();
+      const ok = out.ok !== false;
+      tracker.tool_calls.push({ tool: name, ok });
+      emitEvent({
+        type: "tool_end",
+        tool: name,
+        ok,
+        error: ok ? undefined : String(out.error || "").slice(0, 200),
+      });
+      return toolResult(out);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      tracker.tool_calls.push({ tool: name, ok: false, error: msg.slice(0, 200) });
+      emitEvent({ type: "tool_end", tool: name, ok: false, error: msg.slice(0, 200) });
+      return toolResult({ ok: false, error: msg });
+    }
+  };
+
+  return [
+    {
+      name: "search_huggingface_models",
+      label: "Search Hugging Face Models",
+      description: "Search Hugging Face Hub models ranked by downloads, likes, or trendingScore.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search keywords (e.g. 'Minimax H3', 'Wan2.1 video', 'Qwen3')" },
+          pipeline_tag: { type: "string", description: "Optional HF pipeline_tag (e.g. 'text-to-video', 'image-to-video', 'text-generation', 'text-to-image')" },
+          sort: { type: "string", enum: ["downloads", "likes", "trendingScore", "lastModified"] },
+          limit: { type: "number", description: "Max results (1-20, default 8)" },
+        },
+        required: ["query"],
+      },
+      async execute(_id, params) {
+        return run("search_huggingface_models", () =>
+          callStudioApi(studioApi, "POST", "/api/models/search", {
+            query: params.query,
+            pipeline_tag: params.pipeline_tag || null,
+            sort: params.sort || "downloads",
+            limit: params.limit || 8,
+          }),
+          params.query
+        );
+      },
+    },
+    {
+      name: "fetch_model_docs",
+      label: "Fetch Model Docs",
+      description: "Fetch Hugging Face model metadata, README.md, config/model_index excerpt, siblings, and linked GitHub README.",
+      parameters: {
+        type: "object",
+        properties: {
+          repo: { type: "string", description: "Hugging Face repo ID or URL (e.g. 'org/model')" },
+        },
+        required: ["repo"],
+      },
+      async execute(_id, params) {
+        return run("fetch_model_docs", () =>
+          callStudioApi(studioApi, "POST", "/api/models/docs", { repo: params.repo }),
+          params.repo
+        );
+      },
+    },
+    {
+      name: "get_runtime_status",
+      label: "Get Runtime Status",
+      description: "Inspect warm Colab GPU runtime, active Google Colab assignments, keep-alive state, and recovery errors.",
+      parameters: {
+        type: "object",
+        properties: {
+          live: { type: "boolean", description: "Query Google Colab live assignments (default true)" },
+        },
+      },
+      async execute(_id, params) {
+        const live = params.live === false ? "0" : "1";
+        return run("get_runtime_status", () => callStudioApi(studioApi, "GET", `/api/runtime?live=${live}`));
+      },
+    },
+    {
+      name: "list_jobs",
+      label: "List Jobs",
+      description: "List recent Colab jobs with status, runner, model, notebook_id, error, and HUD metrics.",
+      parameters: {
+        type: "object",
+        properties: {
+          notebook_id: { type: "string", description: "Optional Notebook ID filter" },
+          limit: { type: "number", description: "Max jobs to return (default 15)" },
+        },
+      },
+      async execute(_id, params) {
+        return run("list_jobs", async () => {
+          const res = await callStudioApi(studioApi, "GET", "/api/jobs");
+          if (!res.ok) return res;
+          let rows = Array.isArray(res.data.jobs) ? res.data.jobs : [];
+          if (params.notebook_id) {
+            rows = rows.filter((j) => j.notebook_id === params.notebook_id);
+          }
+          const lim = Math.max(1, Math.min(Number(params.limit) || 15, 30));
+          return {
+            ok: true,
+            active_id: res.data.active_id,
+            warm_runtime: res.data.warm_runtime,
+            jobs: rows.slice(0, lim).map((j) => ({
+              id: j.id,
+              notebook_id: j.notebook_id,
+              status: j.status,
+              phase: j.phase,
+              model: j.model_label || j.model,
+              runner: j.runner,
+              gpu: j.gpu,
+              error: j.error,
+              error_code: j.error_code,
+              hud: j.hud,
+              drive_output_dir: j.drive_output_dir,
+              created_at: j.created_at,
+              finished_at: j.finished_at,
+            })),
+          };
+        });
+      },
+    },
+    {
+      name: "get_job_logs",
+      label: "Get Job Logs",
+      description: "Read full redacted runtime logs, stages, HUD metrics, and error traceback for a specific Colab job.",
+      parameters: {
+        type: "object",
+        properties: {
+          job_id: { type: "string", description: "32-char hex job ID from list_jobs" },
+        },
+        required: ["job_id"],
+      },
+      async execute(_id, params) {
+        return run("get_job_logs", async () => {
+          const res = await callStudioApi(studioApi, "GET", `/api/jobs/${encodeURIComponent(params.job_id)}`);
+          if (!res.ok) return res;
+          const j = res.data;
+          const rawArts = (j.result && Array.isArray(j.result.artifacts) ? j.result.artifacts : null) || (Array.isArray(j.artifacts) ? j.artifacts : []);
+          const artifacts = rawArts.map((a) => ({
+            name: a.name,
+            mime: a.mime,
+            kind: a.kind,
+            size: a.size,
+          }));
+          const rawResultText = j.result && typeof j.result.text === "string" ? j.result.text : "";
+          return {
+            ok: true,
+            id: j.id,
+            notebook_id: j.notebook_id,
+            status: j.status,
+            runner: j.runner,
+            model: j.model_label || j.model,
+            spec: j.spec,
+            gpu: j.gpu,
+            stages: j.stages,
+            hud: j.hud,
+            error: j.error,
+            error_code: j.error_code,
+            error_detail: j.error_detail,
+            drive_output_dir: j.drive_output_dir,
+            artifacts,
+            result_text_preview: rawResultText ? rawResultText.slice(0, 2000) : "",
+            logs: Array.isArray(j.logs) ? j.logs.slice(-120) : [],
+          };
+        });
+      },
+    },
+    {
+      name: "list_notebooks",
+      label: "List Notebooks",
+      description: "List all saved Notebooks (id, title, kind, model, runner, recommended_gpu, recommended_shape, min_vram_gb, updated_at).",
+      parameters: { type: "object", properties: {} },
+      async execute() {
+        return run("list_notebooks", async () => {
+          const res = await callStudioApi(studioApi, "GET", "/api/notebooks");
+          if (!res.ok) return res;
+          const nbs = Array.isArray(res.data.notebooks) ? res.data.notebooks : [];
+          return {
+            ok: true,
+            notebooks: nbs.map((n) => ({
+              id: n.id,
+              title: n.title,
+              kind: n.kind,
+              model: n.model,
+              runner: n.runner,
+              recommended_gpu: n.recommended_gpu,
+              recommended_shape: n.recommended_shape,
+              min_vram_gb: n.min_vram_gb,
+              description: n.description,
+              updated_at: n.updated_at,
+            })),
+          };
+        });
+      },
+    },
+    {
+      name: "get_notebook",
+      label: "Get Notebook",
+      description: "Read a Notebook's full configuration including load_code, run_code, extra_packages, ui_schema, parameters, and api_example.",
+      parameters: {
+        type: "object",
+        properties: {
+          notebook_id: { type: "string", description: "Target Notebook ID" },
+        },
+        required: ["notebook_id"],
+      },
+      async execute(_id, params) {
+        return run("get_notebook", async () => {
+          const res = await callStudioApi(studioApi, "GET", `/api/notebooks/${encodeURIComponent(params.notebook_id)}`);
+          if (!res.ok) return res;
+          const nb = res.data && res.data.notebook ? { ...res.data.notebook } : res.data;
+          if (nb && typeof nb === "object") {
+            delete nb.chat_history;
+          }
+          return { ok: true, notebook: nb };
+        }, params.notebook_id);
+      },
+    },
+    {
+      name: "create_notebook",
+      label: "Create Notebook",
+      description: "Create a new Notebook (validated and synced to Drive). Platform handles Drive/GPU/keep-alive/tokens: never write drive.mount, /content/drive paths, or platform UI/API fields.",
+      parameters: {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          description: { type: "string" },
+          kind: { type: "string", enum: ["inference", "training", "finetune", "custom"] },
+          model: { type: "string" },
+          revision: { type: "string" },
+          runner: { type: "string", enum: ["transformers", "sglang", "ultralytics", "diffusers", "custom"] },
+          recommended_gpu: { type: "string", description: "AUTO or any available Colab GPU accelerator (e.g. T4, L4, A100, H100, G4, or newly added Colab GPUs)" },
+          recommended_shape: { type: "string", enum: ["SHAPE_STANDARD", "SHAPE_HIGHMEM"] },
+          min_vram_gb: { type: "integer", description: "Minimum GPU VRAM required in GB (e.g., 16, 24, 40, 80)" },
+          extra_packages: { type: "array", items: { type: "string" } },
+          trust_remote_code: { type: "boolean" },
+          load_parameters: { type: "object" },
+          default_parameters: { type: "object" },
+          load_code: { type: "string" },
+          run_code: { type: "string" },
+          ui_schema: {
+            type: "object",
+            description: "UI form inputs, HUD metrics, output_type, optional notes, and optional preview_html (sandboxed interactive HTML/JS/3D/Canvas/SVG renderer receiving colab-studio:render events with blob: artifact URLs).",
+          },
+          api_example: { type: "string" },
+        },
+        required: ["title", "runner"],
+      },
+      async execute(_id, params) {
+        return run("create_notebook", async () => {
+          const body = { ...params, auto_adapt: false };
+          const res = await callStudioApi(studioApi, "POST", "/api/notebooks", body);
+          if (res.ok && res.data && res.data.notebook && res.data.notebook.id) {
+            tracker.created_notebook_ids.push(res.data.notebook.id);
+          }
+          return res;
+        });
+      },
+    },
+    {
+      name: "update_notebook",
+      label: "Update Notebook",
+      description: "Update an existing Notebook's scripts, dependencies, parameters, min_vram_gb, ui_schema, HUD, or pure-business api_example (validated and synced to Drive; no drive.mount or /content/drive paths).",
+      parameters: {
+        type: "object",
+        properties: {
+          notebook_id: { type: "string", description: "Target Notebook ID to update" },
+          title: { type: "string" },
+          description: { type: "string" },
+          kind: { type: "string", enum: ["inference", "training", "finetune", "custom"] },
+          model: { type: "string" },
+          revision: { type: "string" },
+          runner: { type: "string", enum: ["transformers", "sglang", "ultralytics", "diffusers", "custom"] },
+          recommended_gpu: { type: "string", description: "AUTO or any available Colab GPU accelerator (e.g. T4, L4, A100, H100, G4, or newly added Colab GPUs)" },
+          recommended_shape: { type: "string", enum: ["SHAPE_STANDARD", "SHAPE_HIGHMEM"] },
+          min_vram_gb: { type: "integer", description: "Minimum GPU VRAM required in GB (e.g., 16, 24, 40, 80)" },
+          extra_packages: { type: "array", items: { type: "string" } },
+          trust_remote_code: { type: "boolean" },
+          load_parameters: { type: "object" },
+          default_parameters: { type: "object" },
+          load_code: { type: "string" },
+          run_code: { type: "string" },
+          ui_schema: {
+            type: "object",
+            description: "UI form inputs, HUD metrics, output_type, optional notes, and optional preview_html (sandboxed interactive HTML/JS/3D/Canvas/SVG renderer receiving colab-studio:render events with blob: artifact URLs).",
+          },
+          api_example: { type: "string" },
+        },
+        required: ["notebook_id"],
+      },
+      async execute(_id, params) {
+        return run("update_notebook", async () => {
+          const { notebook_id, ...patch } = params;
+          const res = await callStudioApi(studioApi, "PUT", `/api/notebooks/${encodeURIComponent(notebook_id)}`, patch);
+          if (res.ok && res.data && res.data.notebook && res.data.notebook.id) {
+            if (!tracker.updated_notebook_ids.includes(res.data.notebook.id)) {
+              tracker.updated_notebook_ids.push(res.data.notebook.id);
+            }
+          }
+          return res;
+        });
+      },
+    },
+    {
+      name: "delete_notebook",
+      label: "Delete Notebook",
+      description: "Delete a Notebook by ID (also removes its Drive copy).",
+      parameters: {
+        type: "object",
+        properties: {
+          notebook_id: { type: "string" },
+        },
+        required: ["notebook_id"],
+      },
+      async execute(_id, params) {
+        return run("delete_notebook", async () => {
+          const res = await callStudioApi(studioApi, "DELETE", `/api/notebooks/${encodeURIComponent(params.notebook_id)}`);
+          if (res.ok) {
+            tracker.deleted_notebook_ids.push(params.notebook_id);
+          }
+          return res;
+        });
+      },
+    },
+  ];
+}
+
+async function handleChat(req) {
+  const agentDir = ensureAgentDir(req.agent_dir);
+  const authPath = path.join(agentDir, "auth.json");
+  const modelsPath = path.join(agentDir, "models.json");
+  const sessionId = String(req.session_id || "").trim();
+  if (!sessionId || !SAFE_ID_RE.test(sessionId)) {
+    return { ok: false, code: "invalid_session_id", error: "无效的会话 ID。" };
+  }
+  const message = String(req.message || "").trim();
+  if (!message) {
+    return { ok: false, code: "empty_message", error: "消息内容不能为空。" };
+  }
+  const systemPrompt = String(req.system_prompt || "");
+
+  const settingsManager = SettingsManager.create(agentDir, agentDir);
+  const modelRuntime = await ModelRuntime.create({
+    authPath,
+    modelsPath,
+    allowModelNetwork: false,
+  });
+
+  const reqProvider = typeof req.provider === "string" && req.provider.trim() ? req.provider.trim() : null;
+  const reqModel = typeof req.model === "string" && req.model.trim() ? req.model.trim() : null;
+  const defProvider = reqProvider || settingsManager.getDefaultProvider() || null;
+  const defModel = reqModel || settingsManager.getDefaultModel() || null;
+
+  let resolvedModel = null;
+  if (defProvider && defModel) {
+    const candidate = modelRuntime.getModel(defProvider, defModel);
+    if (!candidate) {
+      return {
+        ok: false,
+        code: "pi_model_not_found",
+        error: `未找到模型 ${defProvider}/${defModel}，请检查模型配置。`,
+      };
+    }
+    const auth = await modelRuntime.getAuth(candidate);
+    if (!auth) {
+      return {
+        ok: false,
+        code: "pi_model_not_configured",
+        error: `提供商 ${defProvider} 未配置 API Key，请在模型配置中填写密钥。`,
+      };
+    }
+    resolvedModel = candidate;
+  } else {
+    const available = await modelRuntime.getAvailable();
+    if (available.length > 0) {
+      resolvedModel = available[0];
+    }
+  }
+
+  if (!resolvedModel) {
+    return {
+      ok: false,
+      code: "pi_model_not_configured",
+      error: "未配置可用模型，请先在设置中配置提供商与 API Key。",
+    };
+  }
+
+  const sessionsDir = path.join(agentDir, "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const sessionFile = path.join(sessionsDir, `${sessionId}.jsonl`);
+  const sessionManager = SessionManager.open(sessionFile, sessionsDir);
+
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: agentDir,
+    agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    systemPromptOverride: () => systemPrompt,
+  });
+  await resourceLoader.reload();
+
+  const thinkingLevel =
+    typeof req.thinking_level === "string" && THINKING_LEVELS.includes(req.thinking_level)
+      ? req.thinking_level
+      : settingsManager.getDefaultThinkingLevel() || "medium";
+
+  const tracker = {
+    tool_calls: [],
+    created_notebook_ids: [],
+    updated_notebook_ids: [],
+    deleted_notebook_ids: [],
+  };
+  const hasStudioApi =
+    req.studio_api &&
+    typeof req.studio_api === "object" &&
+    typeof req.studio_api.base_url === "string" &&
+    typeof req.studio_api.token === "string";
+  const customTools = hasStudioApi ? buildStudioTools(req.studio_api, tracker) : [];
+
+  const { session } = await createAgentSession({
+    cwd: agentDir,
+    agentDir,
+    modelRuntime,
+    settingsManager,
+    model: resolvedModel,
+    thinkingLevel,
+    noTools: customTools.length > 0 ? "builtin" : "all",
+    customTools,
+    resourceLoader,
+    sessionManager,
+  });
+
+  emitEvent({
+    type: "status",
+    text: `已连接模型 ${resolvedModel.provider}/${resolvedModel.id}`,
+  });
+
+  const unsubscribe = session.subscribe((ev) => {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "message_update" && ev.assistantMessageEvent?.type === "text_delta") {
+      if (ev.assistantMessageEvent.delta) {
+        emitEvent({ type: "delta", text: ev.assistantMessageEvent.delta });
+      }
+    } else if (ev.type === "auto_retry_start") {
+      emitEvent({ type: "status", text: `请求重试 ${ev.attempt}/${ev.maxAttempts}` });
+    }
+  });
+
+  try {
+    const validImages = Array.isArray(req.images)
+      ? req.images
+          .filter(
+            (img) =>
+              img &&
+              typeof img === "object" &&
+              typeof img.data === "string" &&
+              img.data.length > 0 &&
+              typeof img.mimeType === "string" &&
+              img.mimeType.startsWith("image/")
+          )
+          .map((img) => ({ type: "image", data: img.data, mimeType: img.mimeType }))
+      : [];
+    await session.prompt(message, validImages.length > 0 ? { images: validImages } : undefined);
+    const msgs = session.messages || [];
+    const lastAssistant = [...msgs].reverse().find((m) => m && m.role === "assistant");
+    if (lastAssistant && lastAssistant.stopReason === "error") {
+      return {
+        ok: false,
+        code: "pi_failed",
+        error: lastAssistant.errorMessage || "模型调用返回错误。",
+      };
+    }
+    const text = (session.getLastAssistantText() || "").trim();
+    if (!text) {
+      return {
+        ok: false,
+        code: "pi_empty_response",
+        error: "模型未返回文本内容。",
+      };
+    }
+    return {
+      ok: true,
+      text,
+      provider: resolvedModel.provider,
+      model: resolvedModel.id,
+      session_file: sessionFile,
+      tool_calls: tracker.tool_calls,
+      created_notebook_ids: tracker.created_notebook_ids,
+      updated_notebook_ids: tracker.updated_notebook_ids,
+      deleted_notebook_ids: tracker.deleted_notebook_ids,
+    };
+  } finally {
+    try {
+      unsubscribe();
+    } catch {
+      // Ignore unsubscribe errors
+    }
+    session.dispose();
+  }
+}
+
+async function handleResetSession(req) {
+  const agentDir = ensureAgentDir(req.agent_dir);
+  const sessionId = String(req.session_id || "").trim();
+  if (!sessionId || !SAFE_ID_RE.test(sessionId)) {
+    return { ok: false, code: "invalid_session_id", error: "无效的会话 ID。" };
+  }
+  const sessionFile = path.join(agentDir, "sessions", `${sessionId}.jsonl`);
+  if (fs.existsSync(sessionFile)) {
+    fs.unlinkSync(sessionFile);
+  }
+  return { ok: true, reset: true };
+}
+
+async function main() {
+  let raw = "";
+  for await (const chunk of process.stdin) {
+    raw += chunk.toString("utf8");
+  }
+  if (!raw.trim()) {
+    process.stdout.write(JSON.stringify({ ok: false, code: "empty_request", error: "Missing JSON input." }) + "\n");
+    return;
+  }
+  const req = JSON.parse(raw);
+  let out;
+  switch (req.cmd) {
+    case "status":
+      out = await handleStatus(req);
+      break;
+    case "catalog":
+      out = await buildCatalog(ensureAgentDir(req.agent_dir));
+      break;
+    case "configure":
+      out = await handleConfigure(req);
+      break;
+    case "chat":
+      out = await handleChat(req);
+      break;
+    case "reset-session":
+      out = await handleResetSession(req);
+      break;
+    default:
+      out = { ok: false, code: "unknown_cmd", error: `Unknown command: ${req.cmd}` };
+  }
+  process.stdout.write(JSON.stringify(out) + "\n");
+}
+
+main().catch((err) => {
+  process.stdout.write(
+    JSON.stringify({
+      ok: false,
+      code: "pi_bridge_error",
+      error: err && err.message ? String(err.message) : String(err),
+    }) + "\n"
+  );
+  process.exit(0);
+});

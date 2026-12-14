@@ -1,0 +1,1635 @@
+"""Notebook App persistence, validation, run-payload mapping, ipynb export, and Google Drive sync."""
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import logging
+import math
+import os
+import re
+import shlex
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
+
+import requests
+
+from colab_backend import (
+    Problem,
+    is_valid_gpu_accelerator,
+    live_gpu_catalog,
+    redact_secrets,
+    spec_vram_gb,
+    standard_gpu_catalog,
+)
+from runners import DEFAULT_DRIVE_CACHE_DIR, SUPPORTED_RUNNERS, validate_extra_packages
+
+logger = logging.getLogger(__name__)
+
+NOTEBOOK_KINDS: tuple[str, ...] = ("inference", "training", "finetune", "custom")
+UI_FIELD_TYPES: tuple[str, ...] = (
+    "textarea",
+    "text",
+    "number",
+    "slider",
+    "select",
+    "checkbox",
+    "image",
+    "video",
+    "audio",
+    "file",
+)
+UI_FIELD_TARGETS: tuple[str, ...] = ("prompt", "parameters", "load_parameters", "files")
+UI_OUTPUT_TYPES: tuple[str, ...] = ("text", "image", "video", "audio", "boxes", "json", "file", "html", "3d", "mixed")
+VALID_GPUS: tuple[str, ...] = ("AUTO", "T4", "L4", "G4", "A100", "H100")
+VALID_SHAPES: tuple[str, ...] = ("SHAPE_STANDARD", "SHAPE_HIGHMEM")
+MAX_CHAT_HISTORY: int = 100
+_MAX_PREVIEW_HTML_BYTES: int = 65536
+
+_VALID_RUNNERS: tuple[str, ...] = ("auto",) + tuple(SUPPORTED_RUNNERS)
+_NB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_MAX_CODE_BYTES = 32768
+_MAX_PARAMS_BYTES = 65536
+_FORBIDDEN_PARAM_KEYS = frozenset({"token", "hf_token"})
+_SINGLE_SHAPE_GPUS = frozenset({"L4", "H100", "G4"})
+_PLATFORM_UI_INPUT_NAMES = frozenset({
+    "spec",
+    "gpu",
+    "accelerator",
+    "shape",
+    "candidate_specs",
+    "auto_gpu",
+    "keep_alive_seconds",
+    "keep_alive",
+    "use_drive_cache",
+    "drive_cache_dir",
+    "hf_token",
+    "token",
+    "confirm_cu",
+    "confirmed_positive_balance",
+    "allow_hf_runtime",
+    "backend",
+})
+_SECRET_LITERAL_RE = re.compile(
+    r"(?:\bhf_[A-Za-z0-9]{10,}\b|\bya29\.[A-Za-z0-9._-]{16,}\b|(?<![A-Za-z0-9])1//[A-Za-z0-9._-]{16,}\b|\bsk-[A-Za-z0-9._-]{16,}\b)"
+)
+_API_EXAMPLE_PLATFORM_KEY_RE = re.compile(
+    r"""["'](?:spec|use_drive_cache|drive_cache_dir|keep_alive_seconds|candidate_specs|auto_gpu|hf_token|confirm_cu|confirmed_positive_balance)["']\s*:"""
+)
+_PATCHABLE_FIELDS = frozenset({
+    "title",
+    "description",
+    "kind",
+    "model",
+    "revision",
+    "runner",
+    "recommended_gpu",
+    "recommended_shape",
+    "min_vram_gb",
+    "extra_packages",
+    "trust_remote_code",
+    "load_parameters",
+    "default_parameters",
+    "load_code",
+    "run_code",
+    "ui_schema",
+    "api_example",
+})
+
+
+_VRAM_HINT_RE = re.compile(
+    r"(?:需(?:要)?|至少|最低|>=|≥|min(?:imum)?\s*vram|vram)[^\d\n]{0,12}(\d{1,3})\s*g(?:b)?",
+    re.IGNORECASE,
+)
+
+
+def estimate_min_vram_gb(nb: dict) -> int:
+    """Return hard minimum VRAM requirement (GB) from min_vram_gb or explicit notes, or 0 if unconstrained."""
+    if not isinstance(nb, dict):
+        return 0
+    explicit = nb.get("min_vram_gb")
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and explicit > 0:
+        return int(explicit)
+    texts = [
+        str(((nb.get("ui_schema") or {}).get("notes")) or ""),
+        str(nb.get("description") or ""),
+    ]
+    found = 0
+    for txt in texts:
+        for m in _VRAM_HINT_RE.finditer(txt):
+            val = int(m.group(1))
+            if 4 <= val <= 1024 and val > found:
+                found = val
+    return found
+
+
+def qualifying_gpu_specs(nb: dict, preferred_spec: dict | None = None) -> list[dict]:
+    """Return ordered Colab GPU specs that satisfy this Notebook's VRAM requirement."""
+    min_vram = estimate_min_vram_gb(nb)
+    catalog = [dict(s["key"]) for s in live_gpu_catalog() if s.get("eligible") and isinstance(s.get("key"), dict)]
+    if min_vram > 0:
+        # Keep GPUs whose VRAM >= min_vram AND newly launched GPUs whose VRAM is not yet hardcoded (None)
+        matching = [s for s in catalog if (spec_vram_gb(s) is None or spec_vram_gb(s) >= min_vram)]
+        if matching:
+            catalog = matching
+        elif catalog:
+            max_vram = max((spec_vram_gb(s) or 0) for s in catalog)
+            catalog = [s for s in catalog if (spec_vram_gb(s) or 0) >= max_vram]
+    if min_vram >= 40:
+        # Prefer larger VRAM cards first (unknown new GPUs sort first, then G4 96GB -> H100 80GB -> A100 Highmem 80GB)
+        catalog.sort(key=lambda s: (-(spec_vram_gb(s) if spec_vram_gb(s) is not None else 9999), 0 if s.get("accelerator") == "G4" else 1 if s.get("accelerator") == "H100" else 2))
+    if isinstance(preferred_spec, dict) and preferred_spec.get("accelerator") not in (None, "", "AUTO"):
+        for idx, item in enumerate(catalog):
+            if item == preferred_spec:
+                if idx > 0:
+                    catalog.insert(0, catalog.pop(idx))
+                break
+    return catalog
+
+
+def _check_spec_vram(nb: dict, spec: dict) -> None:
+    min_vram = estimate_min_vram_gb(nb)
+    if min_vram <= 0 or not isinstance(spec, dict):
+        return
+    chosen_vram = spec_vram_gb(spec)
+    if chosen_vram is not None and chosen_vram < min_vram:
+        acc = spec.get("accelerator") or "GPU"
+        shape = " Highmem" if spec.get("shape") == "SHAPE_HIGHMEM" else ""
+        raise Problem(
+            400,
+            f"所选 GPU（{acc}{shape} · {chosen_vram}GB 显存）低于该 Notebook 最低要求（{min_vram}GB），请选择显存 >= {min_vram}GB 的 GPU。",
+            code="insufficient_vram",
+            detail={"min_vram_gb": min_vram, "chosen_vram_gb": chosen_vram, "spec": spec},
+        )
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def normalize_model_key(value: str) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    if "://" in text:
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return text.lower()
+        host = (parsed.hostname or "").lower()
+        if host in ("huggingface.co", "www.huggingface.co", "hf.co", "www.hf.co"):
+            path = unquote(parsed.path.strip("/"))
+            if "/tree/" in path:
+                path = path.split("/tree/", 1)[0]
+            elif "/blob/" in path:
+                path = path.split("/blob/", 1)[0]
+            elif "/resolve/" in path:
+                path = path.split("/resolve/", 1)[0]
+            parts = [p for p in path.split("/") if p]
+            if len(parts) >= 2:
+                text = f"{parts[0]}/{parts[1]}"
+            elif len(parts) == 1:
+                text = parts[0]
+            else:
+                return ""
+    text = text.strip().rstrip("/")
+    if text.lower().endswith(".git"):
+        text = text[:-4]
+    return text.lower()
+
+
+def _validate_code_boundaries(tree: ast.AST, field_name: str) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "google.colab.drive" or alias.name.startswith("google.colab.drive."):
+                    raise Problem(
+                        400,
+                        f"{field_name} 禁止导入 google.colab.drive；工作台已自动接管 Google Drive 缓存（免浏览器授权直连），请直接使用 CACHE_DIR / DRIVE_OUTPUT_DIR 等注入变量。",
+                        code="forbidden_platform_code",
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "google.colab.drive" or mod.startswith("google.colab.drive."):
+                raise Problem(
+                    400,
+                    f"{field_name} 禁止导入 google.colab.drive；工作台已自动接管 Google Drive 缓存，请直接使用 CACHE_DIR / DRIVE_OUTPUT_DIR 等注入变量。",
+                    code="forbidden_platform_code",
+                )
+            if mod == "google.colab" and any(alias.name == "drive" for alias in node.names):
+                raise Problem(
+                    400,
+                    f"{field_name} 禁止使用 google.colab.drive；工作台已自动接管 Google Drive 缓存，请直接使用 CACHE_DIR / DRIVE_OUTPUT_DIR 等注入变量。",
+                    code="forbidden_platform_code",
+                )
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "mount":
+                if isinstance(func.value, ast.Name) and func.value.id == "drive":
+                    raise Problem(
+                        400,
+                        f"{field_name} 禁止手动调用 drive.mount()；工作台已自动接管 Google Drive 缓存，请直接使用 CACHE_DIR / DRIVE_OUTPUT_DIR 等注入变量。",
+                        code="forbidden_platform_code",
+                    )
+                if isinstance(func.value, ast.Attribute) and func.value.attr == "drive":
+                    raise Problem(
+                        400,
+                        f"{field_name} 禁止手动调用 drive.mount()；工作台已自动接管 Google Drive 缓存，请直接使用 CACHE_DIR / DRIVE_OUTPUT_DIR 等注入变量。",
+                        code="forbidden_platform_code",
+                    )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value
+            if "/content/drive" in val:
+                raise Problem(
+                    400,
+                    f"{field_name} 禁止硬编码 /content/drive 路径；请改用工作台注入的 CACHE_DIR、DRIVE_CACHE_ROOT、DRIVE_OUTPUT_DIR 或 DRIVE_DATASETS_DIR 变量。",
+                    code="forbidden_platform_code",
+                )
+            if _SECRET_LITERAL_RE.search(val):
+                raise Problem(
+                    400,
+                    f"{field_name} 禁止硬编码 Token 或 API Key；受限模型请直接使用工作台注入的 HF_TOKEN 变量。",
+                    code="forbidden_secret_literal",
+                )
+        elif field_name == "load_code" and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in ("PAYLOAD", "INPUT_FILES"):
+                raise Problem(
+                    400,
+                    f"load_code 仅负责加载模型到 STATE，禁止读取 {node.id}；请在 run_code 中处理单次业务输入。",
+                    code="coupled_load_code",
+                )
+
+
+def validate_python_code(code: str, field_name: str) -> str:
+    if code is None:
+        return ""
+    if not isinstance(code, str):
+        raise Problem(400, f"{field_name} 须为字符串。", code="invalid_python_code")
+    if len(code.encode("utf-8")) > _MAX_CODE_BYTES:
+        raise Problem(400, f"{field_name} 长度不能超过 32 KiB。", code="code_too_large")
+    if code.strip():
+        try:
+            tree = ast.parse(code, filename=f"<{field_name}>", mode="exec")
+            compile(tree, f"<{field_name}>", "exec")
+        except SyntaxError as exc:
+            lineno = exc.lineno or 1
+            raise Problem(
+                400,
+                f"{field_name} 存在 Python 语法错误：{exc.msg}（第 {lineno} 行）",
+                code="invalid_python_syntax",
+                detail=f"line {lineno}: {exc.msg}",
+            ) from None
+        _validate_code_boundaries(tree, field_name)
+    return code
+
+
+def _has_forbidden_param_key(obj) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in _FORBIDDEN_PARAM_KEYS:
+                return True
+            if _has_forbidden_param_key(v):
+                return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _has_forbidden_param_key(item):
+                return True
+    return False
+
+
+def _validate_param_dict(value, field_name: str) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise Problem(400, f"{field_name} 须为 JSON 对象。", code="invalid_parameters")
+    if _has_forbidden_param_key(value):
+        raise Problem(400, f"{field_name} 不能包含 token 或 hf_token 字段。", code="forbidden_parameter_key")
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise Problem(
+            400,
+            f"{field_name} 须为合法 JSON 对象。",
+            code="invalid_parameters",
+            detail=str(exc),
+        ) from None
+    if len(encoded) > _MAX_PARAMS_BYTES:
+        raise Problem(400, f"{field_name} 大小不能超过 64 KiB。", code="invalid_parameters")
+    return copy.deepcopy(value)
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and not (math.isnan(value) or math.isinf(value))
+
+
+def _normalize_select_options(raw_options, field_name: str) -> list[dict]:
+    if not isinstance(raw_options, list) or not raw_options:
+        raise Problem(400, f"下拉字段 {field_name} 须提供非空 options 列表。", code="invalid_ui_schema")
+    if len(raw_options) > 100:
+        raise Problem(400, f"下拉字段 {field_name} 选项数量过多。", code="invalid_ui_schema")
+    normalized: list[dict] = []
+    for opt in raw_options:
+        if isinstance(opt, str):
+            val = opt.strip()
+            if not val:
+                raise Problem(400, f"下拉字段 {field_name} 包含空选项。", code="invalid_ui_schema")
+            normalized.append({"value": val, "label": val})
+        elif isinstance(opt, dict):
+            raw_val = opt.get("value")
+            if raw_val is None or isinstance(raw_val, (dict, list)):
+                raise Problem(400, f"下拉字段 {field_name} 选项缺少有效 value。", code="invalid_ui_schema")
+            val_str = str(raw_val).strip() if isinstance(raw_val, str) else raw_val
+            if val_str == "":
+                raise Problem(400, f"下拉字段 {field_name} 选项 value 不能为空。", code="invalid_ui_schema")
+            raw_label = opt.get("label")
+            if raw_label is None:
+                label = str(val_str)
+            elif isinstance(raw_label, str) and raw_label.strip():
+                label = raw_label.strip()
+            else:
+                raise Problem(400, f"下拉字段 {field_name} 选项 label 无效。", code="invalid_ui_schema")
+            normalized.append({"value": val_str, "label": label})
+        else:
+            raise Problem(400, f"下拉字段 {field_name} 选项格式无效。", code="invalid_ui_schema")
+    return normalized
+
+
+def normalize_ui_schema(raw: dict | None) -> dict:
+    if raw is None:
+        return default_ui_schema()
+    if not isinstance(raw, dict):
+        raise Problem(400, "ui_schema 须为 JSON 对象。", code="invalid_ui_schema")
+    try:
+        encoded = json.dumps(raw, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise Problem(400, "ui_schema 须为合法 JSON 对象。", code="invalid_ui_schema", detail=str(exc)) from None
+    if len(encoded) > _MAX_PARAMS_BYTES:
+        raise Problem(400, "ui_schema 大小不能超过 64 KiB。", code="invalid_ui_schema")
+
+    raw_inputs = raw.get("inputs", [])
+    if raw_inputs is None:
+        raw_inputs = []
+    if not isinstance(raw_inputs, list) or len(raw_inputs) > 50:
+        raise Problem(400, "ui_schema.inputs 须为最多 50 项的数组。", code="invalid_ui_schema")
+
+    seen_names: set[str] = set()
+    norm_inputs: list[dict] = []
+    for idx, item in enumerate(raw_inputs):
+        if not isinstance(item, dict):
+            raise Problem(400, f"ui_schema.inputs[{idx}] 须为对象。", code="invalid_ui_schema")
+        name = item.get("name")
+        if not isinstance(name, str) or not _FIELD_NAME_RE.fullmatch(name):
+            raise Problem(400, f"无效的字段名：{name!r}。", code="invalid_ui_schema")
+        if name.lower() in _PLATFORM_UI_INPUT_NAMES:
+            raise Problem(
+                400,
+                f"字段名 {name} 属于工作台固定平台配置（GPU/保活/Drive/Token），禁止放入 ui_schema.inputs，仅保留纯业务参数。",
+                code="forbidden_platform_field",
+            )
+        if name in seen_names:
+            raise Problem(400, f"存在重复字段名：{name}。", code="invalid_ui_schema")
+        seen_names.add(name)
+
+        ftype = item.get("type")
+        if not isinstance(ftype, str) or ftype not in UI_FIELD_TYPES:
+            raise Problem(400, f"字段 {name} 的类型无效：{ftype!r}。", code="invalid_ui_schema")
+
+        raw_target = item.get("target")
+        if raw_target is None:
+            if ftype in ("image", "video", "audio", "file"):
+                target = "files"
+            elif name == "prompt":
+                target = "prompt"
+            else:
+                target = "parameters"
+        elif isinstance(raw_target, str) and raw_target in UI_FIELD_TARGETS:
+            target = raw_target
+        else:
+            raise Problem(400, f"字段 {name} 的目标位置无效：{raw_target!r}。", code="invalid_ui_schema")
+
+        raw_label = item.get("label")
+        if raw_label is None or (isinstance(raw_label, str) and not raw_label.strip()):
+            label = name
+        elif isinstance(raw_label, str) and len(raw_label.strip()) <= 128:
+            label = raw_label.strip()
+        else:
+            raise Problem(400, f"字段 {name} 的 label 无效。", code="invalid_ui_schema")
+
+        required = item.get("required", False)
+        if not isinstance(required, bool):
+            raise Problem(400, f"字段 {name} 的 required 须为布尔值。", code="invalid_ui_schema")
+
+        min_val = item.get("min")
+        max_val = item.get("max")
+        step_val = item.get("step")
+        if min_val is not None and not _is_number(min_val):
+            raise Problem(400, f"字段 {name} 的 min 须为数字。", code="invalid_ui_schema")
+        if max_val is not None and not _is_number(max_val):
+            raise Problem(400, f"字段 {name} 的 max 须为数字。", code="invalid_ui_schema")
+        if step_val is not None and (not _is_number(step_val) or step_val <= 0):
+            raise Problem(400, f"字段 {name} 的 step 须为正数。", code="invalid_ui_schema")
+        if min_val is not None and max_val is not None and min_val > max_val:
+            raise Problem(400, f"字段 {name} 的 min 不能大于 max。", code="invalid_ui_schema")
+
+        if ftype == "select":
+            options = _normalize_select_options(item.get("options"), name)
+        else:
+            raw_opts = item.get("options")
+            if raw_opts not in (None, []):
+                raise Problem(400, f"仅 select 类型字段允许设置 options：{name}。", code="invalid_ui_schema")
+            options = []
+
+        default_val = item.get("default")
+        if default_val is not None:
+            if ftype == "checkbox" and not isinstance(default_val, bool):
+                raise Problem(400, f"字段 {name} 的默认值须为布尔值。", code="invalid_ui_schema")
+            if ftype in ("number", "slider") and not _is_number(default_val):
+                raise Problem(400, f"字段 {name} 的默认值须为数字。", code="invalid_ui_schema")
+            if ftype == "select":
+                allowed_vals = [opt["value"] for opt in options]
+                if default_val not in allowed_vals and not any(str(v) == str(default_val) for v in allowed_vals):
+                    raise Problem(400, f"字段 {name} 的默认值不在 options 中。", code="invalid_ui_schema")
+
+        placeholder = item.get("placeholder", "")
+        if placeholder is None:
+            placeholder = ""
+        if not isinstance(placeholder, str) or len(placeholder) > 256:
+            raise Problem(400, f"字段 {name} 的 placeholder 无效。", code="invalid_ui_schema")
+
+        help_text = item.get("help", "")
+        if help_text is None:
+            help_text = ""
+        if not isinstance(help_text, str) or len(help_text) > 512:
+            raise Problem(400, f"字段 {name} 的 help 无效。", code="invalid_ui_schema")
+
+        norm_inputs.append({
+            "name": name,
+            "label": label,
+            "type": ftype,
+            "target": target,
+            "default": copy.deepcopy(default_val),
+            "required": required,
+            "min": min_val,
+            "max": max_val,
+            "step": step_val,
+            "options": options,
+            "placeholder": placeholder.strip(),
+            "help": help_text.strip(),
+        })
+
+    raw_hud = raw.get("hud", [])
+    if raw_hud is None:
+        raw_hud = []
+    if not isinstance(raw_hud, list) or len(raw_hud) > 30:
+        raise Problem(400, "ui_schema.hud 须为最多 30 项的数组。", code="invalid_ui_schema")
+
+    seen_hud: set[str] = set()
+    norm_hud: list[dict] = []
+    for idx, item in enumerate(raw_hud):
+        if not isinstance(item, dict):
+            raise Problem(400, f"ui_schema.hud[{idx}] 须为对象。", code="invalid_ui_schema")
+        hkey = item.get("key")
+        hlabel = item.get("label")
+        hunit = item.get("unit", "")
+        if not isinstance(hkey, str) or not hkey.strip() or len(hkey.strip()) > 64:
+            raise Problem(400, f"ui_schema.hud[{idx}] 缺少有效 key。", code="invalid_ui_schema")
+        hkey = hkey.strip()
+        if hkey in seen_hud:
+            raise Problem(400, f"ui_schema.hud 存在重复 key：{hkey}。", code="invalid_ui_schema")
+        seen_hud.add(hkey)
+        if not isinstance(hlabel, str) or not hlabel.strip() or len(hlabel.strip()) > 64:
+            raise Problem(400, f"ui_schema.hud[{idx}] 缺少有效 label。", code="invalid_ui_schema")
+        if hunit is None:
+            hunit = ""
+        if not isinstance(hunit, str) or len(hunit.strip()) > 32:
+            raise Problem(400, f"ui_schema.hud[{idx}] 的 unit 无效。", code="invalid_ui_schema")
+        norm_hud.append({"key": hkey, "label": hlabel.strip(), "unit": hunit.strip()})
+
+    output_type = raw.get("output_type", "text")
+    if output_type is None:
+        output_type = "text"
+    if not isinstance(output_type, str) or output_type not in UI_OUTPUT_TYPES:
+        raise Problem(400, f"不支持的输出类型：{output_type!r}。", code="invalid_ui_schema")
+
+    notes = raw.get("notes", "")
+    if notes is None:
+        notes = ""
+    if not isinstance(notes, str) or len(notes) > 1000:
+        raise Problem(400, "ui_schema.notes 无效。", code="invalid_ui_schema")
+
+    preview_html = raw.get("preview_html", "")
+    if preview_html is None:
+        preview_html = ""
+    if not isinstance(preview_html, str) or len(preview_html.encode("utf-8")) > _MAX_PREVIEW_HTML_BYTES:
+        raise Problem(400, "ui_schema.preview_html 须为 64 KiB 以内的字符串。", code="invalid_ui_schema")
+    if preview_html and _SECRET_LITERAL_RE.search(preview_html):
+        raise Problem(400, "ui_schema.preview_html 不允许硬编码令牌或密钥。", code="invalid_ui_schema")
+
+    result = {
+        "inputs": norm_inputs,
+        "hud": norm_hud,
+        "output_type": output_type,
+        "notes": notes.strip(),
+    }
+    if preview_html.strip():
+        result["preview_html"] = preview_html
+    return result
+
+
+def default_ui_schema(kind: str = "inference", runner: str = "transformers") -> dict:
+    if runner == "ultralytics":
+        return {
+            "inputs": [
+                {
+                    "name": "image",
+                    "label": "输入图片",
+                    "type": "image",
+                    "target": "files",
+                    "default": None,
+                    "required": True,
+                    "min": None,
+                    "max": None,
+                    "step": None,
+                    "options": [],
+                    "placeholder": "",
+                    "help": "",
+                }
+            ],
+            "hud": [],
+            "output_type": "boxes",
+            "notes": "",
+        }
+    if runner == "diffusers":
+        return {
+            "inputs": [
+                {
+                    "name": "prompt",
+                    "label": "提示词",
+                    "type": "textarea",
+                    "target": "prompt",
+                    "default": "",
+                    "required": True,
+                    "min": None,
+                    "max": None,
+                    "step": None,
+                    "options": [],
+                    "placeholder": "",
+                    "help": "",
+                }
+            ],
+            "hud": [],
+            "output_type": "image",
+            "notes": "",
+        }
+    if kind in ("training", "finetune"):
+        return {
+            "inputs": [
+                {
+                    "name": "epochs",
+                    "label": "训练轮数",
+                    "type": "number",
+                    "target": "parameters",
+                    "default": 3,
+                    "required": False,
+                    "min": 1,
+                    "max": 100,
+                    "step": 1,
+                    "options": [],
+                    "placeholder": "",
+                    "help": "",
+                }
+            ],
+            "hud": [
+                {"key": "epoch", "label": "轮次", "unit": ""},
+                {"key": "step", "label": "步数", "unit": ""},
+                {"key": "loss", "label": "Loss", "unit": ""},
+            ],
+            "output_type": "json",
+            "notes": "",
+        }
+    return {
+        "inputs": [
+            {
+                "name": "prompt",
+                "label": "提示词",
+                "type": "textarea",
+                "target": "prompt",
+                "default": "",
+                "required": runner != "custom",
+                "min": None,
+                "max": None,
+                "step": None,
+                "options": [],
+                "placeholder": "",
+                "help": "",
+            }
+        ],
+        "hud": [],
+        "output_type": "text",
+        "notes": "",
+    }
+
+
+def _source_lines(text: str) -> list[str]:
+    if not text:
+        return []
+    return text.splitlines(keepends=True)
+
+
+def export_ipynb(nb: dict) -> dict:
+    title = str(nb.get("title") or "未命名 Notebook")
+    description = str(nb.get("description") or "").strip()
+    model = str(nb.get("model") or "").strip()
+    kind = str(nb.get("kind") or "inference")
+    runner = str(nb.get("runner") or "transformers")
+    gpu = str(nb.get("recommended_gpu") or "T4")
+    shape = str(nb.get("recommended_shape") or "SHAPE_STANDARD")
+    notes = str(((nb.get("ui_schema") or {}).get("notes")) or "").strip()
+
+    md_lines = [f"# {title}\n"]
+    if description:
+        md_lines.append(f"\n{description}\n")
+    meta_rows = [
+        f"- 类型：`{kind}`",
+        f"- 引擎：`{runner}`",
+        f"- 推荐 GPU：`{gpu}`（`{shape}`）",
+    ]
+    if model:
+        meta_rows.insert(0, f"- 模型：`{model}`")
+    md_lines.append("\n" + "\n".join(meta_rows) + "\n")
+    if notes:
+        md_lines.append(f"\n{notes}\n")
+
+    cells: list[dict] = [
+        {
+            "cell_type": "markdown",
+            "id": "cell-meta",
+            "metadata": {},
+            "source": _source_lines("".join(md_lines)),
+        }
+    ]
+
+    extra_packages = list(nb.get("extra_packages") or [])
+    if extra_packages:
+        quoted = " ".join(shlex.quote(pkg) for pkg in extra_packages)
+        cells.append({
+            "cell_type": "code",
+            "id": "cell-install",
+            "metadata": {},
+            "execution_count": None,
+            "outputs": [],
+            "source": _source_lines(f"%pip install -q {quoted}\n"),
+        })
+
+    load_code = str(nb.get("load_code") or "")
+    if load_code.strip():
+        cells.append({
+            "cell_type": "code",
+            "id": "cell-load",
+            "metadata": {},
+            "execution_count": None,
+            "outputs": [],
+            "source": _source_lines(load_code),
+        })
+
+    run_code = str(nb.get("run_code") or "")
+    if run_code.strip():
+        run_source = run_code
+    else:
+        summary = {
+            "runner": runner,
+            "model": model or "custom-task",
+            "revision": nb.get("revision"),
+            "trust_remote_code": bool(nb.get("trust_remote_code", False)),
+            "load_parameters": nb.get("load_parameters") or {},
+            "default_parameters": nb.get("default_parameters") or {},
+        }
+        run_source = (
+            f"# Built-in runner: {runner}\n"
+            f"NOTEBOOK_CONFIG = {json.dumps(summary, ensure_ascii=False, indent=2)}\n"
+            "print(NOTEBOOK_CONFIG)\n"
+        )
+    cells.append({
+        "cell_type": "code",
+        "id": "cell-run",
+        "metadata": {},
+        "execution_count": None,
+        "outputs": [],
+        "source": _source_lines(run_source),
+    })
+
+    return {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {"name": "python"},
+        },
+        "cells": cells,
+    }
+
+
+def _coerce_field_value(field: dict, raw_val):
+    ftype = field["type"]
+    label = field["label"]
+    if ftype in ("number", "slider"):
+        if isinstance(raw_val, bool):
+            raise Problem(400, f"字段「{label}」须为数字。", code="invalid_field_value")
+        if isinstance(raw_val, str):
+            text = raw_val.strip()
+            if not text:
+                return None
+            try:
+                num = int(text) if re.fullmatch(r"[+-]?\d+", text) else float(text)
+            except ValueError:
+                raise Problem(400, f"字段「{label}」须为数字。", code="invalid_field_value") from None
+        elif _is_number(raw_val):
+            num = raw_val
+        else:
+            raise Problem(400, f"字段「{label}」须为数字。", code="invalid_field_value")
+        if math.isnan(num) or math.isinf(num):
+            raise Problem(400, f"字段「{label}」须为有效数字。", code="invalid_field_value")
+        min_v = field.get("min")
+        max_v = field.get("max")
+        if min_v is not None and num < min_v:
+            raise Problem(400, f"字段「{label}」不能小于 {min_v}。", code="invalid_field_value")
+        if max_v is not None and num > max_v:
+            raise Problem(400, f"字段「{label}」不能大于 {max_v}。", code="invalid_field_value")
+        return num
+
+    if ftype == "checkbox":
+        if isinstance(raw_val, bool):
+            return raw_val
+        if isinstance(raw_val, str):
+            lowered = raw_val.strip().lower()
+            if lowered in ("true", "1", "yes", "on"):
+                return True
+            if lowered in ("false", "0", "no", "off"):
+                return False
+        if raw_val in (0, 1):
+            return bool(raw_val)
+        raise Problem(400, f"字段「{label}」须为布尔值。", code="invalid_field_value")
+
+    if ftype == "select":
+        allowed = [opt["value"] for opt in field.get("options") or []]
+        if raw_val in allowed:
+            return raw_val
+        for candidate in allowed:
+            if str(candidate) == str(raw_val):
+                return candidate
+        raise Problem(400, f"字段「{label}」的选项值无效。", code="invalid_field_value")
+
+    if ftype in ("image", "video", "audio", "file"):
+        items = raw_val if isinstance(raw_val, list) else [raw_val]
+        normalized_files = []
+        for entry in items:
+            if not isinstance(entry, dict) or not isinstance(entry.get("base64"), str) or not entry["base64"]:
+                raise Problem(400, f"字段「{label}」须提供有效的文件数据。", code="invalid_field_value")
+            normalized_files.append(dict(entry))
+        return normalized_files
+
+    return str(raw_val)
+
+
+_RUN_RESERVED_KEYS = frozenset({
+    "values",
+    "files",
+    "spec",
+    "auto_gpu",
+    "candidate_specs",
+    "keep_alive_seconds",
+    "use_drive_cache",
+    "drive_cache_dir",
+    "timeout_seconds",
+    "request_id",
+    "async",
+    "confirm_cu",
+    "confirmed_positive_balance",
+    "allow_hf_runtime",
+    "parameters",
+    "load_parameters",
+    "inputs",
+    "messages",
+    "image_base64",
+})
+
+
+_DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+_DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+_DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
+_DRIVE_TIMEOUT = (10, 30)
+
+
+def _drive_escape_q(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _drive_request(session, method: str, url: str, *, allow_404: bool = False, **kwargs):
+    kwargs.setdefault("timeout", _DRIVE_TIMEOUT)
+    try:
+        resp = session.request(method, url, **kwargs)
+    except requests.Timeout as exc:
+        raise Problem(
+            504,
+            "同步 Google Drive 超时，请稍后重试。",
+            code="drive_sync_failed",
+            detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+        ) from exc
+    except requests.RequestException as exc:
+        raise Problem(
+            503,
+            "连接 Google Drive 失败，请检查网络或代理设置。",
+            code="drive_sync_failed",
+            detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+        ) from exc
+    except Exception as exc:
+        if isinstance(exc, Problem):
+            raise
+        raise Problem(
+            503,
+            "请求 Google Drive 失败。",
+            code="drive_sync_failed",
+            detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+        ) from exc
+
+    status = getattr(resp, "status_code", 0)
+    if allow_404 and status == 404:
+        return None
+    if status in (401, 403):
+        raise Problem(
+            403,
+            "Google Drive 写入权限不足，请点击「重新关联 Google 账号」并勾选 Drive 权限后重试。",
+            code="drive_scope_required",
+            detail=redact_secrets((getattr(resp, "text", "") or "")[:400]),
+        )
+    if not getattr(resp, "ok", False):
+        raise Problem(
+            502,
+            f"Google Drive 同步失败（HTTP {status}）。",
+            code="drive_sync_failed",
+            detail=redact_secrets((getattr(resp, "text", "") or "")[:400]),
+        )
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise Problem(
+            502,
+            "Google Drive 返回数据解析失败。",
+            code="drive_sync_failed",
+            detail=redact_secrets(str(exc)),
+        ) from exc
+    if not isinstance(data, dict):
+        raise Problem(502, "Google Drive 返回格式异常。", code="drive_sync_failed")
+    return data
+
+
+def _drive_ensure_folder(session, name: str, parent_id: str) -> str:
+    q = (
+        f"name = '{_drive_escape_q(name)}' "
+        f"and mimeType = '{_DRIVE_FOLDER_MIME}' "
+        f"and '{_drive_escape_q(parent_id)}' in parents "
+        "and trashed = false"
+    )
+    listed = _drive_request(
+        session,
+        "GET",
+        _DRIVE_FILES_URL,
+        params={"q": q, "fields": "files(id,name)", "pageSize": 1},
+    )
+    files = listed.get("files") if isinstance(listed, dict) else None
+    if isinstance(files, list) and files and isinstance(files[0], dict) and files[0].get("id"):
+        return str(files[0]["id"])
+
+    created = _drive_request(
+        session,
+        "POST",
+        _DRIVE_FILES_URL,
+        params={"fields": "id"},
+        json={"name": name, "mimeType": _DRIVE_FOLDER_MIME, "parents": [parent_id]},
+    )
+    folder_id = created.get("id") if isinstance(created, dict) else None
+    if not folder_id:
+        raise Problem(502, "Google Drive 创建目录失败。", code="drive_sync_failed")
+    return str(folder_id)
+
+
+def _drive_find_file(session, name: str, folder_id: str) -> str | None:
+    q = (
+        f"name = '{_drive_escape_q(name)}' "
+        f"and '{_drive_escape_q(folder_id)}' in parents "
+        "and trashed = false"
+    )
+    listed = _drive_request(
+        session,
+        "GET",
+        _DRIVE_FILES_URL,
+        params={"q": q, "fields": "files(id,name)", "pageSize": 1},
+    )
+    files = listed.get("files") if isinstance(listed, dict) else None
+    if isinstance(files, list) and files and isinstance(files[0], dict) and files[0].get("id"):
+        return str(files[0]["id"])
+    return None
+
+
+def _build_multipart_related(metadata: dict, mime_type: str, content_bytes: bytes) -> tuple[str, bytes]:
+    boundary = f"panel-nb-{uuid4().hex}"
+    meta_bytes = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+    body = b"".join([
+        f"--{boundary}\r\n".encode("ascii"),
+        b"Content-Type: application/json; charset=UTF-8\r\n\r\n",
+        meta_bytes,
+        b"\r\n",
+        f"--{boundary}\r\n".encode("ascii"),
+        f"Content-Type: {mime_type}\r\n\r\n".encode("ascii"),
+        content_bytes,
+        b"\r\n",
+        f"--{boundary}--\r\n".encode("ascii"),
+    ])
+    return f"multipart/related; boundary={boundary}", body
+
+
+def _drive_upsert_file(
+    session,
+    folder_id: str,
+    filename: str,
+    mime_type: str,
+    content_bytes: bytes,
+    existing_id: str | None = None,
+) -> str:
+    file_id = existing_id or _drive_find_file(session, filename, folder_id)
+    if file_id:
+        content_type, body = _build_multipart_related({"name": filename}, mime_type, content_bytes)
+        updated = _drive_request(
+            session,
+            "PATCH",
+            f"{_DRIVE_UPLOAD_URL}/{file_id}",
+            allow_404=True,
+            params={"uploadType": "multipart", "fields": "id"},
+            headers={"Content-Type": content_type},
+            data=body,
+        )
+        if isinstance(updated, dict) and updated.get("id"):
+            return str(updated["id"])
+
+    content_type, body = _build_multipart_related(
+        {"name": filename, "parents": [folder_id]},
+        mime_type,
+        content_bytes,
+    )
+    created = _drive_request(
+        session,
+        "POST",
+        _DRIVE_UPLOAD_URL,
+        params={"uploadType": "multipart", "fields": "id"},
+        headers={"Content-Type": content_type},
+        data=body,
+    )
+    new_id = created.get("id") if isinstance(created, dict) else None
+    if not new_id:
+        raise Problem(502, f"Google Drive 上传文件 {filename} 失败。", code="drive_sync_failed")
+    return str(new_id)
+
+
+def _default_title_from_model(model: str) -> str:
+    cleaned = model.strip().rstrip("/")
+    if not cleaned:
+        return "未命名 Notebook"
+    if "://" in cleaned:
+        parsed = urlsplit(cleaned)
+        cleaned = unquote(parsed.path.strip("/"))
+        if "/tree/" in cleaned:
+            cleaned = cleaned.split("/tree/", 1)[0]
+    cleaned = cleaned.removesuffix(".git")
+    parts = [p for p in cleaned.split("/") if p]
+    return (parts[-1] if parts else cleaned)[:200]
+
+
+class NotebookStore:
+    def __init__(self, folder: str | Path):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def _path_for(self, nb_id: str) -> Path:
+        if not isinstance(nb_id, str) or not _NB_ID_RE.fullmatch(nb_id):
+            raise Problem(404, "未找到该 Notebook。", code="notebook_not_found")
+        return self.folder / f"{nb_id}.json"
+
+    def _read_unlocked(self, nb_id: str) -> dict:
+        path = self._path_for(nb_id)
+        if not path.is_file():
+            raise Problem(404, "未找到该 Notebook。", code="notebook_not_found")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Problem(
+                500,
+                "读取 Notebook 文件失败。",
+                code="corrupt_notebook",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        if not isinstance(data, dict) or data.get("id") != nb_id:
+            raise Problem(500, "Notebook 文件格式损坏。", code="corrupt_notebook")
+        return data
+
+    def _write_unlocked(self, nb: dict) -> None:
+        path = self._path_for(nb["id"])
+        tmp = path.with_suffix(".json.tmp")
+        payload = json.dumps(nb, ensure_ascii=False, indent=2)
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise Problem(
+                500,
+                "保存 Notebook 失败。",
+                code="notebook_write_failed",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+
+    def list(self) -> list[dict]:
+        with self._lock:
+            items: list[dict] = []
+            for path in self.folder.glob("*.json"):
+                if not _NB_ID_RE.fullmatch(path.stem):
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    logger.warning("Skipping corrupt notebook file %s: %s", path.name, exc)
+                    continue
+                if isinstance(data, dict) and data.get("id") == path.stem:
+                    items.append(copy.deepcopy(data))
+            items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+            return items
+
+    def get(self, nb_id: str) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._read_unlocked(nb_id))
+
+    def find_by_model(self, model: str) -> dict | None:
+        target = normalize_model_key(model)
+        if not target or target == "custom-task":
+            return None
+        for nb in self.list():
+            nb_key = normalize_model_key(nb.get("model") or "")
+            if nb_key and nb_key != "custom-task" and nb_key == target:
+                return nb
+        return None
+
+    def validate_patch(self, base: dict, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            raise Problem(400, "Notebook 更新内容须为 JSON 对象。", code="invalid_notebook_patch")
+        unknown = set(patch.keys()) - _PATCHABLE_FIELDS
+        if unknown:
+            raise Problem(
+                400,
+                f"包含不支持的 Notebook 字段：{', '.join(sorted(unknown))}。",
+                code="invalid_notebook_patch",
+            )
+        merged = copy.deepcopy(base)
+        for key, value in patch.items():
+            if key == "title":
+                if not isinstance(value, str) or not value.strip() or len(value.strip()) > 200:
+                    raise Problem(400, "标题须为 1 到 200 字符的非空文本。", code="invalid_notebook_patch")
+                merged["title"] = value.strip()
+            elif key == "description":
+                if value is None:
+                    merged["description"] = ""
+                elif not isinstance(value, str) or len(value) > 2000:
+                    raise Problem(400, "简介长度不能超过 2000 字符。", code="invalid_notebook_patch")
+                else:
+                    merged["description"] = value.strip()
+            elif key == "kind":
+                if not isinstance(value, str) or value not in NOTEBOOK_KINDS:
+                    raise Problem(400, f"不支持的任务类型：{value!r}。", code="invalid_notebook_patch")
+                merged["kind"] = value
+            elif key == "model":
+                if value is None:
+                    merged["model"] = ""
+                elif not isinstance(value, str) or len(value.strip()) > 768:
+                    raise Problem(400, "模型名称无效。", code="invalid_notebook_patch")
+                else:
+                    merged["model"] = value.strip()
+            elif key == "revision":
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    merged["revision"] = None
+                elif not isinstance(value, str) or len(value.strip()) > 256:
+                    raise Problem(400, "版本标识无效。", code="invalid_notebook_patch")
+                else:
+                    merged["revision"] = value.strip()
+            elif key == "runner":
+                if not isinstance(value, str) or value not in _VALID_RUNNERS:
+                    raise Problem(400, f"不支持的执行引擎：{value!r}。", code="invalid_notebook_patch")
+                merged["runner"] = value
+            elif key == "recommended_gpu":
+                if not isinstance(value, str) or not is_valid_gpu_accelerator(value, allow_auto=True):
+                    raise Problem(400, f"不支持的 GPU 型号：{value!r}。", code="invalid_notebook_patch")
+                merged["recommended_gpu"] = value.strip().upper()
+            elif key == "recommended_shape":
+                if not isinstance(value, str) or value not in VALID_SHAPES:
+                    raise Problem(400, f"不支持的内存规格：{value!r}。", code="invalid_notebook_patch")
+                merged["recommended_shape"] = value
+            elif key == "min_vram_gb":
+                if value is None or value == "":
+                    merged["min_vram_gb"] = None
+                elif isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 <= int(value) <= 1024):
+                    raise Problem(400, "min_vram_gb 须为 0~1024 之间的整数（GB）。", code="invalid_notebook_patch")
+                else:
+                    merged["min_vram_gb"] = int(value) if int(value) > 0 else None
+            elif key == "trust_remote_code":
+                if not isinstance(value, bool):
+                    raise Problem(400, "trust_remote_code 须为布尔值。", code="invalid_notebook_patch")
+                merged["trust_remote_code"] = value
+            elif key == "extra_packages":
+                try:
+                    merged["extra_packages"] = validate_extra_packages(value)
+                except ValueError as exc:
+                    raise Problem(400, str(exc), code="invalid_extra_packages") from None
+            elif key in ("load_parameters", "default_parameters"):
+                merged[key] = _validate_param_dict(value, key)
+            elif key in ("load_code", "run_code"):
+                merged[key] = validate_python_code(value, key)
+            elif key == "ui_schema":
+                merged["ui_schema"] = normalize_ui_schema(value)
+            elif key == "api_example":
+                if value is None:
+                    merged["api_example"] = ""
+                elif not isinstance(value, str) or len(value) > 16384:
+                    raise Problem(400, "api_example 长度不能超过 16384 字符。", code="invalid_notebook_patch")
+                elif _SECRET_LITERAL_RE.search(value):
+                    raise Problem(
+                        400,
+                        "api_example 禁止包含真实 Token 或 API Key。",
+                        code="forbidden_secret_literal",
+                    )
+                elif _API_EXAMPLE_PLATFORM_KEY_RE.search(value):
+                    raise Problem(
+                        400,
+                        "api_example 仅允许包含纯业务参数，禁止包含 spec/GPU/保活/Google Drive/Token 等工作台平台配置。",
+                        code="forbidden_platform_field",
+                    )
+                else:
+                    merged["api_example"] = value
+
+        rec_gpu = str(merged.get("recommended_gpu") or "T4").upper()
+        rec_shape = str(merged.get("recommended_shape") or "SHAPE_STANDARD").upper()
+        if rec_gpu in _SINGLE_SHAPE_GPUS and rec_shape == "SHAPE_HIGHMEM":
+            if "recommended_shape" in patch and patch.get("recommended_shape") == "SHAPE_HIGHMEM":
+                raise Problem(
+                    400,
+                    f"{rec_gpu} 仅支持 SHAPE_STANDARD，不支持 SHAPE_HIGHMEM。",
+                    code="invalid_gpu_shape",
+                )
+            merged["recommended_shape"] = "SHAPE_STANDARD"
+            rec_shape = "SHAPE_STANDARD"
+        elif rec_gpu == "AUTO" and rec_shape == "SHAPE_HIGHMEM":
+            merged["recommended_shape"] = "SHAPE_STANDARD"
+            rec_shape = "SHAPE_STANDARD"
+
+        min_vram = merged.get("min_vram_gb")
+        if (
+            rec_gpu != "AUTO"
+            and isinstance(min_vram, int)
+            and min_vram > 0
+            and any(k in patch for k in ("recommended_gpu", "recommended_shape", "min_vram_gb"))
+        ):
+            rec_vram = spec_vram_gb({"variant": "VARIANT_GPU", "accelerator": rec_gpu, "shape": rec_shape})
+            if rec_vram is not None and rec_vram < min_vram:
+                raise Problem(
+                    400,
+                    f"推荐 GPU（{rec_gpu} · {rec_vram}GB）低于 min_vram_gb（{min_vram}GB），请调整 recommended_gpu/recommended_shape 或改为 AUTO。",
+                    code="insufficient_vram",
+                )
+        return merged
+
+    def create(self, data: dict | None = None) -> dict:
+        if data is not None and not isinstance(data, dict):
+            raise Problem(400, "创建参数须为 JSON 对象。", code="invalid_notebook_patch")
+        raw = {} if data is None else dict(data)
+        custom_id = raw.pop("id", None)
+        if custom_id is None:
+            nb_id = f"nb-{uuid4().hex[:12]}"
+        else:
+            if not isinstance(custom_id, str) or not _NB_ID_RE.fullmatch(custom_id):
+                raise Problem(400, "Notebook ID 格式无效。", code="invalid_notebook_id")
+            nb_id = custom_id
+
+        kind = raw.get("kind", "inference")
+        if kind not in NOTEBOOK_KINDS:
+            raise Problem(400, f"不支持的任务类型：{kind!r}。", code="invalid_notebook_patch")
+        default_runner = "custom" if kind in ("training", "finetune", "custom") else "transformers"
+        runner = raw.get("runner", default_runner)
+        model_val = raw.get("model") if isinstance(raw.get("model"), str) else ""
+        now = _utc_now()
+        base = {
+            "id": nb_id,
+            "title": _default_title_from_model(model_val),
+            "description": "",
+            "kind": kind,
+            "model": "",
+            "revision": None,
+            "runner": runner if isinstance(runner, str) and runner in _VALID_RUNNERS else default_runner,
+            "recommended_gpu": "T4",
+            "recommended_shape": "SHAPE_STANDARD",
+            "min_vram_gb": None,
+            "extra_packages": [],
+            "trust_remote_code": False,
+            "load_parameters": {},
+            "default_parameters": {},
+            "load_code": "",
+            "run_code": "",
+            "ui_schema": default_ui_schema(kind, runner if isinstance(runner, str) else default_runner),
+            "api_example": "",
+            "chat_history": [],
+            "created_at": now,
+            "updated_at": now,
+            "synced_to_drive_at": None,
+            "drive_file_id": None,
+            "drive_ipynb_file_id": None,
+        }
+        validated = self.validate_patch(base, raw)
+        with self._lock:
+            path = self._path_for(nb_id)
+            if path.exists():
+                raise Problem(409, "该 Notebook ID 已存在。", code="notebook_exists")
+            self._write_unlocked(validated)
+            return copy.deepcopy(validated)
+
+    def update(self, nb_id: str, patch: dict) -> dict:
+        with self._lock:
+            existing = self._read_unlocked(nb_id)
+            merged = self.validate_patch(existing, patch)
+            merged["updated_at"] = _utc_now()
+            self._write_unlocked(merged)
+            return copy.deepcopy(merged)
+
+    def delete(self, nb_id: str) -> dict:
+        with self._lock:
+            path = self._path_for(nb_id)
+            if not path.is_file():
+                raise Problem(404, "未找到该 Notebook。", code="notebook_not_found")
+            try:
+                path.unlink()
+            except OSError as exc:
+                raise Problem(
+                    500,
+                    "删除 Notebook 失败。",
+                    code="notebook_delete_failed",
+                    detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                ) from exc
+            return {"deleted": True, "id": nb_id}
+
+    def append_chat(self, nb_id: str, role: str, content: str, *, updated_notebook: bool = False) -> dict:
+        if role not in ("user", "assistant"):
+            raise Problem(400, "对话角色无效。", code="invalid_chat_role")
+        if not isinstance(content, str):
+            raise Problem(400, "对话内容须为文本。", code="invalid_chat_content")
+        with self._lock:
+            nb = self._read_unlocked(nb_id)
+            history = list(nb.get("chat_history") or [])
+            history.append({
+                "role": role,
+                "content": content,
+                "timestamp": _utc_now(),
+                "updated_notebook": bool(updated_notebook),
+            })
+            nb["chat_history"] = history[-MAX_CHAT_HISTORY:]
+            nb["updated_at"] = _utc_now()
+            self._write_unlocked(nb)
+            return copy.deepcopy(nb)
+
+    def reset_chat(self, nb_id: str) -> dict:
+        with self._lock:
+            nb = self._read_unlocked(nb_id)
+            nb["chat_history"] = []
+            nb["updated_at"] = _utc_now()
+            self._write_unlocked(nb)
+            return copy.deepcopy(nb)
+
+    def mark_synced(
+        self,
+        nb_id: str,
+        *,
+        drive_file_id: str | None = None,
+        drive_ipynb_file_id: str | None = None,
+    ) -> dict:
+        with self._lock:
+            nb = self._read_unlocked(nb_id)
+            nb["synced_to_drive_at"] = _utc_now()
+            if drive_file_id:
+                nb["drive_file_id"] = str(drive_file_id)
+            if drive_ipynb_file_id:
+                nb["drive_ipynb_file_id"] = str(drive_ipynb_file_id)
+            self._write_unlocked(nb)
+            return copy.deepcopy(nb)
+
+    def build_run_payload(self, nb: dict, request_body: dict | None = None) -> dict:
+        if request_body is None:
+            req = {}
+        elif isinstance(request_body, dict):
+            req = request_body
+        else:
+            raise Problem(400, "请求体须为 JSON 对象。", code="invalid_run_request")
+
+        runner = nb.get("runner") or "transformers"
+        run_code = str(nb.get("run_code") or "")
+        if runner == "custom" and not run_code.strip():
+            raise Problem(
+                400,
+                "该 Notebook 尚未生成可运行脚本，请先让 Pi 助手生成或手动填写运行脚本。",
+                code="empty_notebook_script",
+            )
+
+        values = req.get("values")
+        if values is not None and not isinstance(values, dict):
+            raise Problem(400, "values 须为 JSON 对象。", code="invalid_run_request")
+
+        req_files = req.get("files")
+        if req_files is not None and not isinstance(req_files, list):
+            raise Problem(400, "files 须为数组。", code="invalid_run_request")
+        files: list[dict] = [dict(f) if isinstance(f, dict) else f for f in (req_files or [])]
+
+        parameters = copy.deepcopy(nb.get("default_parameters") or {})
+        load_parameters = copy.deepcopy(nb.get("load_parameters") or {})
+        prompt_parts: list[str] = []
+
+        schema_inputs = (nb.get("ui_schema") or {}).get("inputs") or []
+        has_direct_alt_input = bool(req.get("messages")) or req.get("inputs") is not None
+
+        for field in schema_inputs:
+            name = field["name"]
+            ftype = field["type"]
+            target = field["target"]
+
+            if values is not None and name in values:
+                raw_val = values[name]
+            elif name in req and (name not in _RUN_RESERVED_KEYS or (name == "prompt" and target == "prompt")):
+                raw_val = req[name]
+            elif field.get("default") is not None:
+                raw_val = field["default"]
+            else:
+                raw_val = None
+
+            is_file_field = target == "files" or ftype in ("image", "video", "audio", "file")
+            is_empty = (
+                raw_val is None
+                or (isinstance(raw_val, str) and not raw_val.strip())
+                or (isinstance(raw_val, list) and not raw_val)
+            )
+            if field.get("required") and is_empty:
+                if is_file_field and (files or req.get("image_base64")):
+                    continue
+                if target == "prompt" and has_direct_alt_input:
+                    continue
+                raise Problem(400, f"缺少必填项：{field['label']}", code="missing_required_field")
+
+            if raw_val is None or (isinstance(raw_val, list) and not raw_val):
+                continue
+            if (is_file_field or ftype in ("number", "slider")) and isinstance(raw_val, str) and not raw_val.strip():
+                continue
+            if is_file_field and files and (isinstance(raw_val, str) or (isinstance(raw_val, list) and all(isinstance(x, str) for x in raw_val))):
+                continue
+
+            coerced = _coerce_field_value(field, raw_val)
+            if coerced is None:
+                continue
+
+            if target == "prompt":
+                text_val = str(coerced)
+                if text_val:
+                    prompt_parts.append(text_val)
+            elif target == "parameters":
+                parameters[name] = coerced
+            elif target == "load_parameters":
+                load_parameters[name] = coerced
+            elif target == "files":
+                if isinstance(coerced, list):
+                    files.extend(coerced)
+                elif isinstance(coerced, dict):
+                    files.append(coerced)
+
+        if "parameters" in req and req["parameters"] is not None:
+            parameters.update(_validate_param_dict(req["parameters"], "parameters"))
+        if "load_parameters" in req and req["load_parameters"] is not None:
+            load_parameters.update(_validate_param_dict(req["load_parameters"], "load_parameters"))
+
+        prompt_val: str | None = "\n".join(prompt_parts) if prompt_parts else None
+        if prompt_val is None and "prompt" in req and req["prompt"] is not None:
+            prompt_val = str(req["prompt"])
+
+        raw_spec = req.get("spec")
+        raw_candidates = req.get("candidate_specs")
+        auto_gpu = bool(req.get("auto_gpu")) or raw_spec == "auto" or (
+            isinstance(raw_spec, dict) and raw_spec.get("mode") == "auto"
+        )
+        candidate_specs: list[dict] = []
+        if isinstance(raw_candidates, list) and raw_candidates:
+            for item in raw_candidates:
+                _check_spec_vram(nb, item)
+                candidate_specs.append(dict(item))
+            spec = dict(candidate_specs[0])
+        elif auto_gpu or (raw_spec is None and str(nb.get("recommended_gpu") or "").upper() == "AUTO"):
+            candidate_specs = qualifying_gpu_specs(nb)
+            spec = dict(candidate_specs[0])
+        else:
+            spec = raw_spec
+            if spec is None:
+                acc = nb.get("recommended_gpu") or "T4"
+                shape = "SHAPE_STANDARD" if str(acc).upper() in _SINGLE_SHAPE_GPUS else (nb.get("recommended_shape") or "SHAPE_STANDARD")
+                spec = {
+                    "variant": "VARIANT_GPU",
+                    "accelerator": acc,
+                    "shape": shape,
+                }
+            _check_spec_vram(nb, spec)
+
+        payload: dict = {
+            "notebook_id": nb["id"],
+            "runner": runner,
+            "model": nb.get("model") or "custom-task",
+            "revision": nb.get("revision"),
+            "extra_packages": list(nb.get("extra_packages") or []),
+            "trust_remote_code": bool(nb.get("trust_remote_code", False)),
+            "custom_load_code": str(nb.get("load_code") or ""),
+            "custom_infer_code": run_code,
+            "parameters": parameters,
+            "load_parameters": load_parameters,
+            "spec": spec,
+            "keep_alive_seconds": req.get("keep_alive_seconds", -1),
+            "use_drive_cache": True if "use_drive_cache" not in req else bool(req["use_drive_cache"]),
+            "drive_cache_dir": req.get("drive_cache_dir") or DEFAULT_DRIVE_CACHE_DIR,
+        }
+        if candidate_specs:
+            payload["candidate_specs"] = candidate_specs
+        if prompt_val is not None:
+            payload["prompt"] = prompt_val
+        if "inputs" in req and req["inputs"] is not None:
+            payload["inputs"] = req["inputs"]
+        if "messages" in req and req["messages"] is not None:
+            payload["messages"] = req["messages"]
+        if files:
+            payload["files"] = files
+        if "image_base64" in req and req["image_base64"] is not None:
+            payload["image_base64"] = req["image_base64"]
+        if req.get("timeout_seconds") is not None:
+            payload["timeout_seconds"] = req["timeout_seconds"]
+        if req.get("request_id") is not None:
+            payload["request_id"] = req["request_id"]
+        for flag_key in ("confirm_cu", "confirmed_positive_balance", "allow_hf_runtime"):
+            if flag_key in req:
+                payload[flag_key] = req[flag_key]
+        return payload
+
+    def build_start_payload(self, nb: dict, request_body: dict | None = None) -> dict:
+        if request_body is None:
+            req = {}
+        elif isinstance(request_body, dict):
+            req = request_body
+        else:
+            raise Problem(400, "请求体须为 JSON 对象。", code="invalid_start_request")
+
+        runner = nb.get("runner") or "transformers"
+        load_parameters = copy.deepcopy(nb.get("load_parameters") or {})
+        values = req.get("values")
+        if values is not None and not isinstance(values, dict):
+            raise Problem(400, "values 须为 JSON 对象。", code="invalid_start_request")
+        schema_inputs = (nb.get("ui_schema") or {}).get("inputs") or []
+        for field in schema_inputs:
+            if field.get("target") != "load_parameters":
+                continue
+            name = field["name"]
+            if values is not None and name in values:
+                raw_val = values[name]
+            elif name in req and name not in _RUN_RESERVED_KEYS:
+                raw_val = req[name]
+            elif field.get("default") is not None:
+                raw_val = field["default"]
+            else:
+                raw_val = None
+            if raw_val is None or (isinstance(raw_val, list) and not raw_val):
+                continue
+            if field.get("type") in ("number", "slider") and isinstance(raw_val, str) and not raw_val.strip():
+                continue
+            coerced = _coerce_field_value(field, raw_val)
+            if coerced is not None:
+                load_parameters[name] = coerced
+        if "load_parameters" in req and req["load_parameters"] is not None:
+            load_parameters.update(_validate_param_dict(req["load_parameters"], "load_parameters"))
+
+        raw_spec = req.get("spec")
+        raw_candidates = req.get("candidate_specs")
+        auto_gpu = bool(req.get("auto_gpu")) or raw_spec == "auto" or (
+            isinstance(raw_spec, dict) and raw_spec.get("mode") == "auto"
+        )
+        candidate_specs: list[dict] = []
+        if isinstance(raw_candidates, list) and raw_candidates:
+            for item in raw_candidates:
+                _check_spec_vram(nb, item)
+                candidate_specs.append(dict(item))
+            spec = dict(candidate_specs[0])
+        elif auto_gpu or (raw_spec is None and str(nb.get("recommended_gpu") or "").upper() == "AUTO"):
+            candidate_specs = qualifying_gpu_specs(nb)
+            spec = dict(candidate_specs[0])
+        else:
+            spec = raw_spec
+            if spec is None:
+                acc = nb.get("recommended_gpu") or "T4"
+                shape = "SHAPE_STANDARD" if str(acc).upper() in _SINGLE_SHAPE_GPUS else (nb.get("recommended_shape") or "SHAPE_STANDARD")
+                spec = {
+                    "variant": "VARIANT_GPU",
+                    "accelerator": acc,
+                    "shape": shape,
+                }
+            _check_spec_vram(nb, spec)
+        ka = req.get("keep_alive_seconds", -1)
+        if ka == 0:
+            ka = -1
+
+        payload: dict = {
+            "notebook_id": nb["id"],
+            "runner": runner,
+            "model": nb.get("model") or "custom-task",
+            "revision": nb.get("revision"),
+            "extra_packages": list(nb.get("extra_packages") or []),
+            "trust_remote_code": bool(nb.get("trust_remote_code", False)),
+            "custom_load_code": str(nb.get("load_code") or ""),
+            "custom_infer_code": str(nb.get("run_code") or ""),
+            "parameters": copy.deepcopy(nb.get("default_parameters") or {}),
+            "load_parameters": load_parameters,
+            "spec": spec,
+            "keep_alive_seconds": ka,
+            "use_drive_cache": True if "use_drive_cache" not in req else bool(req["use_drive_cache"]),
+            "drive_cache_dir": req.get("drive_cache_dir") or DEFAULT_DRIVE_CACHE_DIR,
+            "load_only": True,
+        }
+        if candidate_specs:
+            payload["candidate_specs"] = candidate_specs
+        if req.get("timeout_seconds") is not None:
+            payload["timeout_seconds"] = req["timeout_seconds"]
+        if req.get("request_id") is not None:
+            payload["request_id"] = req["request_id"]
+        return payload
+
+    def sync_to_drive(self, nb_id: str, session, *, drive_root_name: str = "colab-inference-cache") -> dict:
+        if (
+            not isinstance(drive_root_name, str)
+            or not drive_root_name.strip()
+            or "/" in drive_root_name
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in drive_root_name)
+        ):
+            raise Problem(400, "Drive 根目录名无效。", code="invalid_drive_root")
+        root_name = drive_root_name.strip()
+        nb = self.get(nb_id)
+
+        root_folder_id = _drive_ensure_folder(session, root_name, "root")
+        notebooks_folder_id = _drive_ensure_folder(session, "notebooks", root_folder_id)
+
+        json_bytes = json.dumps(nb, ensure_ascii=False, indent=2).encode("utf-8")
+        ipynb_bytes = json.dumps(export_ipynb(nb), ensure_ascii=False, indent=2).encode("utf-8")
+
+        json_file_id = _drive_upsert_file(
+            session,
+            notebooks_folder_id,
+            f"{nb_id}.json",
+            "application/json",
+            json_bytes,
+            existing_id=nb.get("drive_file_id"),
+        )
+        ipynb_file_id = _drive_upsert_file(
+            session,
+            notebooks_folder_id,
+            f"{nb_id}.ipynb",
+            "application/x-ipynb+json",
+            ipynb_bytes,
+            existing_id=nb.get("drive_ipynb_file_id"),
+        )
+
+        with self._lock:
+            latest = self._read_unlocked(nb_id)
+            latest["synced_to_drive_at"] = _utc_now()
+            latest["drive_file_id"] = json_file_id
+            latest["drive_ipynb_file_id"] = ipynb_file_id
+            self._write_unlocked(latest)
+            updated_nb = copy.deepcopy(latest)
+
+        return {
+            "notebook": updated_nb,
+            "synced": True,
+            "drive_file_id": json_file_id,
+            "drive_ipynb_file_id": ipynb_file_id,
+        }

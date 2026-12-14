@@ -1,0 +1,9 @@
+{
+  "name": "local-inference-pi-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0"
+  }
+}

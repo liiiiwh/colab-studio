@@ -1,0 +1,1357 @@
+"""In-process remote Colab Jupyter execution engine wrapping ColabRuntime."""
+from __future__ import annotations
+
+import base64
+import binascii
+from contextlib import contextmanager
+import inspect
+import json
+import logging
+import mimetypes
+import posixpath
+import re
+import textwrap
+import threading
+import time
+from uuid import uuid4
+
+import requests
+from colab_cli.runtime import ColabRuntime
+
+import colab_backend
+import runners
+
+logger = logging.getLogger(__name__)
+
+_RESULT_PREFIX = "COLAB_RESULT "
+_RESULT_BEGIN_PREFIX = "COLAB_RESULT_BEGIN "
+_RESULT_CHUNK_PREFIX = "COLAB_RESULT_CHUNK "
+_RESULT_END_PREFIX = "COLAB_RESULT_END "
+_RESULT_LINE_PREFIXES = (
+    _RESULT_PREFIX,
+    _RESULT_BEGIN_PREFIX,
+    _RESULT_CHUNK_PREFIX,
+    _RESULT_END_PREFIX,
+)
+_HUD_PREFIX = "COLAB_HUD "
+_HEARTBEAT_PREFIX = "COLAB_HEARTBEAT"
+_PHASE_TIMEOUTS = {
+    "load": 900.0,
+    "infer": 300.0,
+    "return": 300.0,
+}
+
+
+def _configure_ws_keepalive() -> None:
+    """Keep jupyter_kernel_client WebSocket connections alive through 60s-idle proxies."""
+    try:
+        from jupyter_kernel_client.wsclient import KernelWebSocketClient
+    except Exception:
+        return
+    if getattr(KernelWebSocketClient, "_colab_panel_ws_patched", False):
+        return
+    orig_run = KernelWebSocketClient._run_websocket
+
+    def _patched_run(self):
+        cur = getattr(self, "ping_interval", 60)
+        if cur is None or (isinstance(cur, (int, float)) and cur > 20):
+            self.ping_interval = 15
+        return orig_run(self)
+
+    KernelWebSocketClient._run_websocket = _patched_run
+    KernelWebSocketClient._colab_panel_ws_patched = True
+
+
+_configure_ws_keepalive()
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+class Cancelled(Exception):
+    pass
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _redact(text, extra_secrets: tuple[str, ...] = ()) -> str:
+    cleaned = "" if text is None else str(text)
+    for secret in extra_secrets:
+        if isinstance(secret, str) and len(secret) >= 8:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return colab_backend.redact_secrets(cleaned)
+
+
+class _StreamLogForwarder:
+    """Line-buffered stream forwarder that hides COLAB_RESULT/COLAB_HUD lines and redacts secrets."""
+
+    def __init__(self, on_log, extra_secrets: tuple[str, ...] = (), on_hud=None):
+        self._on_log = on_log
+        self._on_hud = on_hud
+        self._extra_secrets = extra_secrets
+        self._buffers: dict[str, str] = {}
+        self._skipping_result: dict[str, bool] = {}
+
+    def _emit_line(self, stream_name: str, raw_line: str) -> None:
+        if stream_name == "stdout" and (
+            raw_line.startswith(_RESULT_LINE_PREFIXES) or raw_line.strip() == _HEARTBEAT_PREFIX
+        ):
+            return
+        if stream_name == "stdout" and raw_line.startswith(_HUD_PREFIX):
+            if self._on_hud is not None:
+                raw_json = raw_line[len(_HUD_PREFIX) :].strip()
+                try:
+                    parsed = json.loads(raw_json)
+                except ValueError:
+                    return
+                if isinstance(parsed, dict):
+                    self._on_hud(parsed)
+            return
+        if self._on_log is None:
+            return
+        if "\r" in raw_line:
+            segments = [seg for seg in raw_line.split("\r") if seg]
+            raw_line = segments[-1] if segments else ""
+        cleaned = _strip_ansi(raw_line).strip()
+        if not cleaned:
+            return
+        self._on_log(_redact(cleaned, self._extra_secrets))
+
+    def feed(self, output: dict) -> None:
+        if (self._on_log is None and self._on_hud is None) or not isinstance(output, dict):
+            return
+        name = output.get("name")
+        if output.get("output_type") not in (None, "stream") or name not in ("stdout", "stderr"):
+            return
+        chunk = output.get("text")
+        if not isinstance(chunk, str) or not chunk:
+            return
+        chunk = chunk.replace("\r\n", "\n")
+
+        if self._skipping_result.get(name):
+            nl = chunk.find("\n")
+            if nl == -1:
+                return
+            self._skipping_result[name] = False
+            chunk = chunk[nl + 1 :]
+            if not chunk:
+                return
+
+        buf = self._buffers.get(name, "") + chunk
+        while True:
+            if name == "stdout" and buf.startswith(_RESULT_LINE_PREFIXES):
+                nl = buf.find("\n")
+                if nl == -1:
+                    self._buffers[name] = ""
+                    self._skipping_result[name] = True
+                    return
+                buf = buf[nl + 1 :]
+                continue
+            nl = buf.find("\n")
+            if nl == -1:
+                break
+            line = buf[:nl]
+            buf = buf[nl + 1 :]
+            self._emit_line(name, line)
+
+        self._buffers[name] = buf
+
+    def flush(self) -> None:
+        if self._on_log is None and self._on_hud is None:
+            return
+        for name in list(self._buffers):
+            rem = self._buffers.pop(name, "")
+            if rem and not self._skipping_result.get(name):
+                self._emit_line(name, rem)
+            self._skipping_result[name] = False
+
+
+def _extract_error_problem(
+    error_item: dict,
+    phase: str,
+    *,
+    code: str = "remote_execution_error",
+    extra_secrets: tuple[str, ...] = (),
+) -> colab_backend.Problem:
+    raw_ename = error_item.get("ename") or "Error"
+    ename = _redact(_strip_ansi(str(raw_ename)), extra_secrets).strip() or "Error"
+    raw_evalue = error_item.get("evalue") or ""
+    evalue = _redact(_strip_ansi(str(raw_evalue)), extra_secrets).strip()
+    short_evalue = " ".join(evalue.splitlines())[:300]
+    message = f"Colab {phase} · {ename}: {short_evalue}" if short_evalue else f"Colab {phase} · {ename}"
+
+    raw_tb = error_item.get("traceback")
+    if isinstance(raw_tb, list):
+        tb_text = "\n".join(str(line) for line in raw_tb)
+    elif isinstance(raw_tb, str):
+        tb_text = raw_tb
+    else:
+        tb_text = ""
+    cleaned_tb = _redact(_strip_ansi(tb_text), extra_secrets)
+    tb_lines = [line for line in cleaned_tb.splitlines() if line.strip()][-25:]
+    detail = "\n".join(tb_lines)[-4000:] if tb_lines else (f"{ename}: {evalue}".strip(": ") or None)
+    return colab_backend.Problem(502, message, code=code, detail=detail)
+
+
+def _raise_if_remote_error(
+    outputs: list[dict],
+    phase: str,
+    *,
+    code: str = "remote_execution_error",
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    for item in outputs or ():
+        if isinstance(item, dict) and item.get("output_type") == "error":
+            raise _extract_error_problem(item, phase, code=code, extra_secrets=extra_secrets)
+
+
+def _parse_colab_result(outputs: list[dict], phase: str, extra_secrets: tuple[str, ...] = ()) -> dict:
+    stdout = "".join(
+        item.get("text", "")
+        for item in outputs
+        if isinstance(item, dict) and item.get("name") == "stdout" and isinstance(item.get("text"), str)
+    )
+    lines = stdout.splitlines()
+
+    chunk_totals: dict[str, int] = {}
+    chunk_parts: dict[str, dict[int, str]] = {}
+    last_raw_json: str | None = None
+    incomplete_chunk_error: str | None = None
+
+    for line in lines:
+        if line.startswith(_RESULT_PREFIX):
+            last_raw_json = line[len(_RESULT_PREFIX) :]
+            incomplete_chunk_error = None
+        elif line.startswith(_RESULT_BEGIN_PREFIX):
+            rest = line[len(_RESULT_BEGIN_PREFIX) :].strip().split()
+            if len(rest) == 2 and rest[1].isdigit():
+                cid = rest[0]
+                chunk_totals[cid] = int(rest[1])
+                chunk_parts[cid] = {}
+        elif line.startswith(_RESULT_CHUNK_PREFIX):
+            rest = line[len(_RESULT_CHUNK_PREFIX) :].split(" ", 2)
+            if len(rest) == 3 and rest[1].isdigit():
+                cid, idx_s, piece = rest
+                if cid in chunk_parts:
+                    chunk_parts[cid][int(idx_s)] = piece
+        elif line.startswith(_RESULT_END_PREFIX):
+            cid = line[len(_RESULT_END_PREFIX) :].strip()
+            total = chunk_totals.get(cid)
+            parts = chunk_parts.get(cid)
+            if total is not None and parts is not None:
+                if len(parts) == total and all(i in parts for i in range(total)):
+                    last_raw_json = "".join(parts[i] for i in range(total))
+                    incomplete_chunk_error = None
+                else:
+                    incomplete_chunk_error = f"chunked result {cid} incomplete ({len(parts)}/{total} chunks)"
+
+    if last_raw_json is not None:
+        try:
+            parsed = json.loads(last_raw_json)
+        except ValueError as exc:
+            raise colab_backend.Problem(
+                502,
+                f"Colab {phase} 返回了无法解析的结果。",
+                code="invalid_kernel_result",
+                detail=_redact(last_raw_json[:500], extra_secrets),
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise colab_backend.Problem(
+                502,
+                f"Colab {phase} 返回的结果格式无效。",
+                code="invalid_kernel_result",
+                detail=_redact(last_raw_json[:500], extra_secrets),
+            )
+        return parsed
+
+    if incomplete_chunk_error:
+        raise colab_backend.Problem(
+            502,
+            f"Colab {phase} 分片结果传输不完整。",
+            code="invalid_kernel_result",
+            detail=incomplete_chunk_error,
+        )
+
+    tail_lines = [line for line in _strip_ansi(stdout).splitlines() if line.strip()][-15:]
+    tail = _redact("\n".join(tail_lines)[-2000:], extra_secrets) or None
+    raise colab_backend.Problem(
+        502,
+        f"Colab {phase} 未返回结构化结果。",
+        code="missing_kernel_result",
+        detail=tail,
+    )
+
+
+def _sanitize_filename(raw_name, index: int) -> str:
+    base = str(raw_name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        cleaned = f"file_{index}"
+    if len(cleaned) > 100:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and 0 < len(ext) <= 16:
+            cleaned = f"{stem[: 100 - len(ext) - 1]}.{ext}"
+        else:
+            cleaned = cleaned[:100]
+    return f"{index:02d}_{cleaned}"
+
+
+def _prepare_infer_script(runner: str, payload: dict, custom_infer_code: str) -> str:
+    raw_files = payload.get("files")
+    if raw_files is None or raw_files == []:
+        return runners.build_infer_script(
+            runner,
+            payload=payload,
+            staged_files=[],
+            custom_infer_code=custom_infer_code,
+        )
+    if not isinstance(raw_files, list):
+        raise ValueError("payload['files'] must be a list of file objects.")
+
+    stage_dir = f"/tmp/panel-in-{uuid4().hex}"
+    staged_files: list[dict] = []
+    staging_entries: list[tuple[str, str]] = []
+    for idx, item in enumerate(raw_files):
+        if not isinstance(item, dict):
+            raise ValueError(f"payload['files'][{idx}] must be a dict.")
+        raw_b64 = item.get("base64")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise ValueError(f"payload['files'][{idx}] requires a non-empty base64 string.")
+        cleaned_b64 = _WHITESPACE_RE.sub("", raw_b64)
+        try:
+            base64.b64decode(cleaned_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"payload['files'][{idx}] contains invalid base64 data.") from exc
+
+        unique_name = _sanitize_filename(item.get("name"), idx)
+        raw_mime = item.get("mime")
+        mime = (
+            raw_mime.strip()
+            if isinstance(raw_mime, str) and raw_mime.strip()
+            else (mimetypes.guess_type(unique_name)[0] or "application/octet-stream")
+        )
+        remote_path = posixpath.join(stage_dir, unique_name)
+        staged_files.append({"name": unique_name, "mime": mime, "path": remote_path})
+        staging_entries.append((remote_path, cleaned_b64))
+
+    infer_payload = {k: v for k, v in payload.items() if k != "files"}
+    if any(f["mime"].startswith("image/") for f in staged_files):
+        infer_payload.pop("image_base64", None)
+
+    infer_script = runners.build_infer_script(
+        runner,
+        payload=infer_payload,
+        staged_files=staged_files,
+        custom_infer_code=custom_infer_code,
+    )
+    indented_infer = textwrap.indent(infer_script.rstrip(), "    ")
+    return (
+        f"_panel_stage_dir = {stage_dir!r}\n"
+        "try:\n"
+        "    def _panel_stage_inputs(_stage_dir):\n"
+        "        import base64, os\n"
+        "        os.makedirs(_stage_dir, exist_ok=True)\n"
+        f"        for _path, _b64 in {staging_entries!r}:\n"
+        "            with open(_path, 'wb') as _wf:\n"
+        "                _wf.write(base64.b64decode(_b64))\n"
+        "    _panel_stage_inputs(_panel_stage_dir)\n"
+        "    del _panel_stage_inputs\n"
+        f"{indented_infer}\n"
+        "finally:\n"
+        "    import shutil as _panel_shutil\n"
+        "    globals().pop('_panel_stage_inputs', None)\n"
+        "    _panel_shutil.rmtree(_panel_stage_dir, ignore_errors=True)\n"
+        "    del _panel_shutil\n"
+        "    del _panel_stage_dir\n"
+    )
+
+
+def _send_colab_reply(wsclient, deserialize_msg: dict, msg_id) -> None:
+    """Answer an intercepted colab_request so the remote kernel stops waiting."""
+    reply = wsclient.session.msg(
+        "input_reply",
+        {"value": {"type": "colab_reply", "colab_msg_id": msg_id}},
+    )
+    if isinstance(deserialize_msg, dict) and "header" in deserialize_msg:
+        reply["parent_header"] = deserialize_msg["header"]
+    wsclient.stdin_channel.send(reply)
+
+
+def _kernel_execution_state(
+    connection: dict | None,
+    kernel_id: str | None,
+    *,
+    timeout: float = 5.0,
+    extra_secrets: tuple[str, ...] = (),
+) -> str | None:
+    if not kernel_id or not isinstance(connection, dict):
+        return None
+    base_url = str(connection.get("url") or "").strip().rstrip("/")
+    token = str(connection.get("token") or "").strip()
+    if not base_url.startswith(("http://", "https://")):
+        return None
+    headers = {"X-Colab-Client-Agent": "colab-cli"}
+    if token:
+        headers["X-Colab-Runtime-Proxy-Token"] = token
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        resp = requests.get(f"{base_url}/api/kernels/{kernel_id}", headers=headers, timeout=timeout)
+        if resp.ok:
+            data = resp.json()
+            if isinstance(data, dict) and isinstance(data.get("execution_state"), str):
+                return data["execution_state"]
+    except Exception as exc:
+        logger.debug("Kernel status check skipped: %s", _redact(exc, extra_secrets))
+    return None
+
+
+def _ensure_kernel_idle(
+    connection: dict | None,
+    kernel_id: str | None,
+    *,
+    cancel_event=None,
+    on_log=None,
+    extra_secrets: tuple[str, ...] = (),
+    max_wait: float = 12.0,
+) -> None:
+    """If a reused Colab kernel is still busy from a cancelled run, interrupt and wait for idle."""
+    state = _kernel_execution_state(connection, kernel_id, timeout=4.0, extra_secrets=extra_secrets)
+    if state != "busy":
+        return
+    if on_log is not None:
+        on_log("检测到远端 GPU 内核仍有残留任务，正在发送中断信号…")
+    interrupt_kernel(connection, kernel_id, allow_http=True, timeout=8.0, extra_secrets=extra_secrets)
+    deadline = time.monotonic() + max_wait
+    re_sent = False
+    while time.monotonic() < deadline:
+        if _sleep_cancelable(1.0, cancel_event):
+            raise Cancelled()
+        cur = _kernel_execution_state(connection, kernel_id, timeout=4.0, extra_secrets=extra_secrets)
+        if cur != "busy":
+            return
+        if not re_sent and (deadline - time.monotonic()) < (max_wait / 2.0):
+            re_sent = True
+            interrupt_kernel(connection, kernel_id, allow_http=True, timeout=8.0, extra_secrets=extra_secrets)
+
+
+def interrupt_kernel(
+    connection: dict | None,
+    kernel_id: str | None,
+    *,
+    rt=None,
+    allow_http: bool = True,
+    timeout: float = 8.0,
+    extra_secrets: tuple[str, ...] = (),
+) -> bool:
+    """Send a Jupyter SIGINT interrupt to the remote Colab kernel so GPU work stops immediately."""
+    manager = getattr(getattr(rt, "_kernel_client", None), "_manager", None)
+    if manager is not None and callable(getattr(manager, "interrupt_kernel", None)):
+        try:
+            manager.interrupt_kernel(timeout=timeout)
+            return True
+        except Exception as exc:
+            logger.debug("Kernel manager interrupt failed: %s", _redact(exc, extra_secrets))
+
+    if not allow_http or not isinstance(connection, dict):
+        return False
+    kid = kernel_id or getattr(rt, "kernel_id", None)
+    base_url = str(connection.get("url") or "").strip().rstrip("/")
+    token = str(connection.get("token") or "").strip()
+    if not kid or not base_url.startswith(("http://", "https://")):
+        return False
+    headers = {"X-Colab-Client-Agent": "colab-cli"}
+    if token:
+        headers["X-Colab-Runtime-Proxy-Token"] = token
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        resp = requests.post(
+            f"{base_url}/api/kernels/{kid}/interrupt",
+            headers=headers,
+            timeout=timeout,
+        )
+        return 200 <= resp.status_code < 300
+    except Exception as exc:
+        logger.debug("HTTP kernel interrupt failed: %s", _redact(exc, extra_secrets))
+        return False
+
+
+def _inject_kernel_secret(
+    rt,
+    var_name: str,
+    prompt_label: str,
+    secret_value: str,
+    *,
+    timeout: float = 30.0,
+    connection: dict | None = None,
+    kernel_id: str | None = None,
+    allow_http_interrupt: bool = False,
+    extra_secrets: tuple[str, ...] = (),
+):
+    """Deliver a secret into kernel memory via Jupyter stdin without embedding it in code.
+
+    jupyter_kernel_client.execute_interactive expects stdin_hook(msg) to call ws.input(val)
+    directly rather than using its return value, while test fakes inspect the return value.
+    If execution fails or drops mid-stdin, immediately interrupt the kernel so getpass()
+    never leaves the remote kernel deadlocked waiting on stdin.
+    """
+    def _send_secret(_msg):
+        manager = getattr(getattr(rt, "_kernel_client", None), "_manager", None)
+        ws = getattr(manager, "client", None)
+        if ws is not None and callable(getattr(ws, "input", None)):
+            ws.input(secret_value)
+        return secret_value
+
+    try:
+        return rt.execute_code(
+            f"from getpass import getpass\n{var_name} = getpass({prompt_label!r})",
+            allow_stdin=True,
+            stdin_hook=_send_secret,
+            timeout=timeout,
+        )
+    except Exception:
+        interrupt_kernel(
+            connection,
+            getattr(rt, "kernel_id", None) or kernel_id,
+            rt=rt,
+            allow_http=allow_http_interrupt,
+            timeout=6.0,
+            extra_secrets=extra_secrets,
+        )
+        raise
+
+
+def _build_mount_drive_script(subdirs: dict[str, str]) -> str:
+    return (
+        "def _panel_mount_drive():\n"
+        "    import json, os\n"
+        f"    subdirs = {subdirs!r}\n"
+        "    already = os.path.ismount('/content/drive') or os.path.isdir('/content/drive/MyDrive')\n"
+        "    if not already:\n"
+        "        from google.colab import drive\n"
+        "        drive.mount('/content/drive', timeout_ms=600000)\n"
+        "        if not (os.path.ismount('/content/drive') or os.path.isdir('/content/drive/MyDrive')):\n"
+        "            raise RuntimeError('Google Drive 挂载完成后未发现 /content/drive/MyDrive。')\n"
+        "    for d in subdirs.values():\n"
+        "        os.makedirs(d, exist_ok=True)\n"
+        "    print(\n"
+        "        'COLAB_RESULT '\n"
+        "        + json.dumps(\n"
+        "            {\n"
+        "                'mounted': True,\n"
+        "                'reused': bool(already),\n"
+        "                'mode': 'fuse',\n"
+        "                'cache_dir': subdirs['root'],\n"
+        "                'subdirs': subdirs,\n"
+        "            },\n"
+        "            ensure_ascii=False,\n"
+        "        )\n"
+        "    )\n"
+        "\n"
+        "_panel_mount_drive()\n"
+        "del _panel_mount_drive\n"
+    )
+
+
+def _build_drive_api_setup_script(
+    drive_segments: list[str],
+    local_subdirs: dict[str, str],
+    drive_cache_dir: str,
+) -> str:
+    return (
+        "def _panel_setup_drive_api():\n"
+        "    import json, os, time\n"
+        "    import requests\n"
+        f"    segments = {drive_segments!r}\n"
+        f"    local_subdirs = {local_subdirs!r}\n"
+        f"    drive_cache_dir = {drive_cache_dir!r}\n"
+        "    raw_auth = globals().pop('_drive_api_auth_json', '')\n"
+        "    try:\n"
+        "        auth_info = json.loads(raw_auth) if raw_auth else {}\n"
+        "    except Exception:\n"
+        "        auth_info = {}\n"
+        "    token = auth_info.get('access_token') or ''\n"
+        "    quota_project = auth_info.get('quota_project') or ''\n"
+        "    if not token:\n"
+        "        raise RuntimeError('缺少 Google Drive API 访问令牌。')\n"
+        "    try:\n"
+        "        meta_path = os.path.join(local_subdirs['root'], '.drive_api_meta.json')\n"
+        "        already = os.path.isfile(meta_path)\n"
+        "        for d in local_subdirs.values():\n"
+        "            os.makedirs(d, exist_ok=True)\n"
+        "        # Optional compatibility symlink if /content exists and FUSE is not mounted\n"
+        "        try:\n"
+        "            if os.path.isdir('/content') and not os.path.ismount('/content/drive'):\n"
+        "                parent_dir = os.path.dirname(drive_cache_dir)\n"
+        "                os.makedirs(parent_dir, exist_ok=True)\n"
+        "                if not os.path.lexists(drive_cache_dir):\n"
+        "                    os.symlink(local_subdirs['root'], drive_cache_dir)\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "        headers = {'Authorization': 'Bearer ' + token}\n"
+        "        if quota_project:\n"
+        "            headers['X-Goog-User-Project'] = quota_project\n"
+        "        sess = requests.Session()\n"
+        "        sess.headers.update(headers)\n"
+        "        files_url = 'https://www.googleapis.com/drive/v3/files'\n"
+        "        folder_mime = 'application/vnd.google-apps.folder'\n"
+        "        def _esc(val):\n"
+        "            return str(val).replace('\\\\', '\\\\\\\\').replace(\"'\", \"\\\\'\")\n"
+        "        def _req(method, url, **kw):\n"
+        "            last = None\n"
+        "            for attempt in range(4):\n"
+        "                try:\n"
+        "                    r = sess.request(method, url, timeout=(10, 30), **kw)\n"
+        "                    if r.status_code in (429, 500, 502, 503, 504) and attempt < 3:\n"
+        "                        time.sleep(0.5 * (2 ** attempt))\n"
+        "                        continue\n"
+        "                    return r\n"
+        "                except requests.RequestException as exc:\n"
+        "                    last = exc\n"
+        "                    if attempt < 3:\n"
+        "                        time.sleep(0.5 * (2 ** attempt))\n"
+        "                        continue\n"
+        "                    raise\n"
+        "            raise last\n"
+        "        def _ensure_folder(parent_id, name):\n"
+        "            q = f\"'{_esc(parent_id)}' in parents and trashed = false and name = '{_esc(name)}' and mimeType = '{folder_mime}'\"\n"
+        "            r = _req('GET', files_url, params={'q': q, 'spaces': 'drive', 'fields': 'files(id,name)', 'pageSize': 10})\n"
+        "            if not r.ok:\n"
+        "                raise RuntimeError(f'Google Drive API 查询目录失败（HTTP {r.status_code}）：{r.text[:240]}')\n"
+        "            items = (r.json().get('files') or [])\n"
+        "            if items:\n"
+        "                return items[0]['id']\n"
+        "            cr = _req('POST', files_url, params={'fields': 'id,name'}, json={'name': name, 'mimeType': folder_mime, 'parents': [parent_id]})\n"
+        "            if not cr.ok:\n"
+        "                raise RuntimeError(f'Google Drive API 创建目录失败（HTTP {cr.status_code}）：{cr.text[:240]}')\n"
+        "            return cr.json()['id']\n"
+        "        cur = 'root'\n"
+        "        for seg in segments:\n"
+        "            cur = _ensure_folder(cur, seg)\n"
+        "        hf_cache_id = _ensure_folder(cur, 'hf-cache')\n"
+        "        ultralytics_id = _ensure_folder(cur, 'ultralytics')\n"
+        "        outputs_id = _ensure_folder(cur, 'outputs')\n"
+        "        # List cached model repos in hf-cache\n"
+        "        q_repos = f\"'{_esc(hf_cache_id)}' in parents and trashed = false and mimeType = '{folder_mime}'\"\n"
+        "        rr = _req('GET', files_url, params={'q': q_repos, 'spaces': 'drive', 'fields': 'files(id,name)', 'pageSize': 100})\n"
+        "        cached_repos = []\n"
+        "        if rr.ok:\n"
+        "            for f in (rr.json().get('files') or []):\n"
+        "                n = f.get('name') or ''\n"
+        "                if n.startswith('models--'):\n"
+        "                    cached_repos.append(n[len('models--'):].replace('--', '/'))\n"
+        "        meta = {\n"
+        "            'mode': 'drive_api',\n"
+        "            'drive_root_id': cur,\n"
+        "            'hf_cache_folder_id': hf_cache_id,\n"
+        "            'ultralytics_folder_id': ultralytics_id,\n"
+        "            'outputs_folder_id': outputs_id,\n"
+        "            'local_subdirs': local_subdirs,\n"
+        "            'drive_cache_dir': drive_cache_dir,\n"
+        "        }\n"
+        "        with open(meta_path, 'w', encoding='utf-8') as mf:\n"
+        "            json.dump(meta, mf, ensure_ascii=False)\n"
+        "        if cached_repos:\n"
+        "            print(f\"[drive-api] 已直连 Google Drive 缓存（免浏览器授权），已有模型：{'、'.join(sorted(cached_repos)[:8])}\", flush=True)\n"
+        "        else:\n"
+        "            print('[drive-api] 已直连 Google Drive 缓存（免浏览器授权），尚无模型缓存，将按需从远端下载并同步到 Drive', flush=True)\n"
+        "        print(\n"
+        "            'COLAB_RESULT '\n"
+        "            + json.dumps(\n"
+        "                {\n"
+        "                    'mounted': True,\n"
+        "                    'reused': bool(already),\n"
+        "                    'mode': 'drive_api',\n"
+        "                    'cache_dir': local_subdirs['root'],\n"
+        "                    'subdirs': local_subdirs,\n"
+        "                    'drive_root_id': cur,\n"
+        "                    'hf_cache_folder_id': hf_cache_id,\n"
+        "                    'ultralytics_folder_id': ultralytics_id,\n"
+        "                    'outputs_folder_id': outputs_id,\n"
+        "                },\n"
+        "                ensure_ascii=False,\n"
+        "            )\n"
+        "        )\n"
+        "    finally:\n"
+        "        token = None\n"
+        "        auth_info = None\n"
+        "        raw_auth = None\n"
+        "        globals().pop('_drive_api_auth_json', None)\n"
+        "\n"
+        "_panel_setup_drive_api()\n"
+        "del _panel_setup_drive_api\n"
+    )
+
+
+def _is_cancelled(cancel_event) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+@contextmanager
+def _managed_runtime(
+    connection,
+    *,
+    kernel_id,
+    cancel_event,
+    runtime_factory,
+    extra_secrets: tuple[str, ...] = (),
+    on_cancel_interrupt=None,
+):
+    if _is_cancelled(cancel_event):
+        raise Cancelled()
+
+    rt = runtime_factory(connection["url"], connection["token"], kernel_id=kernel_id)
+    stop_lock = threading.Lock()
+    stopped = False
+    interrupted = False
+
+    def interrupt_once() -> None:
+        nonlocal interrupted
+        with stop_lock:
+            if interrupted:
+                return
+            interrupted = True
+        kid = getattr(rt, "kernel_id", None) or kernel_id
+        sent = interrupt_kernel(
+            connection,
+            kid,
+            rt=rt,
+            allow_http=(runtime_factory is ColabRuntime),
+            timeout=8.0,
+            extra_secrets=extra_secrets,
+        )
+        if sent and callable(on_cancel_interrupt):
+            try:
+                on_cancel_interrupt()
+            except Exception:
+                pass
+
+    def stop_once() -> None:
+        nonlocal stopped
+        manager = getattr(getattr(rt, "_kernel_client", None), "_manager", None)
+        ws = getattr(manager, "client", None)
+        if ws is not None:
+            # Wake jupyter_kernel_client.wsclient.execute_interactive() immediately:
+            # ColabRuntime.stop() closes the socket without clearing connection_ready
+            # or signaling _message_received, which otherwise leaves mount_drive
+            # blocked until its 180s timeout expires.
+            ready = getattr(ws, "connection_ready", None)
+            if ready is not None and hasattr(ready, "clear"):
+                ready.clear()
+            received = getattr(ws, "_message_received", None)
+            if received is not None and hasattr(received, "set"):
+                received.set()
+            conn_thread = getattr(ws, "connection_thread", None)
+            if conn_thread is not None and threading.current_thread() is conn_thread:
+                # Never call rt.stop() from inside ws.connection_thread (e.g., drivefs_hook),
+                # because stop_channels() calls connection_thread.join() and raises
+                # RuntimeError("cannot join current thread"). Close the socket here and let
+                # _managed_runtime's finally block call rt.stop() on the worker thread.
+                try:
+                    ks = getattr(ws, "kernel_socket", None)
+                    if ks is not None:
+                        ks.close()
+                except Exception as exc:
+                    logger.debug("Error closing kernel socket from hook thread: %s", _redact(exc, extra_secrets))
+                return
+        with stop_lock:
+            if stopped:
+                return
+            stopped = True
+        try:
+            rt.stop()
+        except Exception as exc:
+            logger.debug("Error stopping ColabRuntime: %s", _redact(exc, extra_secrets))
+
+    done_event = threading.Event()
+    watcher: threading.Thread | None = None
+    if cancel_event is not None:
+
+        def _watch_cancel() -> None:
+            while not done_event.is_set():
+                if cancel_event.wait(0.05):
+                    if not done_event.is_set():
+                        interrupt_once()
+                        stop_once()
+                    return
+
+        watcher = threading.Thread(target=_watch_cancel, name="kernel-cancel-watcher", daemon=True)
+        watcher.start()
+
+    try:
+        yield rt, stop_once
+    finally:
+        done_event.set()
+        if _is_cancelled(cancel_event):
+            interrupt_once()
+        stop_once()
+        if watcher is not None:
+            watcher.join(timeout=0.5)
+
+
+def mount_drive(
+    connection,
+    *,
+    kernel_id,
+    drive_cache_dir,
+    session,
+    cancel_event,
+    on_log=None,
+    on_drive_auth=None,
+    drive_api_auth=None,
+    runtime_factory=None,
+    drive_propagator=None,
+    timeout=180.0,
+    auth_wait_timeout=300.0,
+    auth_poll_interval=2.5,
+) -> tuple[str | None, dict]:
+    runtime_factory = ColabRuntime if runtime_factory is None else runtime_factory
+    drive_propagator = colab_backend.propagate_drive_credentials if drive_propagator is None else drive_propagator
+    if on_drive_auth is not None and auth_wait_timeout > 0 and not drive_api_auth:
+        timeout = max(float(timeout), float(auth_wait_timeout) + 90.0)
+    try:
+        subdirs = runners.drive_cache_subdirs(drive_cache_dir)
+    except ValueError as exc:
+        raise colab_backend.Problem(400, str(exc), code="invalid_drive_cache_dir") from exc
+
+    drive_token = (
+        drive_api_auth.get("access_token")
+        if isinstance(drive_api_auth, dict) and isinstance(drive_api_auth.get("access_token"), str)
+        else None
+    )
+    extra_secrets = tuple(s for s in (connection.get("token"), drive_token) if isinstance(s, str) and s)
+
+    def _log(msg: str) -> None:
+        if on_log is not None:
+            on_log(_redact(msg, extra_secrets))
+
+    if drive_token:
+        _log("正在直连 Google Drive API 缓存（免浏览器授权）…")
+        drive_segments = runners.drive_folder_segments(drive_cache_dir)
+        local_subdirs = runners.local_drive_cache_subdirs(drive_cache_dir)
+        api_script = _build_drive_api_setup_script(drive_segments, local_subdirs, subdirs["root"])
+        auth_json = json.dumps(
+            {
+                "access_token": drive_token,
+                "quota_project": drive_api_auth.get("quota_project") or "",
+            }
+        )
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            forwarder = _StreamLogForwarder(on_log, extra_secrets)
+            received_any = False
+
+            def _feed_api(item):
+                nonlocal received_any
+                received_any = True
+                forwarder.feed(item)
+
+            with _managed_runtime(
+                connection,
+                kernel_id=kernel_id,
+                cancel_event=cancel_event,
+                runtime_factory=runtime_factory,
+                extra_secrets=extra_secrets,
+            ) as (rt, _stop_once):
+                try:
+                    auth_outputs = _inject_kernel_secret(
+                        rt,
+                        "_drive_api_auth_json",
+                        "Drive API auth",
+                        auth_json,
+                        timeout=30,
+                        connection=connection,
+                        kernel_id=kernel_id,
+                        allow_http_interrupt=(runtime_factory is ColabRuntime),
+                        extra_secrets=extra_secrets,
+                    )
+                    if _is_cancelled(cancel_event):
+                        raise Cancelled()
+                    _raise_if_remote_error(
+                        auth_outputs,
+                        "mount_drive",
+                        code="drive_mount_failed",
+                        extra_secrets=extra_secrets,
+                    )
+                    outputs = rt.execute_code(api_script, output_hook=_feed_api, timeout=min(float(timeout), 120.0))
+                except Cancelled:
+                    raise
+                except colab_backend.Problem:
+                    raise
+                except TimeoutError as exc:
+                    forwarder.flush()
+                    if _is_cancelled(cancel_event):
+                        raise Cancelled() from exc
+                    raise colab_backend.Problem(
+                        504,
+                        "Google Drive API 直连初始化超时。",
+                        code="phase_timeout",
+                        detail=_redact(str(exc), extra_secrets),
+                    ) from exc
+                except Exception as exc:
+                    forwarder.flush()
+                    if _is_cancelled(cancel_event):
+                        raise Cancelled() from exc
+                    if not received_any and attempt + 1 < max_attempts and _is_retryable_ws_connect_error(exc):
+                        _log(
+                            f"Colab mount_drive 内核 WebSocket 连接抖动（{type(exc).__name__}），正在自动重连（第 {attempt + 1}/{max_attempts - 1} 次）…"
+                        )
+                        if _sleep_cancelable(1.5, cancel_event):
+                            raise Cancelled() from exc
+                        continue
+                    raise colab_backend.Problem(
+                        502,
+                        f"Colab mount_drive 远端通信失败：{type(exc).__name__}",
+                        code="kernel_transport_error",
+                        detail=_redact(str(exc), extra_secrets),
+                    ) from exc
+
+                forwarder.flush()
+                if _is_cancelled(cancel_event):
+                    raise Cancelled()
+                _raise_if_remote_error(outputs, "mount_drive", code="drive_mount_failed", extra_secrets=extra_secrets)
+                result = _parse_colab_result(outputs, "mount_drive", extra_secrets)
+                return rt.kernel_id, result
+        raise colab_backend.Problem(502, "Colab mount_drive 多次重连仍失败。", code="kernel_transport_error")
+
+    def _notify_drive_auth(url: str | None) -> None:
+        if on_drive_auth is not None:
+            try:
+                on_drive_auth(url)
+            except Exception as cb_exc:
+                logger.debug("on_drive_auth callback failed: %s", _redact(cb_exc, extra_secrets))
+
+    script = _build_mount_drive_script(subdirs)
+    max_attempts = 3
+    active_kernel_id = kernel_id
+    for attempt in range(max_attempts):
+        auth_needed: str | None = None
+        hook_error: Exception | None = None
+        authorized_in_hook = False
+        reply_failed = False
+        hook_triggered = False
+        forwarder = _StreamLogForwarder(on_log, extra_secrets)
+        with _managed_runtime(
+            connection,
+            kernel_id=active_kernel_id,
+            cancel_event=cancel_event,
+            runtime_factory=runtime_factory,
+            extra_secrets=extra_secrets,
+        ) as (rt, stop_once):
+
+            def drivefs_hook(deserialize_msg, wsclient):
+                nonlocal auth_needed, hook_error, authorized_in_hook, reply_failed, hook_triggered
+                if not isinstance(deserialize_msg, dict):
+                    return False
+                content = deserialize_msg.get("content")
+                req = content.get("request") if isinstance(content, dict) else None
+                if not isinstance(req, dict) or req.get("authType") != "dfs_ephemeral":
+                    return False
+
+                hook_triggered = True
+                metadata = deserialize_msg.get("metadata")
+                msg_id = metadata.get("colab_msg_id") if isinstance(metadata, dict) else None
+                _log("正在向 Colab VM 传递 Google Drive 挂载凭据...")
+                should_stop = False
+                try:
+                    endpoint = connection.get("endpoint")
+                    if not endpoint:
+                        hook_error = colab_backend.Problem(
+                            400,
+                            "缺少 Colab 运行时 endpoint，无法传递 Google Drive 凭据。",
+                            code="drive_mount_failed",
+                        )
+                        should_stop = True
+                    else:
+                        outcome = drive_propagator(session, endpoint)
+                        if isinstance(outcome, dict) and outcome.get("authorized") is True:
+                            authorized_in_hook = True
+                            _log("Google Drive 凭据传递成功，正在完成挂载...")
+                        elif (
+                            isinstance(outcome, dict)
+                            and outcome.get("authorized") is False
+                            and isinstance(outcome.get("auth_url"), str)
+                            and outcome["auth_url"]
+                        ):
+                            latest_url = outcome["auth_url"]
+                            if on_drive_auth is not None and auth_wait_timeout > 0:
+                                _notify_drive_auth(latest_url)
+                                _log("请在浏览器完成 Google Drive 授权，授权后系统会自动继续挂载…")
+                                deadline = time.monotonic() + float(auth_wait_timeout)
+                                poll_step = max(0.05, float(auth_poll_interval))
+                                authorized_after_wait = False
+                                while time.monotonic() < deadline:
+                                    wait_end = min(deadline, time.monotonic() + poll_step)
+                                    while time.monotonic() < wait_end:
+                                        if _is_cancelled(cancel_event):
+                                            break
+                                        time.sleep(min(0.15, max(0.01, wait_end - time.monotonic())))
+                                    if _is_cancelled(cancel_event):
+                                        should_stop = True
+                                        break
+                                    try:
+                                        sig = inspect.signature(drive_propagator)
+                                        supports_fetch_flag = "fetch_auth_url" in sig.parameters or any(
+                                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                                        )
+                                    except (TypeError, ValueError):
+                                        supports_fetch_flag = False
+                                    try:
+                                        retry_out = (
+                                            drive_propagator(session, endpoint, fetch_auth_url=False)
+                                            if supports_fetch_flag
+                                            else drive_propagator(session, endpoint)
+                                        )
+                                    except colab_backend.Problem as retry_exc:
+                                        if retry_exc.status >= 500 or retry_exc.code == "network_error":
+                                            continue
+                                        hook_error = retry_exc
+                                        should_stop = True
+                                        break
+                                    except (ConnectionError, TimeoutError, OSError):
+                                        continue
+                                    if isinstance(retry_out, dict) and retry_out.get("authorized") is True:
+                                        authorized_after_wait = True
+                                        authorized_in_hook = True
+                                        _notify_drive_auth(None)
+                                        _log("Google Drive 授权已完成，正在完成挂载...")
+                                        break
+                                    if (
+                                        isinstance(retry_out, dict)
+                                        and isinstance(retry_out.get("auth_url"), str)
+                                        and retry_out["auth_url"]
+                                    ):
+                                        latest_url = retry_out["auth_url"]
+                                if not authorized_after_wait and not should_stop:
+                                    _notify_drive_auth(None)
+                                    auth_needed = latest_url
+                                    _log("等待 Google Drive 授权超时。")
+                                    should_stop = True
+                                elif should_stop:
+                                    _notify_drive_auth(None)
+                            else:
+                                auth_needed = latest_url
+                                _log("首次使用 Google Drive 缓存需要授权访问权限。")
+                                should_stop = True
+                        else:
+                            hook_error = colab_backend.Problem(
+                                502,
+                                "Google Drive 凭据传播返回了异常结果。",
+                                code="drive_mount_failed",
+                                detail=_redact(repr(outcome)[:300], extra_secrets),
+                            )
+                            should_stop = True
+                except Exception as exc:
+                    hook_error = exc
+                    should_stop = True
+                finally:
+                    try:
+                        _send_colab_reply(wsclient, deserialize_msg, msg_id)
+                    except Exception as reply_exc:
+                        reply_failed = True
+                        logger.warning("Failed to send colab_reply for Drive mount: %s", _redact(reply_exc, extra_secrets))
+                        if authorized_in_hook:
+                            should_stop = True
+                    if should_stop:
+                        stop_once()
+                return True
+
+            rt.colab_request_hook = drivefs_hook
+            outputs: list[dict] = []
+            exec_exc: Exception | None = None
+            try:
+                outputs = rt.execute_code(
+                    script,
+                    allow_stdin=True,
+                    stdin_hook=lambda _prompt: "",
+                    timeout=timeout,
+                )
+            except Exception as exc:
+                exec_exc = exc
+
+            for item in outputs or ():
+                forwarder.feed(item)
+            forwarder.flush()
+
+            if _is_cancelled(cancel_event):
+                raise Cancelled()
+            if auth_needed:
+                raise colab_backend.Problem(
+                    428,
+                    "首次使用 Google Drive 缓存需要授权 Drive 访问权限。请点击下方链接完成授权后重试。",
+                    code="drive_auth_required",
+                    detail={"auth_url": auth_needed},
+                )
+            if hook_error is not None:
+                if isinstance(hook_error, colab_backend.Problem):
+                    raise hook_error
+                raise colab_backend.Problem(
+                    502,
+                    f"Google Drive 凭据传播失败：{type(hook_error).__name__}",
+                    code="drive_mount_failed",
+                    detail=_redact(str(hook_error), extra_secrets),
+                ) from hook_error
+
+            ws_dropped_after_auth = bool(
+                authorized_in_hook and (reply_failed or (exec_exc is not None and _is_retryable_ws_connect_error(exec_exc)))
+            )
+            ws_dropped_before_work = bool(
+                not hook_triggered and not outputs and exec_exc is not None and _is_retryable_ws_connect_error(exec_exc)
+            )
+            if (ws_dropped_after_auth or ws_dropped_before_work) and attempt + 1 < max_attempts:
+                if ws_dropped_after_auth:
+                    _log("Google Drive 授权已完成，检测到内核连接已断开，正在自动重连完成挂载…")
+                    active_kernel_id = None
+                else:
+                    _log(
+                        f"Colab mount_drive 内核 WebSocket 连接抖动（{type(exec_exc).__name__}），正在自动重连（第 {attempt + 1}/{max_attempts - 1} 次）…"
+                    )
+                if _sleep_cancelable(1.5, cancel_event):
+                    raise Cancelled()
+                continue
+
+            if exec_exc is not None:
+                if isinstance(exec_exc, TimeoutError):
+                    raise colab_backend.Problem(
+                        504,
+                        "Colab mount_drive 阶段执行超时。",
+                        code="phase_timeout",
+                        detail=_redact(str(exec_exc), extra_secrets),
+                    ) from exec_exc
+                raise colab_backend.Problem(
+                    502,
+                    f"Colab mount_drive 远端通信失败：{type(exec_exc).__name__}",
+                    code="kernel_transport_error",
+                    detail=_redact(str(exec_exc), extra_secrets),
+                ) from exec_exc
+
+            _raise_if_remote_error(
+                outputs,
+                "mount_drive",
+                code="drive_mount_failed",
+                extra_secrets=extra_secrets,
+            )
+            result = _parse_colab_result(outputs, "mount_drive", extra_secrets)
+            return rt.kernel_id, result
+    raise colab_backend.Problem(502, "Colab mount_drive 多次重连仍失败。", code="kernel_transport_error")
+
+
+def _is_retryable_ws_connect_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, OSError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "connection was lost" in msg or "websocket" in msg or "connection" in msg
+    name = type(exc).__name__.lower()
+    return "websocket" in name or "connection" in name
+
+
+def _sleep_cancelable(seconds: float, cancel_event) -> bool:
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while time.monotonic() < deadline:
+        if _is_cancelled(cancel_event):
+            return True
+        time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+    return _is_cancelled(cancel_event)
+
+
+def run_phase(
+    connection,
+    *,
+    phase,
+    runner,
+    kernel_id,
+    selection,
+    payload,
+    cancel_event,
+    hf_token=None,
+    drive_api_auth=None,
+    use_drive_cache=False,
+    drive_cache_dir=runners.DEFAULT_DRIVE_CACHE_DIR,
+    trust_remote_code=False,
+    extra_packages=None,
+    custom_load_code="",
+    custom_infer_code="",
+    on_log=None,
+    on_hud=None,
+    runtime_factory=None,
+    timeout=None,
+) -> tuple[str | None, dict]:
+    runtime_factory = ColabRuntime if runtime_factory is None else runtime_factory
+    if phase not in _PHASE_TIMEOUTS:
+        raise colab_backend.Problem(400, f"不支持的执行阶段：{phase!r}。", code="invalid_phase")
+    if _is_cancelled(cancel_event):
+        raise Cancelled()
+    effective_timeout = _PHASE_TIMEOUTS[phase] if timeout is None else timeout
+    payload_dict = payload if isinstance(payload, dict) else {}
+
+    try:
+        if phase == "load":
+            script = runners.build_load_script(
+                runner,
+                selection=selection,
+                use_drive_cache=use_drive_cache,
+                drive_cache_dir=drive_cache_dir,
+                trust_remote_code=trust_remote_code,
+                extra_packages=extra_packages,
+                has_hf_token=bool(hf_token),
+                custom_load_code=custom_load_code,
+                load_parameters=payload_dict.get("load_parameters"),
+            )
+        elif phase == "infer":
+            script = _prepare_infer_script(runner, payload_dict, custom_infer_code)
+        else:
+            script = runners.build_return_script()
+    except ValueError as exc:
+        raise colab_backend.Problem(400, str(exc), code="invalid_phase_input") from exc
+
+    drive_token = (
+        drive_api_auth.get("access_token")
+        if isinstance(drive_api_auth, dict) and isinstance(drive_api_auth.get("access_token"), str)
+        else None
+    )
+    drive_auth_json = (
+        json.dumps(
+            {
+                "access_token": drive_token,
+                "quota_project": drive_api_auth.get("quota_project") or "",
+            }
+        )
+        if drive_token and phase in ("load", "return")
+        else None
+    )
+    extra_secrets = tuple(s for s in (connection.get("token"), hf_token, drive_token) if isinstance(s, str) and s)
+    if runtime_factory is ColabRuntime and kernel_id and phase in ("infer", "return"):
+        _ensure_kernel_idle(
+            connection,
+            kernel_id,
+            cancel_event=cancel_event,
+            on_log=on_log,
+            extra_secrets=extra_secrets,
+        )
+    max_connect_attempts = 3
+    for attempt in range(max_connect_attempts):
+        forwarder = _StreamLogForwarder(on_log, extra_secrets, on_hud=on_hud)
+        received_any_output = False
+
+        def _feed_output(item):
+            nonlocal received_any_output
+            received_any_output = True
+            forwarder.feed(item)
+
+        with _managed_runtime(
+            connection,
+            kernel_id=kernel_id,
+            cancel_event=cancel_event,
+            runtime_factory=runtime_factory,
+            extra_secrets=extra_secrets,
+            on_cancel_interrupt=(
+                (lambda: on_log("已向 Colab GPU 内核发送中断信号，正在停止远端任务…"))
+                if on_log is not None
+                else None
+            ),
+        ) as (rt, _stop_once):
+            try:
+                if phase == "load" and hf_token:
+                    auth_outputs = _inject_kernel_secret(
+                        rt,
+                        "hf_read",
+                        "HF token",
+                        hf_token,
+                        timeout=30,
+                        connection=connection,
+                        kernel_id=kernel_id,
+                        allow_http_interrupt=(runtime_factory is ColabRuntime),
+                        extra_secrets=extra_secrets,
+                    )
+                    if _is_cancelled(cancel_event):
+                        raise Cancelled()
+                    _raise_if_remote_error(
+                        auth_outputs,
+                        phase,
+                        code="hf_token_inject_failed",
+                        extra_secrets=extra_secrets,
+                    )
+                if drive_auth_json:
+                    d_outputs = _inject_kernel_secret(
+                        rt,
+                        "_drive_api_auth_json",
+                        "Drive API auth",
+                        drive_auth_json,
+                        timeout=30,
+                        connection=connection,
+                        kernel_id=kernel_id,
+                        allow_http_interrupt=(runtime_factory is ColabRuntime),
+                        extra_secrets=extra_secrets,
+                    )
+                    if _is_cancelled(cancel_event):
+                        raise Cancelled()
+                    _raise_if_remote_error(
+                        d_outputs,
+                        phase,
+                        code="drive_auth_inject_failed",
+                        extra_secrets=extra_secrets,
+                    )
+                outputs = rt.execute_code(script, output_hook=_feed_output, timeout=effective_timeout)
+            except Cancelled:
+                raise
+            except colab_backend.Problem:
+                raise
+            except TimeoutError as exc:
+                forwarder.flush()
+                if _is_cancelled(cancel_event):
+                    raise Cancelled() from exc
+                interrupt_kernel(
+                    connection,
+                    getattr(rt, "kernel_id", None) or kernel_id,
+                    rt=rt,
+                    allow_http=(runtime_factory is ColabRuntime),
+                    timeout=6.0,
+                    extra_secrets=extra_secrets,
+                )
+                raise colab_backend.Problem(
+                    504,
+                    f"Colab {phase} 阶段执行超时。",
+                    code="phase_timeout",
+                    detail=_redact(str(exc), extra_secrets),
+                ) from exc
+            except Exception as exc:
+                forwarder.flush()
+                if _is_cancelled(cancel_event):
+                    raise Cancelled() from exc
+                can_retry_phase = (not received_any_output) or (phase == "return")
+                if (
+                    can_retry_phase
+                    and attempt + 1 < max_connect_attempts
+                    and _is_retryable_ws_connect_error(exc)
+                ):
+                    if phase == "return" and received_any_output:
+                        interrupt_kernel(
+                            connection,
+                            getattr(rt, "kernel_id", None) or kernel_id,
+                            rt=rt,
+                            allow_http=(runtime_factory is ColabRuntime),
+                            timeout=6.0,
+                            extra_secrets=extra_secrets,
+                        )
+                    if on_log is not None:
+                        on_log(
+                            f"Colab {phase} 内核 WebSocket 连接抖动（{type(exc).__name__}），正在自动重连（第 {attempt + 1}/{max_connect_attempts - 1} 次）…"
+                        )
+                    if _sleep_cancelable(1.5, cancel_event):
+                        raise Cancelled() from exc
+                    continue
+                raise colab_backend.Problem(
+                    502,
+                    f"Colab {phase} 远端通信失败：{type(exc).__name__}",
+                    code="kernel_transport_error",
+                    detail=_redact(str(exc), extra_secrets),
+                ) from exc
+
+            forwarder.flush()
+            if _is_cancelled(cancel_event):
+                raise Cancelled()
+            _raise_if_remote_error(outputs, phase, extra_secrets=extra_secrets)
+            result = _parse_colab_result(outputs, phase, extra_secrets)
+            return rt.kernel_id, result

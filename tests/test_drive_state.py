@@ -1,0 +1,340 @@
+"""Behavior tests for drive_state.py (Google Drive single-source-of-truth state sync)."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from colab_backend import Problem
+import drive_state
+
+
+class FakeDriveSession:
+    """In-memory Google Drive v3 API boundary fake supporting folders, multipart upload, download, delete."""
+
+    def __init__(self, *, fail_status=None):
+        self.fail_status = fail_status
+        self.files = {}  # file_id -> {id, name, mimeType, parents, content: bytes}
+        self._seq = 0
+
+    def _resp(self, status=200, *, json_data=None, content=b""):
+        r = MagicMock()
+        r.status_code = status
+        r.ok = 200 <= status < 300
+        r.text = json.dumps(json_data) if json_data is not None else content.decode("utf-8", errors="replace")
+        r.content = content if content else r.text.encode("utf-8")
+        r.json.return_value = json_data if json_data is not None else {}
+        return r
+
+    def _parse_query(self, q):
+        # Supports queries of the form: name = '...' and '...' in parents and trashed = false
+        import re
+        name_m = re.search(r"name\s*=\s*'([^']+)'", q or "")
+        parent_m = re.search(r"'([^']+)'\s+in\s+parents", q or "")
+        mime_m = re.search(r"mimeType\s*=\s*'([^']+)'", q or "")
+        return (
+            name_m.group(1) if name_m else None,
+            parent_m.group(1) if parent_m else None,
+            mime_m.group(1) if mime_m else None,
+        )
+
+    def _parse_multipart(self, headers, data):
+        ct = headers.get("Content-Type", "")
+        boundary = ct.split("boundary=")[-1].strip()
+        raw = data if isinstance(data, bytes) else data.encode("utf-8")
+        parts = raw.split(("--" + boundary).encode("utf-8"))
+        meta = {}
+        body = b""
+        for part in parts:
+            if b"\r\n\r\n" not in part:
+                continue
+            head, payload = part.split(b"\r\n\r\n", 1)
+            payload = payload.rstrip(b"\r\n")
+            if not meta:
+                meta = json.loads(payload.decode("utf-8"))
+            else:
+                body = payload
+        return meta, body
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        if self.fail_status:
+            return self._resp(self.fail_status, json_data={"error": {"message": "forbidden ya29.secret123456"}})
+        params = params or {}
+        if url.rstrip("/").endswith("/files"):
+            name, parent, mime = self._parse_query(params.get("q", ""))
+            matched = []
+            for f in self.files.values():
+                if name and f["name"] != name:
+                    continue
+                if parent and parent not in (f.get("parents") or []):
+                    continue
+                if mime and f["mimeType"] != mime:
+                    continue
+                matched.append({
+                    "id": f["id"],
+                    "name": f["name"],
+                    "mimeType": f["mimeType"],
+                    "modifiedTime": f.get("modifiedTime"),
+                })
+            return self._resp(200, json_data={"files": matched})
+        fid = url.rstrip("/").rsplit("/", 1)[-1]
+        if fid not in self.files:
+            return self._resp(404, json_data={"error": {"message": "not found"}})
+        if params.get("alt") == "media":
+            return self._resp(200, content=self.files[fid]["content"])
+        f = self.files[fid]
+        return self._resp(200, json_data={"id": f["id"], "name": f["name"], "mimeType": f["mimeType"]})
+
+    def post(self, url, params=None, json=None, data=None, headers=None, timeout=None):
+        if self.fail_status:
+            return self._resp(self.fail_status, json_data={"error": {"message": "forbidden"}})
+        self._seq += 1
+        fid = f"drv-{self._seq}"
+        if json is not None:
+            self.files[fid] = {
+                "id": fid,
+                "name": json["name"],
+                "mimeType": json.get("mimeType", "application/octet-stream"),
+                "parents": list(json.get("parents") or ["root"]),
+                "content": b"",
+                "modifiedTime": drive_state._utc(),
+            }
+            return self._resp(200, json_data={"id": fid, "name": json["name"]})
+        meta, body = self._parse_multipart(headers or {}, data or b"")
+        self.files[fid] = {
+            "id": fid,
+            "name": meta["name"],
+            "mimeType": meta.get("mimeType", "application/octet-stream"),
+            "parents": list(meta.get("parents") or ["root"]),
+            "content": body,
+            "modifiedTime": drive_state._utc(),
+        }
+        return self._resp(200, json_data={"id": fid, "name": meta["name"]})
+
+    def patch(self, url, params=None, data=None, headers=None, timeout=None):
+        if self.fail_status:
+            return self._resp(self.fail_status, json_data={"error": {"message": "forbidden"}})
+        fid = url.rstrip("/").rsplit("/", 1)[-1]
+        if fid not in self.files:
+            return self._resp(404, json_data={"error": {"message": "not found"}})
+        meta, body = self._parse_multipart(headers or {}, data or b"")
+        self.files[fid]["content"] = body
+        self.files[fid]["modifiedTime"] = drive_state._utc()
+        if meta.get("name"):
+            self.files[fid]["name"] = meta["name"]
+        return self._resp(200, json_data={"id": fid, "name": self.files[fid]["name"]})
+
+    def delete(self, url, headers=None, timeout=None):
+        if self.fail_status:
+            return self._resp(self.fail_status, json_data={"error": {"message": "forbidden"}})
+        fid = url.rstrip("/").rsplit("/", 1)[-1]
+        self.files.pop(fid, None)
+        return self._resp(204)
+
+
+class DriveStateSyncTests(unittest.TestCase):
+    def test_push_on_computer_a_and_pull_all_on_fresh_computer_b_restores_everything(self):
+        drive = FakeDriveSession()
+
+        # Computer A: configure Studio settings, Pi config (auth/models/settings), notebook, and Pi session
+        with tempfile.TemporaryDirectory() as dir_a, tempfile.TemporaryDirectory() as dir_b:
+            a_data = Path(dir_a)
+            a_pi = a_data / "pi-agent"
+            a_nb_dir = a_data / "notebooks"
+            a_nb_dir.mkdir(parents=True)
+            (a_pi / "sessions").mkdir(parents=True)
+
+            mgr_a = drive_state.DriveStateManager(a_data, a_pi, a_nb_dir)
+            pub, sync_res = mgr_a.update_settings(
+                {"default_gpu": "H100", "keep_alive_seconds": -1, "hf_token": "hf_TestReadToken123456"},
+                session=drive,
+            )
+            self.assertEqual(pub["default_gpu"], "H100")
+            self.assertEqual(pub["keep_alive_seconds"], -1)
+            self.assertTrue(pub["has_hf_token"])
+            self.assertNotIn("hf_TestReadToken123456", json.dumps(pub))
+            self.assertTrue(sync_res["ok"])
+
+            # Write Pi native config + session on Computer A and push to Drive
+            (a_pi / "settings.json").write_text(json.dumps({"defaultProvider": "openai", "defaultModel": "gpt-4o"}))
+            (a_pi / "auth.json").write_text(json.dumps({"openai": {"type": "api_key", "key": "sk-portable-999"}}))
+            (a_pi / "models.json").write_text(json.dumps({"providers": {"custom": {"baseUrl": "https://x.test/v1"}}}))
+            mgr_a.push_pi_config(drive)
+
+            nb = {
+                "id": "nb-h3video00001",
+                "title": "Minimax H3",
+                "model": "lightx2v/Minimax-H3-Turbo-Fusion",
+                "updated_at": "2026-12-09T01:00:00Z",
+            }
+            (a_nb_dir / "nb-h3video00001.json").write_text(json.dumps(nb))
+            sess_file = a_pi / "sessions" / "nb-h3video00001.jsonl"
+            sess_file.write_text('{"type":"session","id":"nb-h3video00001"}\n')
+            mgr_a.push_notebook(drive, nb, ipynb={"nbformat": 4, "cells": []}, session_file=sess_file)
+
+            # Computer B: completely empty local state, same Google account!
+            b_data = Path(dir_b)
+            b_pi = b_data / "pi-agent"
+            b_nb_dir = b_data / "notebooks"
+            mgr_b = drive_state.DriveStateManager(b_data, b_pi, b_nb_dir)
+
+            pulled = mgr_b.pull_all(drive)
+            self.assertTrue(pulled["ok"])
+            self.assertTrue(pulled["pulled_settings"])
+            self.assertEqual(pulled["pulled_pi_files"], 3)
+            self.assertEqual(pulled["pulled_notebooks"], 1)
+            self.assertEqual(pulled["pulled_sessions"], 1)
+
+            # Verify Computer B restored settings, HF token, Pi auth/models/settings, notebook, and session!
+            b_settings = mgr_b.get_settings()
+            self.assertEqual(b_settings["default_gpu"], "H100")
+            self.assertEqual(b_settings["keep_alive_seconds"], -1)
+            self.assertTrue(b_settings["has_hf_token"])
+            self.assertEqual(mgr_b.get_hf_token(), "hf_TestReadToken123456")
+            self.assertEqual(json.loads((b_pi / "settings.json").read_text())["defaultModel"], "gpt-4o")
+            self.assertEqual(json.loads((b_pi / "auth.json").read_text())["openai"]["key"], "sk-portable-999")
+            self.assertEqual(json.loads((b_nb_dir / "nb-h3video00001.json").read_text())["title"], "Minimax H3")
+            self.assertIn("nb-h3video00001", (b_pi / "sessions" / "nb-h3video00001.jsonl").read_text())
+
+            # Deleting notebook on Computer B deletes Drive copies too
+            mgr_b.delete_notebook(drive, "nb-h3video00001")
+            remaining_names = [f["name"] for f in drive.files.values()]
+            self.assertNotIn("nb-h3video00001.json", remaining_names)
+            self.assertNotIn("nb-h3video00001.ipynb", remaining_names)
+            self.assertNotIn("nb-h3video00001.jsonl", remaining_names)
+
+    def test_drive_403_raises_actionable_drive_scope_required_problem_redacted(self):
+        drive = FakeDriveSession(fail_status=403)
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = drive_state.DriveStateManager(Path(tmp), Path(tmp) / "pi", Path(tmp) / "notebooks")
+            with self.assertRaises(Problem) as ctx:
+                mgr.pull_all(drive)
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertEqual(ctx.exception.code, "drive_scope_required")
+            self.assertNotIn("ya29.secret123456", str(ctx.exception.detail or ""))
+
+    def test_drive_auto_discovers_quota_project_on_adc_403_and_surfaces_enable_url_when_disabled(self):
+        seen_headers = []
+
+        class AdcSession:
+            def __init__(self, enabled_project=None):
+                self.enabled_project = enabled_project
+
+            def get(self, url, params=None, headers=None, timeout=None):
+                headers = headers or {}
+                r = MagicMock()
+                if "cloudresourcemanager.googleapis.com" in url:
+                    r.status_code = 200
+                    r.ok = True
+                    r.json.return_value = {
+                        "projects": [
+                            {"projectId": "proj-disabled", "lifecycleState": "ACTIVE"},
+                            {"projectId": "proj-enabled", "lifecycleState": "ACTIVE"},
+                        ]
+                    }
+                    r.text = ""
+                    return r
+                seen_headers.append(dict(headers))
+                proj = headers.get("X-Goog-User-Project")
+                if not proj:
+                    r.status_code = 403
+                    r.ok = False
+                    r.text = '{"error":{"message":"requires a quota project"}}'
+                    return r
+                if proj == self.enabled_project:
+                    r.status_code = 200
+                    r.ok = True
+                    r.json.return_value = {"files": []}
+                    r.text = '{"files":[]}'
+                    return r
+                r.status_code = 403
+                r.ok = False
+                r.text = f'{{"error":{{"message":"Google Drive API has not been used in project {proj}"}}}}'
+                return r
+
+            def post(self, url, params=None, json=None, data=None, headers=None, timeout=None):
+                seen_headers.append(dict(headers or {}))
+                r = MagicMock()
+                r.status_code = 200
+                r.ok = True
+                r.json.return_value = {"id": "folder-1", "name": "colab-inference-cache"}
+                r.text = ""
+                return r
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = drive_state.DriveStateManager(Path(tmp), Path(tmp) / "pi", Path(tmp) / "notebooks")
+            # Case 1: none enabled -> actionable drive_api_not_enabled with console enable_url
+            with self.assertRaises(Problem) as ctx:
+                mgr.pull_all(AdcSession(enabled_project=None))
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertEqual(ctx.exception.code, "drive_api_not_enabled")
+            self.assertEqual(ctx.exception.detail["project_id"], "proj-disabled")
+            self.assertIn("drive.googleapis.com/overview?project=proj-disabled", ctx.exception.detail["enable_url"])
+
+            # Case 2: second project enabled -> auto-selects it and attaches X-Goog-User-Project
+            seen_headers.clear()
+            res = mgr.pull_all(AdcSession(enabled_project="proj-enabled"))
+            self.assertTrue(res["ok"])
+            self.assertTrue(any(h.get("X-Goog-User-Project") == "proj-enabled" for h in seen_headers))
+
+    def test_reconcile_all_auto_pushes_unsynced_local_notebooks_and_marks_synced(self):
+        import notebooks as nb_mod
+
+        fake_drive = FakeDriveSession()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = nb_mod.NotebookStore(tmp_path / "notebooks")
+            created = store.create({"title": "Unsynced Local NB", "model": "org/local-m"})
+            self.assertIsNone(created.get("synced_to_drive_at"))
+
+            mgr = drive_state.DriveStateManager(tmp_path, tmp_path / "pi", tmp_path / "notebooks")
+            res = mgr.reconcile_all(fake_drive, store, ipynb_builder=nb_mod.export_ipynb)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["auto"])
+            self.assertEqual(res["pushed_notebooks"], 1)
+
+            reloaded = store.get(created["id"])
+            self.assertTrue(reloaded.get("synced_to_drive_at"))
+            self.assertTrue(reloaded.get("drive_file_id"))
+
+            # Running reconcile_all again does not re-push already-synced notebook
+            res2 = mgr.reconcile_all(fake_drive, store, ipynb_builder=nb_mod.export_ipynb)
+            self.assertEqual(res2["pushed_notebooks"], 0)
+
+    def test_reconcile_all_syncs_per_notebook_and_global_sessions_and_respects_delete_session(self):
+        fake_drive = FakeDriveSession()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mgr = drive_state.DriveStateManager(tmp_path, tmp_path / "pi", tmp_path / "notebooks")
+            sess_dir = tmp_path / "pi" / "sessions"
+            nb_sess = sess_dir / "nb-alpha001.jsonl"
+            global_sess = sess_dir / "studio-global.jsonl"
+            nb_sess.write_text('{"role":"user","text":"hello alpha"}\n', encoding="utf-8")
+            global_sess.write_text('{"role":"user","text":"hello global"}\n', encoding="utf-8")
+
+            res = mgr.reconcile_all(fake_drive)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pushed_sessions"], 2)
+
+            # Second machine pulls both sessions cleanly
+            with tempfile.TemporaryDirectory() as tmp_b:
+                b_path = Path(tmp_b)
+                mgr_b = drive_state.DriveStateManager(b_path, b_path / "pi", b_path / "notebooks")
+                pulled = mgr_b.pull_all(fake_drive)
+                self.assertEqual(pulled["pulled_sessions"], 2)
+                self.assertIn("hello alpha", (b_path / "pi" / "sessions" / "nb-alpha001.jsonl").read_text(encoding="utf-8"))
+                self.assertIn("hello global", (b_path / "pi" / "sessions" / "studio-global.jsonl").read_text(encoding="utf-8"))
+
+            # Deleting nb-alpha001 session on Drive prevents resurrection on next pull
+            nb_sess.unlink()
+            del_res = mgr.delete_session(fake_drive, "nb-alpha001")
+            self.assertTrue(del_res["deleted"])
+            pulled2 = mgr.pull_all(fake_drive)
+            self.assertFalse(nb_sess.exists())
+            self.assertEqual(pulled2["pulled_sessions"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

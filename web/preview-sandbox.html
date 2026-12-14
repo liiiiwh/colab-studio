@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Colab Studio Preview</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+    #stage { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
+  </style>
+</head>
+<body>
+  <iframe id="stage" referrerpolicy="no-referrer"></iframe>
+  <script>
+    (function () {
+      var frameId = location.hash ? location.hash.slice(1) : "";
+      var stage = document.getElementById("stage");
+      var pendingData = null;
+      var deliveredToken = 0;
+      var currentToken = 0;
+
+      function normalizePayload(rawPayload) {
+        var src = rawPayload && typeof rawPayload === "object" ? rawPayload : {};
+        var rawArts = Array.isArray(src.artifacts) ? src.artifacts : [];
+        var arts = rawArts.map(function (art) {
+          return {
+            name: art.name || "",
+            mime: art.mime || "application/octet-stream",
+            kind: art.kind || "file",
+            size: Number(art.size || 0),
+            bytes: art.bytes || null,
+            text: typeof art.text === "string" ? art.text : null,
+          };
+        });
+        return {
+          job_id: src.job_id || "",
+          notebook_id: src.notebook_id || "",
+          status: src.status || "",
+          text: typeof src.text === "string" ? src.text : "",
+          value: src.value !== undefined ? src.value : null,
+          hud: src.hud && typeof src.hud === "object" ? src.hud : {},
+          locale: src.locale || "en",
+          artifacts: arts,
+        };
+      }
+
+      function buildStageDocument(rawHtml) {
+        var bridge = [
+          "<script>",
+          "(function(){",
+          "  var delivered = false;",
+          "  var blobUrls = [];",
+          "  function toBase64(buf){",
+          "    var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);",
+          "    var chunk = 8192, bin = '';",
+          "    for (var i = 0; i < bytes.length; i += chunk) {",
+          "      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));",
+          "    }",
+          "    return btoa(bin);",
+          "  }",
+          "  function hydrateInStage(raw){",
+          "    for (var i = 0; i < blobUrls.length; i++) { try { URL.revokeObjectURL(blobUrls[i]); } catch(e){} }",
+          "    blobUrls = [];",
+          "    var arts = Array.isArray(raw && raw.artifacts) ? raw.artifacts.map(function(a){",
+          "      var out = { name: a.name || '', mime: a.mime || 'application/octet-stream', kind: a.kind || 'file', size: Number(a.size || 0), bytes: a.bytes || null, text: a.text, url: '' };",
+          "      if (a.bytes && (a.bytes instanceof ArrayBuffer || ArrayBuffer.isView(a.bytes))) {",
+          "        var byteLen = a.bytes.byteLength || 0;",
+          "        if (byteLen <= 8 * 1024 * 1024) {",
+          "          out.url = 'data:' + out.mime + ';base64,' + toBase64(a.bytes);",
+          "        } else {",
+          "          var bu = URL.createObjectURL(new Blob([a.bytes], { type: out.mime }));",
+          "          blobUrls.push(bu);",
+          "          out.url = bu;",
+          "        }",
+          "      }",
+          "      return out;",
+          "    }) : [];",
+          "    return Object.assign({}, raw || {}, { artifacts: arts });",
+          "  }",
+          "  function reportHeight(){",
+          "    try{",
+          "      var h = Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, document.body ? document.body.scrollHeight : 0);",
+          "      if (h > 0) window.parent.postMessage({ type: 'colab-preview:stage-height', height: h }, '*');",
+          "    }catch(e){}",
+          "  }",
+          "  function deliver(rawData){",
+          "    var data = hydrateInStage(rawData);",
+          "    window.COLAB_STUDIO = data;",
+          "    if (typeof window.onColabRender === 'function') {",
+          "      try { window.onColabRender(data); } catch (err) { console.error(err); }",
+          "    }",
+          "    try { window.dispatchEvent(new CustomEvent('colab-studio:render', { detail: data })); } catch (err) { console.error(err); }",
+          "    setTimeout(reportHeight, 60);",
+          "  }",
+          "  window.addEventListener('message', function(ev){",
+          "    if (ev.source === window.parent && ev.data && ev.data.type === 'colab-preview:data') {",
+          "      delivered = true;",
+          "      deliver(ev.data.data);",
+          "    }",
+          "  });",
+          "  window.addEventListener('DOMContentLoaded', function(){",
+          "    window.parent.postMessage({ type: 'colab-preview:stage-ready' }, '*');",
+          "    reportHeight();",
+          "    if (typeof ResizeObserver === 'function' && document.body) {",
+          "      try { new ResizeObserver(reportHeight).observe(document.body); } catch(e){}",
+          "    }",
+          "  });",
+          "  window.addEventListener('load', function(){",
+          "    if (!delivered) window.parent.postMessage({ type: 'colab-preview:stage-ready' }, '*');",
+          "    reportHeight();",
+          "  });",
+          "})();",
+          "<\/script>"
+        ].join("\n");
+
+        var html = String(rawHtml || "");
+        if (/<head[^>]*>/i.test(html)) {
+          return html.replace(/<head[^>]*>/i, function (m) { return m + "\n" + bridge; });
+        }
+        if (/<html[^>]*>/i.test(html)) {
+          return html.replace(/<html[^>]*>/i, function (m) { return m + "<head>" + bridge + "</head>"; });
+        }
+        return "<!doctype html><html><head><meta charset=\"utf-8\">" + bridge + "</head><body>" + html + "</body></html>";
+      }
+
+      function pushDataToStage(force) {
+        if (!pendingData || !stage.contentWindow) return;
+        if (!force && deliveredToken === currentToken) return;
+        deliveredToken = currentToken;
+        try {
+          stage.contentWindow.postMessage({ type: "colab-preview:data", data: pendingData }, "*");
+        } catch (e) {}
+      }
+
+      stage.addEventListener("load", function () {
+        pushDataToStage(false);
+      });
+
+      window.addEventListener("message", function (ev) {
+        var msg = ev.data;
+        if (!msg || typeof msg !== "object") return;
+        if (ev.source === stage.contentWindow) {
+          if (msg.type === "colab-preview:stage-ready") {
+            pushDataToStage(true);
+          } else if (msg.type === "colab-preview:stage-height") {
+            var h = Number(msg.height || 0);
+            if (Number.isFinite(h) && h > 0) {
+              window.parent.postMessage({ type: "colab-preview:height", frameId: frameId, height: h }, "*");
+            }
+          }
+          return;
+        }
+        if (ev.source !== window.parent) return;
+        if (msg.frameId && frameId && msg.frameId !== frameId) return;
+        if (msg.type === "colab-preview:render") {
+          currentToken += 1;
+          pendingData = normalizePayload(msg.payload);
+          stage.srcdoc = buildStageDocument(msg.html || "");
+        } else if (msg.type === "colab-preview:update") {
+          currentToken += 1;
+          pendingData = normalizePayload(msg.payload);
+          pushDataToStage(true);
+        }
+      });
+
+      window.parent.postMessage({ type: "colab-preview:ready", frameId: frameId }, "*");
+    })();
+  </script>
+</body>
+</html>

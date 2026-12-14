@@ -1,0 +1,717 @@
+"""End-to-end loopback HTTP integration tests for app.py."""
+import base64
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app
+from colab_backend import Login, Problem
+import jobs
+from tests.test_jobs import FakeBackend, FakeExecutor, FakeHub
+
+
+class AppHttpIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.spec = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
+        self.fake_backend = FakeBackend(self.spec)
+        self.fake_hub = FakeHub()
+        self.fake_executor = FakeExecutor()
+        self.job_queue = jobs.Jobs(
+            Path(self.tmp.name),
+            backend=self.fake_backend,
+            hub_client=self.fake_hub,
+            executor=self.fake_executor,
+            reaper_interval=0.2,
+            desktop_notifier=lambda *args: None,
+        )
+        self.addCleanup(self.job_queue.shutdown)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        self.server.key = "k" * 40
+        self.server.login = Login()
+        self.server.jobs = self.job_queue
+        self.server.tokens = {}
+        self.server.tokens_lock = threading.Lock()
+        self.server.next_open = 0
+        self.server.data_dir = Path(self.tmp.name)
+        self.server.backend = self.fake_backend
+        self.server.hub = self.fake_hub
+        self.port = self.server.server_port
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _req(self, path, method="GET", body=None, headers=None):
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=hdrs)
+        try:
+            with self.opener.open(req, timeout=5) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+        except urllib.error.HTTPError as err:
+            try:
+                return err.code, dict(err.headers.items()), err.read()
+            finally:
+                err.close()
+
+    def test_health_static_csp_and_same_origin_ui_session_unlock(self):
+        status, headers, raw = self._req("/health")
+        self.assertEqual(status, 200)
+        health = json.loads(raw)
+        self.assertIn("sglang", health["runners"])
+        self.assertIn("img-src 'self' data: blob:", headers["Content-Security-Policy"])
+        self.assertIn("media-src 'self' blob:", headers["Content-Security-Policy"])
+
+        # Cross-origin / missing Sec-Fetch-Site rejected on /api/ui-session
+        status, _, _ = self._req("/api/ui-session", method="POST")
+        self.assertEqual(status, 403)
+
+        # Same-origin /api/ui-session succeeds and sets HttpOnly SameSite=Strict cookie
+        status, headers, raw = self._req(
+            "/api/ui-session",
+            method="POST",
+            headers={"Origin": self.base, "Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(status, 200)
+        session_tok = json.loads(raw)["session"]
+        self.assertTrue(len(session_tok) >= 32)
+        self.assertIn("HttpOnly", headers.get("Set-Cookie", ""))
+        self.assertIn("SameSite=Strict", headers.get("Set-Cookie", ""))
+
+        # Session token unlocks /api/jobs and /api/runtime
+        status, _, raw = self._req("/api/jobs", headers={"Authorization": f"Bearer {session_tok}"})
+        self.assertEqual(status, 200)
+        status, _, raw = self._req("/api/runtime?live=1", headers={"Authorization": f"Bearer {session_tok}"})
+        self.assertEqual(status, 200)
+        self.assertIn("live_assignments", json.loads(raw))
+
+    def test_sync_infer_artifact_range_streaming_and_openai_endpoints(self):
+        auth_hdr = {"Authorization": f"Bearer {self.server.key}"}
+        video_bytes = b"0123456789abcdefMP4VIDEO"
+        self.fake_executor.return_artifacts = [
+            {"name": "clip.mp4", "mime": "video/mp4", "kind": "video", "base64": base64.b64encode(video_bytes).decode()}
+        ]
+        # 1. /api/infer synchronous execution
+        status, _, raw = self._req(
+            "/api/infer",
+            method="POST",
+            headers=auth_hdr,
+            body={
+                "model": "Qwen/Qwen3-8B",
+                "prompt": "make clip",
+                "spec": self.spec,
+                "confirm_cu": True,
+                "keep_alive_seconds": 300,
+                "parameters": {"fps": 16},
+            },
+        )
+        self.assertEqual(status, 200, raw.decode())
+        res = json.loads(raw)
+        self.assertEqual(res["status"], "succeeded")
+        art_url = res["artifacts"][0]["url"]
+
+        # 2. Artifact GET supports cookie auth + HTTP 206 Range request for video seeking
+        _, ui_headers, _ = self._req(
+            "/api/ui-session",
+            method="POST",
+            headers={"Origin": self.base, "Sec-Fetch-Site": "same-origin"},
+        )
+        cookie = ui_headers["Set-Cookie"].split(";", 1)[0]
+        status, art_hdrs, chunk = self._req(art_url, headers={"Cookie": cookie, "Range": "bytes=4-9"})
+        self.assertEqual(status, 206)
+        self.assertEqual(chunk, video_bytes[4:10])
+        self.assertEqual(art_hdrs["Content-Type"], "video/mp4")
+        self.assertEqual(art_hdrs["Content-Range"], f"bytes 4-9/{len(video_bytes)}")
+
+        # 3. OpenAI /v1/models & /v1/chat/completions reuse the warm runtime transparently
+        status, _, raw = self._req("/v1/models", headers=auth_hdr)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["data"][0]["loaded"])
+
+        status, _, raw = self._req(
+            "/v1/chat/completions",
+            method="POST",
+            headers=auth_hdr,
+            body={
+                "model": "Qwen/Qwen3-8B",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.5,
+            },
+        )
+        self.assertEqual(status, 200, raw.decode())
+        comp = json.loads(raw)
+        self.assertEqual(comp["object"], "chat.completion")
+        self.assertEqual(comp["choices"][0]["message"]["content"], "hello world")
+
+        # 4. Update keep-alive to always-on (-1) then release via POST /api/runtime/release
+        status, _, raw = self._req(
+            "/api/runtime/keep-alive",
+            method="POST",
+            headers=auth_hdr,
+            body={"keep_alive_seconds": -1},
+        )
+        self.assertEqual(status, 200, raw.decode())
+        self.assertTrue(json.loads(raw)["warm"]["always_on"])
+
+        status, _, raw = self._req("/api/runtime/release", method="POST", headers=auth_hdr, body={})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["released"])
+
+    def test_unhandled_exception_returns_structured_500_without_leaking_secrets(self):
+        auth_hdr = {"Authorization": f"Bearer {self.server.key}"}
+        self.fake_hub.resolve_model_target = lambda *a, **kw: (_ for _ in ()).throw(
+            RuntimeError("boom hf_SECRETTOKEN123456")
+        )
+        status, _, raw = self._req(
+            "/api/models/check",
+            method="POST",
+            headers=auth_hdr,
+            body={"repo": "Qwen/Qwen3-8B"},
+        )
+        self.assertEqual(status, 500)
+        payload = json.loads(raw)
+        self.assertEqual(payload["code"], "internal_error")
+        self.assertIn("RuntimeError", payload["detail"])
+        self.assertNotIn("hf_SECRETTOKEN123456", payload["detail"])
+
+    def test_redacting_formatter_masks_secrets_in_exception_tracebacks(self):
+        formatter = app._RedactingFormatter("%(levelname)s %(message)s")
+        try:
+            raise RuntimeError("boom hf_TRACEBACKSECRET999 ya29.abc-token")
+        except RuntimeError:
+            record = app.logging.LogRecord(
+                "test", app.logging.ERROR, __file__, 1, "failed %s", ("Bearer topsecret",), sys.exc_info()
+            )
+        rendered = formatter.format(record)
+        self.assertNotIn("hf_TRACEBACKSECRET999", rendered)
+        self.assertNotIn("ya29.abc-token", rendered)
+        self.assertNotIn("topsecret", rendered)
+
+    def test_login_start_account_static_assets_and_ticket_compatibility(self):
+        # Static assets served fresh from web/
+        for path, expected_mime in [("/", "text/html"), ("/panel.js", "text/javascript"), ("/style.css", "text/css")]:
+            status, hdrs, raw = self._req(path)
+            self.assertEqual(status, 200)
+            self.assertTrue(hdrs["Content-Type"].startswith(expected_mime))
+            self.assertTrue(len(raw) > 20)
+
+        # Backward-compatible browser-ticket -> browser-claim flow
+        status, _, raw = self._req(
+            "/api/browser-ticket", method="POST", headers={"Authorization": f"Bearer {self.server.key}"}
+        )
+        self.assertEqual(status, 200)
+        ticket = json.loads(raw)["ticket"]
+        status, claim_hdrs, raw = self._req(
+            "/api/browser-claim", method="POST", headers={"Authorization": f"Bearer {ticket}"}
+        )
+        self.assertEqual(status, 200)
+        ui_tok = json.loads(raw)["session"]
+        self.assertIn("panel_session=", claim_hdrs.get("Set-Cookie", ""))
+        auth = {"Authorization": f"Bearer {ui_tok}"}
+
+        # Login start works with NO VPN/PF 503 block!
+        status, _, raw = self._req("/api/login/start", method="POST", headers=auth)
+        self.assertEqual(status, 200, raw.decode())
+        login_res = json.loads(raw)
+        self.assertTrue(login_res["url"].startswith("https://accounts.google.com/"))
+        status, _, _ = self._req("/api/login/cancel", method="POST", headers=auth, body={"attempt": login_res["attempt"]})
+        self.assertEqual(status, 200)
+
+        # Account & cleanup endpoints work
+        status, _, raw = self._req("/api/account", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["connected"])
+        status, _, raw = self._req("/api/runtime/cleanup", method="POST", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["failed"], [])
+
+    def test_full_stack_app_jobs_kernel_step_runners_with_file_input_and_artifact_output(self):
+        import kernel_step
+        from tests.test_kernel_step import FakeColabRuntime, _exec_in_namespace
+
+        kernel_ns = {}
+
+        def fake_rt_factory(url, token, kernel_id=None):
+            return FakeColabRuntime(url, token, kernel_id=kernel_id, handler=_exec_in_namespace(kernel_ns))
+
+        # Wire real kernel_step + real runners into a real Jobs instance behind app.Handler!
+        with patch.object(kernel_step, "ColabRuntime", side_effect=fake_rt_factory):
+            self.job_queue._executor = kernel_step
+            auth = {"Authorization": f"Bearer {self.server.key}"}
+            input_bytes = b"hello-from-client-file"
+            status, _, raw = self._req(
+                "/api/infer",
+                method="POST",
+                headers=auth,
+                body={
+                    "model": "custom-e2e",
+                    "runner": "custom",
+                    "spec": self.spec,
+                    "confirm_cu": True,
+                    "load_parameters": {"alpha": 7},
+                    "parameters": {"beta": 42},
+                    "files": [
+                        {"name": "input.txt", "mime": "text/plain", "base64": base64.b64encode(input_bytes).decode()}
+                    ],
+                    "custom_load_code": "STATE['alpha'] = LOAD_PARAMETERS['alpha']",
+                    "custom_infer_code": (
+                        "import os\n"
+                        "with open(INPUT_FILES[0]['path'], 'rb') as f: data = f.read().decode()\n"
+                        "out_path = os.path.join(ARTIFACT_DIR, 'echo.txt')\n"
+                        "with open(out_path, 'wb') as f: f.write((data + ':' + str(STATE['alpha']) + ':' + str(PARAMETERS['beta'])).encode())\n"
+                        "add_artifact(out_path, mime='text/plain', name='echo.txt')\n"
+                        "RESULT = {'echo': data, 'alpha': STATE['alpha'], 'beta': PARAMETERS['beta']}\n"
+                    ),
+                },
+            )
+            self.assertEqual(status, 200, raw.decode())
+            res = json.loads(raw)
+            self.assertEqual(res["result"]["value"], {"echo": "hello-from-client-file", "alpha": 7, "beta": 42})
+            self.assertEqual(len(res["artifacts"]), 1)
+            art_url = res["artifacts"][0]["url"]
+
+            status, hdrs, body = self._req(art_url, headers=auth)
+            self.assertEqual(status, 200)
+            self.assertEqual(hdrs["Content-Type"], "text/plain")
+            self.assertEqual(body, b"hello-from-client-file:7:42")
+
+    def test_studio_notebooks_pi_sdk_chat_run_export_and_drive_sync_routes(self):
+        import drive_state
+        import notebooks
+        import pi_agent
+        from tests.test_drive_state import FakeDriveSession
+
+        fake_drive = FakeDriveSession()
+        self.fake_backend.credentials = lambda: SimpleNamespace(
+            get=fake_drive.get,
+            post=fake_drive.post,
+            patch=fake_drive.patch,
+            delete=fake_drive.delete,
+            request=lambda method, url, **kw: getattr(fake_drive, method.lower())(url, **kw),
+            close=lambda: None,
+        )
+        self.fake_hub.fetch_repo_docs = lambda target, revision=None: {
+            "repo": "lightx2v/Minimax-H3-Turbo-Fusion",
+            "readme": "Use fusion_lora.safetensors on H100.",
+            "siblings": ["fusion_lora.safetensors"],
+        }
+
+        bridge_calls = []
+
+        def fake_bridge(payload, timeout=30.0):
+            bridge_calls.append(payload)
+            cmd = payload["cmd"]
+            if cmd == "status":
+                return {
+                    "ok": True,
+                    "available": True,
+                    "sdk_version": "1.8.0",
+                    "default_provider": "openai",
+                    "default_model": "gpt-4o",
+                    "thinking_level": "medium",
+                    "configured_providers": ["openai"],
+                    "providers_count": 43,
+                }
+            if cmd in ("catalog", "configure"):
+                if cmd == "configure":
+                    (Path(payload["agent_dir"]) / "settings.json").write_text(
+                        json.dumps({"defaultProvider": payload.get("default_provider", "openai")})
+                    )
+                return {
+                    "ok": True,
+                    "sdk_version": "1.8.0",
+                    "settings": {"defaultProvider": "openai", "defaultModel": "gpt-4o", "defaultThinkingLevel": "low"},
+                    "thinking_levels": ["off", "low", "medium", "high"],
+                    "apis": ["openai-completions"],
+                    "configured_providers": ["openai"],
+                    "providers": [{"id": "openai", "name": "OpenAI", "configured": True, "models": [{"id": "gpt-4o", "name": "GPT-4o"}]}],
+                    "custom_providers": {},
+                }
+            if cmd == "chat":
+                sess_path = Path(payload["agent_dir"]) / "sessions" / f"{payload['session_id']}.jsonl"
+                sess_path.parent.mkdir(parents=True, exist_ok=True)
+                sess_path.write_text('{"type":"session"}\n')
+                recipe = {
+                    "title": "Minimax H3 Fusion",
+                    "kind": "inference",
+                    "runner": "custom",
+                    "recommended_gpu": "H100",
+                    "load_code": "STATE['ready'] = True",
+                    "run_code": "RESULT = 'ok:' + str(PAYLOAD.get('prompt', ''))",
+                    "ui_schema": {
+                        "inputs": [{"name": "prompt", "label": "提示词", "type": "textarea", "target": "prompt", "required": True}],
+                        "hud": [{"key": "step", "label": "步数", "unit": ""}],
+                        "output_type": "text",
+                        "notes": "",
+                    },
+                }
+                return {
+                    "ok": True,
+                    "text": "已适配完成。\n```notebook-json\n" + json.dumps(recipe, ensure_ascii=False) + "\n```",
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "session_file": str(sess_path),
+                }
+            if cmd == "reset-session":
+                return {"ok": True, "reset": True}
+            return {"ok": False, "code": "unknown", "error": "unknown"}
+
+        nb_dir = Path(self.tmp.name) / "notebooks"
+        pi_dir = Path(self.tmp.name) / "pi-agent"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(
+            self.server.notebooks,
+            pi_dir,
+            doc_fetcher=self.fake_hub.fetch_repo_docs,
+            bridge_runner=fake_bridge,
+        )
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+
+        # 1. Settings & Pi config persist to Drive
+        st, _, raw = self._req("/api/settings", method="PUT", headers=auth, body={"default_gpu": "H100", "keep_alive_seconds": -1})
+        self.assertEqual(st, 200, raw.decode())
+        self.assertTrue(json.loads(raw)["drive_sync"]["ok"])
+
+        st, _, raw = self._req("/api/pi/status", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["sdk_version"], "1.8.0")
+
+        st, _, raw = self._req("/api/pi/activity", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertIn("events", json.loads(raw))
+
+        st, _, raw = self._req("/api/pi/catalog", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["providers"][0]["id"], "openai")
+
+        st, _, raw = self._req(
+            "/api/pi/config",
+            method="PUT",
+            headers=auth,
+            body={"default_provider": "openai", "default_model": "gpt-4o", "default_thinking_level": "low"},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        self.assertTrue(json.loads(raw)["drive_sync"]["ok"])
+
+        # 2. Auto-adapt creates Notebook via Pi + pushes to Drive; 2nd request for same model hits cache!
+        st, _, raw = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={"model": "https://huggingface.co/lightx2v/Minimax-H3-Turbo-Fusion", "auto_adapt": True},
+        )
+        self.assertEqual(st, 201, raw.decode())
+        created = json.loads(raw)
+        self.assertFalse(created["cached"])
+        nb_id = created["notebook"]["id"]
+        self.assertEqual(created["notebook"]["title"], "Minimax H3 Fusion")
+        self.assertTrue(created["drive_sync"]["ok"])
+
+        st, _, raw = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={"model": "lightx2v/Minimax-H3-Turbo-Fusion", "auto_adapt": True},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        reused = json.loads(raw)
+        self.assertTrue(reused["cached"])
+        self.assertEqual(reused["notebook"]["id"], nb_id)
+
+        # 3. Direct PUT edit + .ipynb export with session cookie
+        st, _, raw = self._req(f"/api/notebooks/{nb_id}", method="PUT", headers=auth, body={"title": "H3 视频推理"})
+        self.assertEqual(st, 200, raw.decode())
+        self.assertEqual(json.loads(raw)["notebook"]["title"], "H3 视频推理")
+
+        _, ui_hdrs, _ = self._req(
+            "/api/ui-session",
+            method="POST",
+            headers={"Origin": self.base, "Sec-Fetch-Site": "same-origin"},
+        )
+        cookie = ui_hdrs["Set-Cookie"].split(";", 1)[0]
+        st, hdrs, raw = self._req(f"/api/notebooks/{nb_id}/export.ipynb", headers={"Cookie": cookie})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["nbformat"], 4)
+
+        # 4. Start service decoupled from inputs (POST /api/notebooks/{id}/start requires zero prompt!)
+        st, _, raw = self._req(
+            f"/api/notebooks/{nb_id}/start",
+            method="POST",
+            headers=auth,
+            body={"spec": self.spec, "keep_alive_seconds": 1800, "use_drive_cache": False},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        start_res = json.loads(raw)
+        self.assertEqual(start_res["status"], "succeeded")
+        self.assertTrue(start_res["result"]["ready"])
+
+        # 4b. External business API call omits GPU/Drive/keep-alive and automatically reuses the warm L4 runtime!
+        st, _, raw = self._req(
+            f"/api/notebooks/{nb_id}/run",
+            method="POST",
+            headers=auth,
+            body={"values": {"prompt": "一只猫"}},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        run_res = json.loads(raw)
+        self.assertEqual(run_res["status"], "succeeded")
+        self.assertTrue(run_res["stages"]["allocate"]["reused"])
+        st, _, job_raw = self._req(f"/api/jobs/{run_res['job_id']}", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(job_raw)["spec"], self.spec)
+
+        # Clean up warm runtime so subsequent assertions see clean state
+        st, _, raw = self._req("/api/runtime/release", method="POST", headers=auth, body={})
+        self.assertEqual(st, 200, raw.decode())
+
+        # 5. Multi-turn chat + reset + Drive pull + delete
+        st, _, raw = self._req(
+            f"/api/notebooks/{nb_id}/chat",
+            method="POST",
+            headers=auth,
+            body={"message": "再加一个随机种子控件", "job_id": run_res["job_id"]},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        self.assertTrue(json.loads(raw)["updated"])
+
+        st, _, raw = self._req(f"/api/notebooks/{nb_id}/chat/reset", method="POST", headers=auth, body={})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["notebook"]["chat_history"], [])
+
+        st, _, raw = self._req("/api/drive/pull", method="POST", headers=auth, body={})
+        self.assertEqual(st, 200, raw.decode())
+        self.assertTrue(json.loads(raw)["ok"])
+
+        st, _, raw = self._req(f"/api/notebooks/{nb_id}", method="DELETE", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)["deleted"])
+
+        # 6. Model search/docs + global Pi chat (/api/pi/chat) with studio_api passed through
+        self.fake_hub.search_models = lambda q, **kw: [{"repo": "MiniMaxAI/MiniMax-H3", "downloads": 99999, "likes": 500}]
+        st, _, raw = self._req("/api/models/search", method="POST", headers=auth, body={"query": "Minimax H3"})
+        self.assertEqual(st, 200, raw.decode())
+        self.assertEqual(json.loads(raw)["models"][0]["repo"], "MiniMaxAI/MiniMax-H3")
+
+        st, _, raw = self._req("/api/models/docs", method="POST", headers=auth, body={"repo": "lightx2v/Minimax-H3-Turbo-Fusion"})
+        self.assertEqual(st, 200, raw.decode())
+        self.assertIn("fusion_lora.safetensors", json.loads(raw)["siblings"])
+
+        st, _, raw = self._req(
+            "/api/pi/chat",
+            method="POST",
+            headers=auth,
+            body={"message": "帮我找一个效率最高的开源 H3 视频模型并建一个推理 Notebook"},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        chat_call = [c for c in bridge_calls if c.get("cmd") == "chat"][-1]
+        self.assertEqual(chat_call["session_id"], "studio-global")
+        self.assertEqual(chat_call["studio_api"]["base_url"], self.base)
+        self.assertEqual(chat_call["studio_api"]["token"], self.server.key)
+
+    def test_pure_business_run_skips_reload_with_load_parameter_defaults_and_allows_empty_body(self):
+        import drive_state
+        import notebooks
+        import pi_agent
+        from tests.test_drive_state import FakeDriveSession
+
+        fake_drive = FakeDriveSession()
+        self.fake_backend.credentials = lambda: SimpleNamespace(
+            get=fake_drive.get,
+            post=fake_drive.post,
+            patch=fake_drive.patch,
+            delete=fake_drive.delete,
+            request=lambda method, url, **kw: getattr(fake_drive, method.lower())(url, **kw),
+            close=lambda: None,
+        )
+        nb_dir = Path(self.tmp.name) / "notebooks-biz"
+        pi_dir = Path(self.tmp.name) / "pi-agent-biz"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+
+        # Create a custom training/inference notebook whose ui_schema has a target=load_parameters default
+        st, _, raw = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "LoRA 微调任务",
+                "kind": "finetune",
+                "model": "Qwen/Qwen2.5-0.5B-Instruct",
+                "runner": "custom",
+                "recommended_gpu": "L4",
+                "min_vram_gb": 16,
+                "load_code": "STATE['ready'] = True\n",
+                "run_code": "RESULT = {'ok': True, 'epochs': PARAMETERS.get('epochs')}\n",
+                "ui_schema": {
+                    "inputs": [
+                        {"name": "quant", "label": "精度", "type": "select", "target": "load_parameters", "options": ["bf16", "4bit"], "default": "4bit"},
+                        {"name": "epochs", "label": "轮数", "type": "number", "target": "parameters", "default": 2},
+                    ],
+                    "hud": [{"key": "loss", "label": "Loss", "unit": ""}],
+                    "output_type": "json",
+                },
+            },
+        )
+        self.assertEqual(st, 201, raw.decode())
+        nb_id = json.loads(raw)["notebook"]["id"]
+
+        # 1. Start service via /start (no values needed)
+        st, _, raw = self._req(
+            f"/api/notebooks/{nb_id}/start",
+            method="POST",
+            headers=auth,
+            body={"spec": self.spec, "keep_alive_seconds": -1, "use_drive_cache": False},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        self.assertEqual(json.loads(raw)["status"], "succeeded")
+
+        # 2. External business call to /run with EMPTY body inherits warm runtime AND skips reload completely!
+        load_calls_before = len([c for c in self.fake_executor.phases if c[0] == "load"])
+        req = urllib.request.Request(self.base + f"/api/notebooks/{nb_id}/run", data=b"", method="POST", headers=auth)
+        with self.opener.open(req, timeout=5) as resp:
+            run_res = json.loads(resp.read())
+        self.assertEqual(run_res["status"], "succeeded")
+        self.assertTrue(run_res["stages"]["allocate"]["reused"])
+        self.assertTrue(run_res["stages"]["load"]["reused"])
+        load_calls_after = len([c for c in self.fake_executor.phases if c[0] == "load"])
+        self.assertEqual(load_calls_after, load_calls_before, "business /run must reuse loaded service without reloading!")
+
+    def test_multi_notebook_http_start_run_keep_alive_and_targeted_release(self):
+        import drive_state
+        import notebooks
+        import pi_agent
+        from tests.test_drive_state import FakeDriveSession
+
+        spec_l4 = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
+        spec_h100 = {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}
+        self.fake_backend.specs = [spec_l4, spec_h100]
+        fake_drive = FakeDriveSession()
+        self.fake_backend.credentials = lambda: SimpleNamespace(
+            get=fake_drive.get,
+            post=fake_drive.post,
+            patch=fake_drive.patch,
+            delete=fake_drive.delete,
+            request=lambda method, url, **kw: getattr(fake_drive, method.lower())(url, **kw),
+            close=lambda: None,
+        )
+        nb_dir = Path(self.tmp.name) / "notebooks-multi"
+        pi_dir = Path(self.tmp.name) / "pi-agent-multi"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+
+        st1, _, r1 = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={"title": "模型 A", "model": "org/a", "runner": "custom", "recommended_gpu": "L4", "load_code": "STATE['a']=1", "run_code": "RESULT='a'"},
+        )
+        st2, _, r2 = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={"title": "模型 B", "model": "org/b", "runner": "custom", "recommended_gpu": "H100", "load_code": "STATE['b']=1", "run_code": "RESULT='b'"},
+        )
+        self.assertEqual(st1, 201, r1.decode())
+        self.assertEqual(st2, 201, r2.decode())
+        nb1 = json.loads(r1)["notebook"]["id"]
+        nb2 = json.loads(r2)["notebook"]["id"]
+
+        # Start both services on different GPUs
+        s1, _, b1 = self._req(f"/api/notebooks/{nb1}/start", method="POST", headers=auth, body={"spec": spec_l4, "use_drive_cache": False})
+        s2, _, b2 = self._req(f"/api/notebooks/{nb2}/start", method="POST", headers=auth, body={"spec": spec_h100, "use_drive_cache": False})
+        self.assertEqual(s1, 200, b1.decode())
+        self.assertEqual(s2, 200, b2.decode())
+
+        st, _, rt_raw = self._req("/api/runtime", headers=auth)
+        self.assertEqual(st, 200)
+        rts = json.loads(rt_raw)["runtimes"]
+        self.assertEqual(len(rts), 2)
+
+        # Pure business /run on each Notebook reuses its own GPU with ZERO reload
+        st, _, run1 = self._req(f"/api/notebooks/{nb1}/run", method="POST", headers=auth, body={"prompt": "go a"})
+        self.assertEqual(st, 200, run1.decode())
+        self.assertTrue(json.loads(run1)["stages"]["load"]["reused"])
+        st, _, run2 = self._req(f"/api/notebooks/{nb2}/run", method="POST", headers=auth, body={"prompt": "go b"})
+        self.assertEqual(st, 200, run2.decode())
+        self.assertTrue(json.loads(run2)["stages"]["load"]["reused"])
+
+        # Release ONLY nb1 via POST /api/runtime/release {notebook_id} -> nb2 stays online
+        st, _, rel_raw = self._req("/api/runtime/release", method="POST", headers=auth, body={"notebook_id": nb1})
+        self.assertEqual(st, 200, rel_raw.decode())
+        self.assertTrue(json.loads(rel_raw)["released"])
+        st, _, rt_after = self._req("/api/runtime", headers=auth)
+        rts_after = json.loads(rt_after)["runtimes"]
+        self.assertEqual(len(rts_after), 1)
+        self.assertEqual(rts_after[0]["notebook_id"], nb2)
+
+    def test_preview_sandbox_csp_isolation_and_pi_attachments_api(self):
+        import base64
+        import notebooks
+        import pi_agent
+
+        st, hdrs, raw = self._req("/preview-sandbox")
+        self.assertEqual(st, 200)
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertIn("frame-ancestors 'self'", csp)
+        self.assertIn("connect-src data: blob: https:", csp)
+        self.assertNotIn("http://", csp)
+        self.assertIn(b"colab-preview:ready", raw)
+
+        st_idx, hdrs_idx, _ = self._req("/")
+        self.assertEqual(st_idx, 200)
+        self.assertIn("frame-src 'self'", hdrs_idx.get("Content-Security-Policy", ""))
+
+        # Verify POST /api/pi/chat forwards attachments
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+        captured = []
+        nb_dir = Path(self.tmp.name) / "notebooks-att"
+        pi_dir = Path(self.tmp.name) / "pi-att"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(
+            self.server.notebooks,
+            pi_dir,
+            bridge_runner=lambda payload, timeout=180.0, on_event=None: (
+                captured.append(payload) or {"ok": True, "text": "Got image", "tool_calls": []}
+            ),
+        )
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nDEMO").decode("ascii")
+        st_chat, _, chat_raw = self._req(
+            "/api/pi/chat",
+            method="POST",
+            headers=auth,
+            body={"message": "", "attachments": [{"name": "ui.png", "mime": "image/png", "base64": png_b64}]},
+        )
+        self.assertEqual(st_chat, 200, chat_raw.decode())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(len(captured[0]["images"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

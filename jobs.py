@@ -1,0 +1,2170 @@
+"""Persistent Colab job queue, warm runtime reuse, artifact store, and local inference APIs."""
+import base64
+import copy
+import hashlib
+import inspect
+import json
+import logging
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Condition, Event, Thread
+from uuid import UUID, uuid4
+
+import colab_backend
+import hub
+import runners
+from colab_backend import COST, Problem, redact_secrets
+
+logger = logging.getLogger(__name__)
+
+PHASES = ("allocate", "mount_drive", "load", "infer", "return", "release")
+TERMINAL = {"succeeded", "cancelled", "failed"}
+DEFAULT_KEEP_ALIVE_SECONDS = -1
+MAX_KEEP_ALIVE_SECONDS = 86400
+DEFAULT_MAX_CONCURRENT_RUNTIMES = 5
+_ASSIGN_RETRY_DELAYS = (10.0, 15.0, 20.0, 30.0)
+
+
+def _escape_applescript(text: str) -> str:
+    return str(text or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+
+def _default_desktop_notify(title: str, subtitle: str, message: str) -> None:
+    """Trigger a non-blocking macOS global notification banner when a service finishes loading."""
+    if sys.platform != "darwin" or os.environ.get("COLAB_PANEL_NO_DESKTOP_NOTIFY"):
+        return
+    if not shutil.which("osascript"):
+        return
+    script = (
+        f'display notification "{_escape_applescript(message)}" '
+        f'with title "{_escape_applescript(title)}" '
+        f'subtitle "{_escape_applescript(subtitle)}" '
+        'sound name "Glass"'
+    )
+    try:
+        subprocess.run(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except Exception as exc:
+        logger.debug("Desktop notification failed: %s", exc)
+MAX_LOGS = 200
+MAX_FILES = 10
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_TOTAL_FILE_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_PARAMS_BYTES = 65536
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SUPPORTED_FIELDS = frozenset({
+    "model",
+    "prompt",
+    "inputs",
+    "messages",
+    "parameters",
+    "load_parameters",
+    "spec",
+    "candidate_specs",
+    "confirm_cu",
+    "image_base64",
+    "files",
+    "request_id",
+    "confirmed_positive_balance",
+    "backend",
+    "revision",
+    "allow_hf_runtime",
+    "runner",
+    "keep_alive_seconds",
+    "use_drive_cache",
+    "drive_cache_dir",
+    "trust_remote_code",
+    "extra_packages",
+    "custom_load_code",
+    "custom_infer_code",
+    "timeout_seconds",
+    "notebook_id",
+    "load_only",
+})
+IMAGE_SIGNATURES = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"RIFF", "image/webp"),
+)
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def elapsed(start):
+    return round(1000 * (time.monotonic() - start), 2)
+
+
+def _safe_filename(raw_name, fallback_prefix="artifact", mime="application/octet-stream", used=None):
+    base = Path(str(raw_name or "")).name
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    if not base or not SAFE_FILENAME_RE.fullmatch(base):
+        ext = mimetypes.guess_extension(mime or "") or ".bin"
+        if ext == ".jpe":
+            ext = ".jpg"
+        base = f"{fallback_prefix}{ext}"
+    if used is None:
+        return base
+    candidate = base
+    stem = Path(base).stem
+    suffix = Path(base).suffix
+    idx = 2
+    while candidate in used:
+        candidate = f"{stem}_{idx}{suffix}"
+        idx += 1
+    used.add(candidate)
+    return candidate
+
+
+def _validate_keep_alive(value):
+    if value is None:
+        return DEFAULT_KEEP_ALIVE_SECONDS
+    if type(value) is not int or (value != -1 and not 0 <= value <= MAX_KEEP_ALIVE_SECONDS):
+        raise Problem(400, f"keep_alive_seconds 须为 -1（一直保活）、0（用完即释放）或 1 到 {MAX_KEEP_ALIVE_SECONDS} 之间的整数。")
+    return value
+
+
+def _validate_param_dict(value, field_name):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise Problem(400, f"{field_name} 须为 JSON 对象。")
+    if len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > MAX_PARAMS_BYTES:
+        raise Problem(400, f"{field_name} 须在 64 KiB 以内。")
+    if any(k in value for k in ("token", "hf_token")):
+        raise Problem(400, f"{field_name} 不能包含凭据字段（请通过面板保存 HF 只读令牌）。")
+    return value
+
+
+def _validate_image_bytes(raw_b64):
+    if not isinstance(raw_b64, str) or not raw_b64:
+        raise Problem(400, "image_base64 须为有效的图片 Base64 数据。")
+    try:
+        data = base64.b64decode(raw_b64, validate=True)
+    except ValueError:
+        raise Problem(400, "image_base64 Base64 解码失败。") from None
+    if not 1 <= len(data) <= MAX_IMAGE_BYTES:
+        raise Problem(400, "图片大小须在 10 MiB 以内。")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return data, "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return data, "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "image/webp"
+    raise Problem(400, "image_base64 仅支持 PNG、JPEG 或 WebP 图片。")
+
+
+def _validate_files(raw_files):
+    if raw_files is None:
+        return []
+    if not isinstance(raw_files, list) or len(raw_files) > MAX_FILES:
+        raise Problem(400, f"files 须为最多 {MAX_FILES} 个附件的数组。")
+    total_bytes = 0
+    cleaned = []
+    for idx, item in enumerate(raw_files):
+        if not isinstance(item, dict):
+            raise Problem(400, "每个附件须为包含 name、mime、base64 的 JSON 对象。")
+        b64 = item.get("base64")
+        if not isinstance(b64, str) or not b64:
+            raise Problem(400, f"附件 #{idx + 1} 缺少 base64 数据。")
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except ValueError:
+            raise Problem(400, f"附件 #{idx + 1} 的 base64 数据无效。") from None
+        if len(raw) > MAX_FILE_BYTES:
+            raise Problem(400, f"单个附件大小不能超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB。")
+        total_bytes += len(raw)
+        if total_bytes > MAX_TOTAL_FILE_BYTES:
+            raise Problem(400, f"所有附件总大小不能超过 {MAX_TOTAL_FILE_BYTES // (1024 * 1024)} MiB。")
+        mime = str(item.get("mime") or "application/octet-stream").strip()[:128]
+        name = _safe_filename(item.get("name") or f"file_{idx + 1}", f"file_{idx + 1}", mime)
+        cleaned.append({"name": name, "mime": mime, "base64": b64, "size": len(raw)})
+    return cleaned
+
+
+def parse_input(body, *, require_confirm_cu=True):
+    if not isinstance(body, dict):
+        raise Problem(400, "请求体须为 JSON 对象。")
+    unknown = set(body.keys()) - SUPPORTED_FIELDS
+    if unknown:
+        raise Problem(400, f"请求含有不支持的字段：{', '.join(sorted(unknown))}。")
+    if "request_id" in body:
+        try:
+            val = UUID(body["request_id"])
+            if val.version != 4:
+                raise ValueError
+        except (TypeError, ValueError, AttributeError):
+            raise Problem(400, "request_id 须为 UUID v4。") from None
+
+    if body.get("backend", "colab") != "colab":
+        raise Problem(400, "执行位置仅支持个人 Colab。")
+
+    runner = body.get("runner", "auto")
+    if not isinstance(runner, str) or runner not in runners.VALID_RUNNER_INPUTS:
+        raise Problem(400, f"不支持的 runner：{runner!r}。可选：{', '.join(runners.VALID_RUNNER_INPUTS)}。")
+
+    model = body.get("model")
+    if not isinstance(model, str) or not model.strip() or len(model) > 768:
+        raise Problem(400, "请提供有效的模型仓库地址或权重名。")
+
+    params = _validate_param_dict(body.get("parameters"), "parameters")
+    load_params = _validate_param_dict(body.get("load_parameters"), "load_parameters")
+
+    try:
+        extra_packages = runners.validate_extra_packages(body.get("extra_packages"))
+        drive_cache_dir = runners.validate_drive_cache_dir(body.get("drive_cache_dir"))
+    except ValueError as exc:
+        raise Problem(400, str(exc)) from None
+
+    keep_alive = _validate_keep_alive(body.get("keep_alive_seconds", DEFAULT_KEEP_ALIVE_SECONDS))
+    load_only = bool(body.get("load_only", False))
+    if load_only and keep_alive == 0:
+        keep_alive = DEFAULT_KEEP_ALIVE_SECONDS
+
+    use_drive_cache = bool(body.get("use_drive_cache", False))
+    trust_remote_code = bool(body.get("trust_remote_code", False))
+
+    custom_load = body.get("custom_load_code", "")
+    custom_infer = body.get("custom_infer_code", "")
+    if not isinstance(custom_load, str) or not isinstance(custom_infer, str):
+        raise Problem(400, "custom_load_code 与 custom_infer_code 须为字符串。")
+    if len(custom_load.encode("utf-8")) > 32768 or len(custom_infer.encode("utf-8")) > 32768:
+        raise Problem(400, "自定义脚本长度不能超过 32 KiB。")
+
+    files = _validate_files(body.get("files"))
+    image_sha256 = None
+    if "image_base64" in body and body["image_base64"] is not None:
+        img_bytes, _ = _validate_image_bytes(body["image_base64"])
+        image_sha256 = hashlib.sha256(img_bytes).hexdigest()
+
+    has_inputs = "inputs" in body and body["inputs"] is not None
+    has_prompt = isinstance(body.get("prompt"), str) and bool(body["prompt"].strip())
+    has_messages = isinstance(body.get("messages"), list) and len(body["messages"]) > 0
+    if has_inputs and len(json.dumps(body["inputs"], ensure_ascii=False).encode("utf-8")) > 262144:
+        raise Problem(400, "inputs 须在 256 KiB 以内。")
+    if "messages" in body and not has_messages:
+        raise Problem(400, "messages 须为非空数组。")
+    if not (load_only or has_inputs or has_prompt or has_messages or image_sha256 or files or (runner == "custom" and custom_infer.strip())):
+        raise Problem(400, "请输入文本提示词、JSON 输入、消息列表，或附带图片/文件。")
+
+    spec = body.get("spec")
+    def _is_valid_spec(s):
+        return (
+            isinstance(s, dict)
+            and set(s.keys()) == {"variant", "accelerator", "shape"}
+            and s.get("variant") in ("VARIANT_GPU", "VARIANT_CPU", "VARIANT_TPU")
+            and isinstance(s.get("accelerator"), str)
+            and s.get("shape") in ("SHAPE_STANDARD", "SHAPE_HIGHMEM")
+        )
+
+    if not _is_valid_spec(spec):
+        raise Problem(400, "请选择完整的运行时规格（variant / accelerator / shape）。")
+
+    raw_candidates = body.get("candidate_specs")
+    candidate_specs = []
+    if raw_candidates is not None:
+        if not isinstance(raw_candidates, list) or not (1 <= len(raw_candidates) <= 8):
+            raise Problem(400, "candidate_specs 须为 1 到 8 个有效规格的数组。")
+        seen_keys = set()
+        for item in raw_candidates:
+            if not _is_valid_spec(item):
+                raise Problem(400, "candidate_specs 中包含无效的运行时规格。")
+            key = (item["variant"], item["accelerator"], item["shape"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                candidate_specs.append(dict(item))
+
+    if "notebook_id" in body and body["notebook_id"] is not None:
+        nb_id = body["notebook_id"]
+        if not isinstance(nb_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nb_id):
+            raise Problem(400, "notebook_id 格式无效。")
+
+    normalized = dict(body)
+    normalized["confirm_cu"] = bool(body.get("confirm_cu", True))
+    normalized["allow_hf_runtime"] = bool(body.get("allow_hf_runtime", True))
+    normalized["runner"] = runner
+    normalized["parameters"] = params
+    normalized["load_parameters"] = load_params
+    normalized["extra_packages"] = extra_packages
+    normalized["drive_cache_dir"] = drive_cache_dir
+    normalized["keep_alive_seconds"] = keep_alive
+    normalized["load_only"] = load_only
+    normalized["use_drive_cache"] = use_drive_cache
+    normalized["trust_remote_code"] = trust_remote_code
+    normalized["custom_load_code"] = custom_load
+    normalized["custom_infer_code"] = custom_infer
+    normalized["files"] = files
+    normalized["candidate_specs"] = candidate_specs
+    normalized["_image_sha256"] = image_sha256
+    return normalized
+
+
+def approved(info, spec, confirmed=False):
+    if info.get("blocker"):
+        raise Problem(info["blocker"]["status"], info["blocker"]["error"])
+    if info.get("specs_source") == "public_api":
+        if not any(s.get("eligible") and s.get("key") == spec for s in info.get("specs", [])):
+            raise Problem(403, "当前账号没有所选规格的资格。")
+    if info.get("usage") is not None and info["usage"].get("paid_compute_units_balance", 0) <= 0:
+        if spec.get("variant") == "VARIANT_CPU":
+            return
+        raise Problem(403, "当前个人 Colab 付费 CU 余额为 0，请充值后重试。")
+
+
+def _prompt_preview(body):
+    if body.get("load_only"):
+        return "启动服务"
+    if isinstance(body.get("prompt"), str) and body["prompt"].strip():
+        return body["prompt"].strip()[:400]
+    if body.get("messages"):
+        last = body["messages"][-1]
+        content = last.get("content", "") if isinstance(last, dict) else str(last)
+        if isinstance(content, list):
+            texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+            return (" ".join(texts) or "[multimodal message]")[:400]
+        return str(content)[:400]
+    if "inputs" in body and body["inputs"] is not None:
+        return json.dumps(body["inputs"], ensure_ascii=False)[:400]
+    if body.get("files"):
+        return "[文件] " + ", ".join(f["name"] for f in body["files"][:3])
+    return "[任务]"
+
+
+class Jobs:
+    def __init__(
+        self,
+        folder,
+        *,
+        backend=None,
+        hub_client=None,
+        executor=None,
+        reaper_interval=30.0,
+        heartbeat_interval=300.0,
+        assign_retry_delays=_ASSIGN_RETRY_DELAYS,
+        desktop_notifier=None,
+        kernel_pinger=None,
+        max_concurrent_runtimes=DEFAULT_MAX_CONCURRENT_RUNTIMES,
+    ):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.artifacts_dir = self.folder / "artifacts"
+        self.artifacts_dir.mkdir(exist_ok=True)
+        self.runtime_state_path = self.folder / "runtime-state.json"
+        self.backend = backend or colab_backend
+        self.hub = hub_client or hub
+        self._executor = executor
+        self.reaper_interval = max(0.05, float(reaper_interval))
+        self.heartbeat_interval = float(heartbeat_interval)
+        self._last_heartbeat_monotonic = time.monotonic()
+        self._kernel_pinger = kernel_pinger
+        self._assign_retry_delays = tuple(float(d) for d in assign_retry_delays) or (10.0,)
+        self._desktop_notifier = _default_desktop_notify if desktop_notifier is None else desktop_notifier
+        self._last_ui_poll_monotonic = 0.0
+        self.max_concurrent_runtimes = max(1, int(max_concurrent_runtimes))
+
+        self.changed = Condition()
+        self.rows = {}
+        self.waiting = deque()
+        self.active_ids = {}  # job_id -> lane
+        self._active_threads = {}  # job_id -> Thread
+        self._allocating_count = 0
+        self.events = {}
+        self.done_events = {}
+        self.warm_runtimes = {}  # endpoint -> runtime state dict
+        self.orphaned_endpoints = set()
+        self.recovery_error = None
+        self._stop = False
+
+        self._load_persisted_state()
+        self._worker = Thread(target=self.work, daemon=True)
+        self._worker.start()
+
+    @property
+    def active(self):
+        return next(iter(self.active_ids), None)
+
+    @property
+    def warm_runtime(self):
+        return next(iter(self.warm_runtimes.values()), None)
+
+    @warm_runtime.setter
+    def warm_runtime(self, val):
+        self.warm_runtimes.clear()
+        if isinstance(val, dict) and val.get("endpoint"):
+            self.warm_runtimes[val["endpoint"]] = val
+
+    def mark_ui_active(self):
+        self._last_ui_poll_monotonic = time.monotonic()
+
+    def notify_desktop(self, title: str, subtitle: str, message: str) -> bool:
+        if not callable(self._desktop_notifier):
+            return False
+        self._desktop_notifier(
+            str(title or "Colab Studio")[:120],
+            str(subtitle or "")[:160],
+            str(message or "")[:300],
+        )
+        return True
+
+    def _get_executor(self):
+        if self._executor is not None:
+            return self._executor
+        import kernel_step
+        return kernel_step
+
+    def _load_persisted_state(self):
+        for p in sorted(self.folder.glob("job-*.json"), key=lambda x: x.stat().st_mtime):
+            try:
+                row = json.loads(p.read_text())
+            except (OSError, ValueError) as exc:
+                logger.warning("Skipping corrupt job record %s: %s", p.name, exc)
+                continue
+            if row.get("backend") == "local-cpu":
+                continue
+            row.setdefault("logs", [])
+            row.setdefault("runner", "transformers")
+            row.setdefault("keep_alive_seconds", 0)
+            row.setdefault("use_drive_cache", False)
+            row.setdefault("drive_cache_dir", runners.DEFAULT_DRIVE_CACHE_DIR)
+            row.setdefault("error_code", None)
+            row.setdefault("error_detail", None)
+            row.setdefault("cache_source", None)
+            row.setdefault("hud", {})
+            row.setdefault("notebook_id", None)
+            row.setdefault("drive_output_dir", None)
+            row.setdefault("drive_auth_url", None)
+            if row.get("resource_state") == "released" and isinstance(row.get("error"), str) and "释放待核实" in row["error"]:
+                self._clear_stale_release_warning(row)
+                self.save(row)
+            self.rows[row["id"]] = row
+            if row["status"] not in TERMINAL:
+                row.update(
+                    status="failed",
+                    finished_at=utc(),
+                    phase=None,
+                    error="本机服务意外中断；正在核实运行时释放状态。",
+                )
+                if row.get("resource_state") not in ("not_acquired", "released"):
+                    row["resource_state"] = "cleanup_pending"
+                self.save(row)
+
+        if self.runtime_state_path.is_file():
+            try:
+                raw_state = json.loads(self.runtime_state_path.read_text())
+                if isinstance(raw_state, dict) and isinstance(raw_state.get("runtimes"), list):
+                    entries = [e for e in raw_state["runtimes"] if isinstance(e, dict)]
+                elif isinstance(raw_state, dict) and raw_state.get("endpoint"):
+                    entries = [raw_state]
+                else:
+                    entries = []
+                for state in entries:
+                    ep = state.get("endpoint")
+                    if not isinstance(ep, str) or not ep:
+                        continue
+                    ka = state.get("keep_alive_seconds", 0)
+                    deadline_epoch = state.get("idle_deadline_epoch")
+                    is_persistent_idle = (
+                        state.get("state") == "idle"
+                        and isinstance(state.get("spec"), dict)
+                        and (ka == -1 or (isinstance(deadline_epoch, (int, float)) and deadline_epoch > time.time()))
+                    )
+                    if is_persistent_idle:
+                        state["token"] = None
+                        state["url"] = state.get("url")
+                        state["expires_at"] = None
+                        self.warm_runtimes[ep] = state
+                        logger.info("Restored persisted warm runtime %s (keep_alive=%s)", ep, ka)
+                    else:
+                        self.orphaned_endpoints.add(ep)
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not parse persisted runtime-state.json: %s", exc)
+
+    def _persist_runtime_state(self):
+        if not self.warm_runtimes:
+            try:
+                self.runtime_state_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove runtime-state.json: %s", exc)
+            return
+        safe_list = [
+            {k: v for k, v in rt.items() if k != "token"}
+            for rt in self.warm_runtimes.values()
+        ]
+        payload = {"version": 2, "runtimes": safe_list}
+        tmp = self.runtime_state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False))
+        os.replace(tmp, self.runtime_state_path)
+
+    def save(self, row):
+        target = self.folder / ("job-" + row["id"] + ".json")
+        temp = target.with_suffix(".tmp")
+        temp.write_text(json.dumps(row, ensure_ascii=False))
+        os.replace(temp, target)
+
+    def update(self, row, **fields):
+        with self.changed:
+            row.update(fields)
+            self.save(row)
+
+    def append_log(self, row, line):
+        cleaned = redact_secrets(str(line)).rstrip()
+        if not cleaned:
+            return
+        with self.changed:
+            logs = row.setdefault("logs", [])
+            logs.append(cleaned[:1000])
+            if len(logs) > MAX_LOGS:
+                del logs[:-MAX_LOGS]
+            self.save(row)
+
+    def update_hud(self, row, metrics):
+        if not isinstance(metrics, dict) or not metrics:
+            return
+        with self.changed:
+            hud = row.setdefault("hud", {})
+            for key, val in metrics.items():
+                k = str(key).strip()[:64]
+                if not k or k.startswith("_"):
+                    continue
+                if isinstance(val, str):
+                    hud[k] = redact_secrets(val)[:300]
+                elif isinstance(val, (int, float, bool)) or val is None:
+                    hud[k] = val
+                else:
+                    hud[k] = redact_secrets(json.dumps(val, ensure_ascii=False, default=str))[:300]
+                if len(hud) >= 40:
+                    break
+            hud["_updated_at"] = utc()
+            self.save(row)
+
+    def _format_runtime_view(self, w):
+        if not w:
+            return None
+        always_on = w.get("keep_alive_seconds") == -1
+        remaining = None
+        if not always_on and w.get("state") == "idle" and w.get("idle_deadline_epoch") is not None:
+            remaining = max(0, int(round(w["idle_deadline_epoch"] - time.time())))
+        return {
+            "endpoint": w["endpoint"],
+            "spec": copy.deepcopy(w["spec"]),
+            "runner": w.get("loaded_runner"),
+            "model": w.get("loaded_model"),
+            "revision": w.get("loaded_revision"),
+            "notebook_id": w.get("notebook_id"),
+            "gpu": w.get("gpu"),
+            "drive_mounted": bool(w.get("drive_mounted")),
+            "drive_cache_dir": w.get("drive_cache_dir"),
+            "state": w.get("state"),
+            "always_on": always_on,
+            "keep_alive_seconds": w.get("keep_alive_seconds", 0),
+            "idle_remaining_seconds": remaining,
+            "loaded_at": w.get("loaded_at"),
+        }
+
+    def _runtimes_public_list(self):
+        return [self._format_runtime_view(w) for w in self.warm_runtimes.values()]
+
+    def _warm_public_view(self):
+        return self._format_runtime_view(next(iter(self.warm_runtimes.values()), None))
+
+    def snapshot(self, row):
+        view = copy.deepcopy(row)
+        view.pop("owner", None)
+        view["queue_position"] = next((i for i, item in enumerate(self.waiting, 1) if item[0] is row), None)
+        return view
+
+    def list(self):
+        with self.changed:
+            active_res = sum(
+                r["resource_state"] in ("allocated", "cleanup_pending", "allocating", "retained")
+                for r in self.rows.values()
+            )
+            if len(self.warm_runtimes) > active_res:
+                active_res = len(self.warm_runtimes)
+            return {
+                "mock": False,
+                "active_id": self.active,
+                "active_ids": list(self.active_ids.keys()),
+                "waiting_ids": [it[0]["id"] for it in self.waiting],
+                "active_resources": active_res,
+                "recovery_error": self.recovery_error,
+                "warm_runtime": self._warm_public_view(),
+                "warm_runtimes": self._runtimes_public_list(),
+                "jobs": [self.snapshot(r) for r in reversed(self.rows.values())],
+            }
+
+    def artifact_path(self, job_id, filename):
+        if not re.fullmatch(r"[0-9a-f]{32}", str(job_id)) or not SAFE_FILENAME_RE.fullmatch(str(filename)):
+            raise Problem(400, "无效的产物路径。")
+        with self.changed:
+            row = self.rows.get(job_id)
+            if row is None:
+                raise Problem(404, "未找到任务。")
+            artifacts = (row.get("result") or {}).get("artifacts") or []
+            meta = next((a for a in artifacts if a.get("name") == filename), None)
+        if meta is None:
+            raise Problem(404, "未找到该产物文件。")
+        path = (self.artifacts_dir / job_id / filename).resolve()
+        expected_root = (self.artifacts_dir / job_id).resolve()
+        if not path.is_file() or expected_root not in path.parents:
+            raise Problem(404, "产物文件不存在。")
+        return path, meta.get("mime") or "application/octet-stream"
+
+    def _save_artifacts(self, job_id, raw_artifacts):
+        if not raw_artifacts:
+            return []
+        job_dir = self.artifacts_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        used = set()
+        saved = []
+        for idx, item in enumerate(raw_artifacts):
+            if not isinstance(item, dict) or not isinstance(item.get("base64"), str):
+                continue
+            try:
+                raw_bytes = base64.b64decode(item["base64"], validate=True)
+            except ValueError as exc:
+                raise Problem(502, f"产物 #{idx + 1} Base64 解码失败。", detail=str(exc)) from exc
+            if len(raw_bytes) > MAX_ARTIFACT_BYTES:
+                raise Problem(502, f"产物 #{idx + 1} 超过 {MAX_ARTIFACT_BYTES // (1024 * 1024)} MiB 限制。")
+            mime = str(item.get("mime") or "application/octet-stream")
+            kind = str(item.get("kind") or ("image" if mime.startswith("image/") else "video" if mime.startswith("video/") else "audio" if mime.startswith("audio/") else "file"))
+            name = _safe_filename(item.get("name") or f"output_{idx + 1}", f"output_{idx + 1}", mime, used=used)
+            out_path = job_dir / name
+            tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+            tmp.write_bytes(raw_bytes)
+            os.replace(tmp, out_path)
+            saved.append({
+                "name": name,
+                "kind": kind,
+                "mime": mime,
+                "size": len(raw_bytes),
+                "url": f"/api/jobs/{job_id}/artifacts/{name}",
+            })
+        return saved
+
+    def submit(self, body, source="api", *, _skip_confirm_cu=False):
+        body = parse_input(body, require_confirm_cu=not _skip_confirm_cu)
+        selection = self.hub.resolve_model_target(body["model"], runner=body["runner"], revision=body.get("revision"))
+        self.hub.validate_selection(selection, body)
+        has_custom = bool(body["custom_load_code"].strip() or body["custom_infer_code"].strip())
+        try:
+            effective_runner = runners.resolve_runner(body["runner"], selection, has_custom_code=has_custom)
+        except ValueError as exc:
+            raise Problem(400, str(exc)) from None
+        if effective_runner == "custom" and not body["load_only"] and not body["custom_infer_code"].strip():
+            raise Problem(400, "使用 custom 引擎时须提供 custom_infer_code。")
+
+        session = self.backend.credentials()
+        try:
+            info = self.backend.account(session)
+            approved(info, body["spec"], body.get("confirmed_positive_balance"))
+        finally:
+            session.close()
+
+        job_id = UUID(body["request_id"]).hex if "request_id" in body else uuid4().hex
+        digest_input = {k: v for k, v in body.items() if not k.startswith("_")}
+        digest = hashlib.sha256(json.dumps(digest_input, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+        with self.changed:
+            if job_id in self.rows:
+                row = self.rows[job_id]
+                if row.get("request_digest") != digest or row["owner"] != info["owner"]:
+                    raise Problem(409, "该 request_id 已关联其他请求。")
+                return self.snapshot(row)
+            if len(self.waiting) >= 32:
+                raise Problem(429, "队列已满（最多等待 32 个任务）。")
+            if any(r["resource_state"] == "cleanup_pending" for r in self.rows.values()) or self.orphaned_endpoints:
+                raise Problem(409, "上一台运行时释放待核实，请先完成清理后再提交新任务。", code="cleanup_pending")
+
+            row = {
+                "source": source,
+                "id": job_id,
+                "model": body["model"],
+                "model_label": selection["repo"],
+                "runner": effective_runner,
+                "mock": False,
+                "selection": selection,
+                "backend": "colab",
+                "prompt": _prompt_preview(body),
+                "parameters": body["parameters"],
+                "load_parameters": body["load_parameters"],
+                "spec": body["spec"],
+                "candidate_specs": body.get("candidate_specs") or [],
+                "keep_alive_seconds": body["keep_alive_seconds"],
+                "use_drive_cache": body["use_drive_cache"],
+                "drive_cache_dir": body["drive_cache_dir"],
+                "trust_remote_code": body["trust_remote_code"],
+                "extra_packages": body["extra_packages"],
+                "status": "queued",
+                "phase": None,
+                "created_at": utc(),
+                "stages": dict.fromkeys(PHASES),
+                "started_at": None,
+                "finished_at": None,
+                "queue_ms": None,
+                "total_ms": None,
+                "runtime": None,
+                "endpoint": None,
+                "resource_state": "not_acquired",
+                "gpu": None,
+                "task": None,
+                "output_tokens": None,
+                "cache_source": None,
+                "owner": info["owner"],
+                "request_digest": digest,
+                "confirm_cu": bool(body.get("confirm_cu", False)),
+                "balance_source": "account" if info.get("usage") else "operator",
+                "image_sha256": body["_image_sha256"],
+                "file_names": [f["name"] for f in body["files"]],
+                "notebook_id": body.get("notebook_id"),
+                "load_only": bool(body.get("load_only", False)),
+                "drive_output_dir": None,
+                "drive_auth_url": None,
+                "hud": {},
+                "logs": [],
+                "error": None,
+                "error_code": None,
+                "error_detail": None,
+                "result": None,
+            }
+            self.save(row)
+            self.rows[job_id] = row
+            self.events[job_id] = Event()
+            self.done_events[job_id] = Event()
+            self.waiting.append((row, body, time.monotonic()))
+            self.changed.notify_all()
+            return self.snapshot(row)
+
+    def get(self, job_id, cancel=False):
+        with self.changed:
+            row = self.rows.get(job_id)
+            if row is None:
+                raise Problem(404, "未找到任务。")
+            if cancel and row["status"] not in TERMINAL:
+                ev = self.events.get(job_id)
+                if ev:
+                    ev.set()
+                if row["status"] == "queued":
+                    item = next((it for it in self.waiting if it[0] is row), None)
+                    if item is not None:
+                        self.waiting.remove(item)
+                        self.events.pop(job_id, None)
+                        self.update(
+                            row,
+                            status="cancelled",
+                            finished_at=utc(),
+                            total_ms=elapsed(item[2]),
+                            queue_ms=elapsed(item[2]),
+                        )
+                        done = self.done_events.get(job_id)
+                        if done:
+                            done.set()
+                else:
+                    self.update(row, status="cancelling")
+            return self.snapshot(row)
+
+    def phase(self, row, name, fn):
+        start = time.monotonic()
+        stage = {"started_at": utc(), "finished_at": None, "duration_ms": None, "outcome": "running"}
+        with self.changed:
+            row["stages"][name] = stage
+            self.update(row, phase=name)
+        outcome = "completed"
+        extra = {}
+        try:
+            result = fn()
+            if isinstance(result, dict) and result.get("_stage_meta"):
+                extra = result["_stage_meta"]
+            return result
+        except Exception as exc:
+            if type(exc).__name__ == "Cancelled":
+                outcome = "cancelled"
+            else:
+                outcome = "failed"
+            raise
+        finally:
+            with self.changed:
+                stage.update(outcome=outcome, duration_ms=elapsed(start), finished_at=utc(), **extra)
+                self.save(row)
+
+    def _is_token_expiring(self, expires_at_iso, margin_seconds=300):
+        if not expires_at_iso:
+            return True
+        try:
+            dt = datetime.fromisoformat(expires_at_iso.replace("Z", "+00:00"))
+            return (dt - datetime.now(timezone.utc)).total_seconds() < margin_seconds
+        except ValueError:
+            return True
+
+    @staticmethod
+    def _format_spec_short(spec):
+        acc = (spec or {}).get("accelerator") or "GPU"
+        shape = (spec or {}).get("shape") or "SHAPE_STANDARD"
+        return f"{acc} Highmem" if shape == "SHAPE_HIGHMEM" else str(acc)
+
+    def _call_assign_runtime(self, session, spec, notebook_hash):
+        fn = self.backend.assign_runtime
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "notebook_hash" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(session, spec, notebook_hash=notebook_hash)
+        return fn(session, spec)
+
+    @staticmethod
+    def _job_lane(row):
+        nb_id = row.get("notebook_id")
+        return f"nb:{nb_id}" if nb_id else "adhoc"
+
+    def _select_runtime_for_job_unlocked(self, row, candidates):
+        """Return (reusable_warm, same_scope_switch_warm) for this job without disturbing other Notebooks."""
+        owner = row["owner"]
+        nb_id = row.get("notebook_id")
+        repo = (row.get("selection") or {}).get("repo") or row.get("model")
+
+        scope_idles = []
+        for rt in self.warm_runtimes.values():
+            if rt.get("state") != "idle" or rt.get("owner") != owner:
+                continue
+            rt_nb = rt.get("notebook_id")
+            if nb_id:
+                if rt_nb == nb_id:
+                    scope_idles.append((0, rt))
+                elif rt_nb is None and repo and rt.get("loaded_model") == repo:
+                    scope_idles.append((1, rt))
+            else:
+                if rt_nb is None:
+                    scope_idles.append((0, rt))
+                elif repo and rt.get("loaded_model") == repo and any(rt.get("spec") == c for c in candidates):
+                    scope_idles.append((1, rt))
+
+        scope_idles.sort(key=lambda pair: pair[0])
+        for _prio, rt in scope_idles:
+            if any(rt.get("spec") == cand for cand in candidates):
+                return rt, None
+
+        # Only release a different-spec runtime if it belongs strictly to THIS Notebook (or adhoc scope)
+        for _prio, rt in scope_idles:
+            rt_nb = rt.get("notebook_id")
+            if (nb_id and rt_nb == nb_id) or (not nb_id and rt_nb is None):
+                return None, rt
+        return None, None
+
+    def _acquire_runtime(self, row, session, *, cancel_event=None):
+        candidates = []
+        seen_cand = set()
+        for item in (row.get("candidate_specs") or [row["spec"]]):
+            if not isinstance(item, dict):
+                continue
+            key = (item.get("variant"), item.get("accelerator"), item.get("shape"))
+            if key not in seen_cand:
+                seen_cand.add(key)
+                candidates.append(dict(item))
+        if not candidates:
+            candidates = [dict(row["spec"])]
+
+        with self.changed:
+            warm, switch_warm = self._select_runtime_for_job_unlocked(row, candidates)
+            if warm is not None:
+                warm["state"] = "busy"
+                self._persist_runtime_state()
+            elif switch_warm is not None:
+                switch_warm["state"] = "releasing"
+                self._persist_runtime_state()
+
+        if warm is not None:
+            endpoint = warm["endpoint"]
+            if row.get("spec") != warm.get("spec"):
+                self.update(row, spec=dict(warm["spec"]))
+            need_refresh = not warm.get("token") or self._is_token_expiring(warm.get("expires_at"))
+            if need_refresh:
+                try:
+                    refreshed = self.backend.refresh_runtime_connection(session, endpoint)
+                    warm["url"] = refreshed["url"]
+                    warm["token"] = refreshed["token"]
+                    warm["expires_at"] = refreshed["expires_at"]
+                except Problem as exc:
+                    if exc.status == 404 or exc.code == "runtime_not_found":
+                        self.append_log(row, f"保活运行时 {endpoint} 已被 Colab 回收，正在重新申请新实例…")
+                        with self.changed:
+                            self.warm_runtimes.pop(endpoint, None)
+                            self._persist_runtime_state()
+                        warm = None
+                    else:
+                        with self.changed:
+                            if endpoint in self.warm_runtimes:
+                                self.warm_runtimes[endpoint]["state"] = "idle"
+                                self._persist_runtime_state()
+                        raise
+            if warm is not None:
+                self.update(row, endpoint=endpoint, runtime=f"runtimes/{endpoint}", resource_state="allocated")
+                return {
+                    "endpoint": endpoint,
+                    "url": warm["url"],
+                    "token": warm["token"],
+                    "expires_at": warm["expires_at"],
+                    "kernel_id": warm.get("kernel_id"),
+                    "reused": True,
+                    "_stage_meta": {"reused": True},
+                }
+
+        if switch_warm is not None:
+            old_ep = switch_warm["endpoint"]
+            self.append_log(row, f"切换规格，先释放旧保活运行时 {old_ep}…")
+            try:
+                self.backend.release_runtime(session, old_ep)
+            except Exception as exc:
+                with self.changed:
+                    self.orphaned_endpoints.add(old_ep)
+                    self.warm_runtimes.pop(old_ep, None)
+                    self._persist_runtime_state()
+                raise Problem(503, f"切换规格前释放旧运行时失败：{exc}", code="release_before_switch_failed") from exc
+            with self.changed:
+                self.warm_runtimes.pop(old_ep, None)
+                self._persist_runtime_state()
+
+        with self.changed:
+            if (len(self.warm_runtimes) + self._allocating_count) >= self.max_concurrent_runtimes:
+                raise Problem(
+                    409,
+                    f"已达到最大并行运行时上限（{self.max_concurrent_runtimes} 台），请先释放一个空闲 GPU 后再启动。",
+                    code="runtime_limit_reached",
+                )
+            self._allocating_count += 1
+
+        self.update(row, resource_state="allocating")
+        multi_gpu = len(candidates) > 1
+        if multi_gpu:
+            names = " / ".join(self._format_spec_short(c) for c in candidates)
+            self.append_log(row, f"正在自动轮询申请可用 GPU：{names}（冷启动通常需要 30~120 秒）…")
+        else:
+            acc_label = self._format_spec_short(candidates[0])
+            self.append_log(row, f"正在向 Colab 申请 {acc_label} 运行时（冷启动通常需要 30~120 秒）…")
+        queue_for_capacity = bool(row.get("load_only"))
+        nbh_by_spec = {}
+        attempt = 0
+        winning_spec = dict(candidates[0])
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.update(row, resource_state="not_acquired")
+                    raise self._get_executor().Cancelled()
+                current_spec = candidates[attempt % len(candidates)]
+                acc_label = self._format_spec_short(current_spec)
+                spec_key = (current_spec.get("variant"), current_spec.get("accelerator"), current_spec.get("shape"))
+                nbh = nbh_by_spec.setdefault(spec_key, uuid4())
+                if row.get("spec") != current_spec:
+                    self.update(row, spec=dict(current_spec))
+                if multi_gpu:
+                    self.update_hud(row, {"stage": f"尝试申请 {acc_label} (#{attempt + 1})"})
+                try:
+                    handle = self._call_assign_runtime(session, current_spec, nbh)
+                    winning_spec = dict(current_spec)
+                    break
+                except Problem as exc:
+                    is_capacity_err = (
+                        exc.status in (429, 502, 503, 504)
+                        or (exc.code == "assign_failed" and exc.status >= 500)
+                    )
+                    can_try_other_candidate = multi_gpu and (attempt + 1) < len(candidates)
+                    retryable = is_capacity_err and (queue_for_capacity or can_try_other_candidate)
+                    if not retryable:
+                        self.update(row, resource_state="not_acquired")
+                        raise
+                    attempt += 1
+                    next_spec = candidates[attempt % len(candidates)]
+                    next_label = self._format_spec_short(next_spec)
+                    switching_gpu = multi_gpu and (attempt % len(candidates) != 0)
+                    if switching_gpu:
+                        delay = min(3.0, self._assign_retry_delays[0])
+                        self.append_log(
+                            row,
+                            f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），{delay:g} 秒后自动切换尝试 {next_label}…",
+                        )
+                        self.update_hud(row, {"stage": f"轮询排队 · 下一个 {next_label} (#{attempt})"})
+                    else:
+                        round_num = attempt // len(candidates) if multi_gpu else attempt
+                        delay = self._assign_retry_delays[min(round_num - 1, len(self._assign_retry_delays) - 1)]
+                        if multi_gpu:
+                            self.append_log(
+                                row,
+                                f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {round_num} 轮均繁忙，{delay:g} 秒后继续轮询 {next_label}…",
+                            )
+                            self.update_hud(row, {"stage": f"第 {round_num} 轮排队 · 下一个 {next_label}"})
+                        else:
+                            self.append_log(
+                                row,
+                                f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {attempt} 次排队等待，{delay:g} 秒后继续申请…",
+                            )
+                            self.update_hud(row, {"stage": f"排队申请 {acc_label} (#{attempt})"})
+                    wait_until = time.monotonic() + delay
+                    while time.monotonic() < wait_until:
+                        if cancel_event is not None and cancel_event.is_set():
+                            self.update(row, resource_state="not_acquired")
+                            raise self._get_executor().Cancelled()
+                        time.sleep(min(0.2, max(0.01, wait_until - time.monotonic())))
+                except Exception:
+                    self.update(row, resource_state="not_acquired")
+                    raise
+            endpoint = handle["endpoint"]
+            with self.changed:
+                self.warm_runtimes[endpoint] = {
+                    "endpoint": endpoint,
+                    "url": handle["url"],
+                    "token": handle["token"],
+                    "expires_at": handle["expires_at"],
+                    "spec": dict(winning_spec),
+                    "owner": row["owner"],
+                    "notebook_id": row.get("notebook_id"),
+                    "kernel_id": None,
+                    "loaded_runner": None,
+                    "loaded_model": None,
+                    "loaded_revision": None,
+                    "gpu": None,
+                    "drive_mounted": False,
+                    "drive_cache_dir": None,
+                    "state": "busy",
+                    "keep_alive_seconds": row["keep_alive_seconds"],
+                    "idle_deadline_epoch": None,
+                }
+                self._persist_runtime_state()
+                row.update(spec=dict(winning_spec), endpoint=endpoint, runtime=f"runtimes/{endpoint}", resource_state="allocated")
+                self.save(row)
+        finally:
+            with self.changed:
+                self._allocating_count = max(0, self._allocating_count - 1)
+        return {
+            "endpoint": endpoint,
+            "url": handle["url"],
+            "token": handle["token"],
+            "expires_at": handle["expires_at"],
+            "kernel_id": None,
+            "reused": False,
+            "_stage_meta": {"reused": False},
+        }
+
+    @staticmethod
+    def _clear_stale_release_warning(row):
+        err = row.get("error")
+        if not isinstance(err, str) or "释放待核实" not in err:
+            return
+        cleaned = re.sub(
+            r"(?:\s*\|\s*)?释放待核实（.*?），运行时可能持续计费，系统将自动重试核对。",
+            "",
+            err,
+        ).strip()
+        row["error"] = f"{cleaned}（已核实 GPU 运行时已释放）" if cleaned else "已核实 GPU 运行时已释放。"
+
+    def _release_endpoint(self, row, session, endpoint):
+        self.update(row, resource_state="cleanup_pending")
+        self.backend.release_runtime(session, endpoint)
+        with self.changed:
+            if endpoint in self.warm_runtimes:
+                self.warm_runtimes.pop(endpoint, None)
+                self._persist_runtime_state()
+            self.orphaned_endpoints.discard(endpoint)
+            row.update(resource_state="released", release_verified_at=utc())
+            self._clear_stale_release_warning(row)
+            self.save(row)
+
+    @staticmethod
+    def _load_fingerprint(row, body):
+        raw = json.dumps(
+            {
+                "runner": row["runner"],
+                "model": row["selection"]["repo"],
+                "revision": row["selection"].get("revision"),
+                "trust_remote_code": bool(row.get("trust_remote_code", False)),
+                "extra_packages": list(row.get("extra_packages") or []),
+                "custom_load_code": body.get("custom_load_code") or "",
+                "load_parameters": body.get("load_parameters") or {},
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def execute(self, row, body, start):
+        event = self.events[row["id"]]
+        executor = self._get_executor()
+        session = None
+        endpoint = None
+        reused_warm = False
+        output = None
+        err = None
+        err_code = None
+        err_detail = None
+        status = "succeeded"
+        try:
+            with self.changed:
+                has_pending = any(
+                    r["resource_state"] == "cleanup_pending" and r["id"] != row["id"]
+                    for r in self.rows.values()
+                ) or bool(self.orphaned_endpoints)
+            if has_pending:
+                raise Problem(409, "已有运行时释放待核实，本任务未申请资源。", code="cleanup_pending")
+
+            session = self.backend.credentials()
+            approved(self.backend.account(session), row["spec"], body.get("confirmed_positive_balance"))
+            if event.is_set():
+                raise executor.Cancelled()
+
+            conn = self.phase(row, "allocate", lambda: self._acquire_runtime(row, session, cancel_event=event))
+            endpoint = conn["endpoint"]
+            reused_warm = bool(conn.get("reused"))
+            kernel_id = conn.get("kernel_id")
+
+            drive_api_auth = None
+            if row["use_drive_cache"]:
+                if event.is_set():
+                    raise executor.Cancelled()
+                if callable(getattr(self.backend, "drive_api_credentials", None)):
+                    drive_api_auth = self.backend.drive_api_credentials(session)
+                with self.changed:
+                    w_mount = self.warm_runtimes.get(endpoint)
+                    already_mounted = bool(
+                        w_mount
+                        and w_mount.get("drive_mounted")
+                        and w_mount.get("drive_cache_dir") == row["drive_cache_dir"]
+                    )
+                if already_mounted:
+                    self.phase(row, "mount_drive", lambda: {"mounted": True, "_stage_meta": {"reused": True}})
+                else:
+                    def _do_mount():
+                        nonlocal kernel_id
+                        mount_kwargs = {
+                            "kernel_id": kernel_id,
+                            "drive_cache_dir": row["drive_cache_dir"],
+                            "session": session,
+                            "cancel_event": event,
+                            "on_log": lambda line: self.append_log(row, line),
+                        }
+                        try:
+                            sig = inspect.signature(executor.mount_drive)
+                            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                            if drive_api_auth is not None and ("drive_api_auth" in sig.parameters or has_var_kw):
+                                mount_kwargs["drive_api_auth"] = drive_api_auth
+                            if "on_drive_auth" in sig.parameters or has_var_kw:
+                                notified_auth = {"sent": False}
+
+                                def _handle_drive_auth(url):
+                                    self.update(row, drive_auth_url=url)
+                                    if url and not notified_auth["sent"]:
+                                        notified_auth["sent"] = True
+                                        ui_open = (
+                                            self._last_ui_poll_monotonic > 0.0
+                                            and (time.monotonic() - self._last_ui_poll_monotonic) <= 8.0
+                                        )
+                                        if not ui_open:
+                                            label = row.get("model_label") or row.get("model") or "Colab 服务"
+                                            try:
+                                                self.notify_desktop(
+                                                    "Colab Studio",
+                                                    "需要完成 Google Drive 授权",
+                                                    f"{label} 已分配到 GPU，请返回控制台完成 Google Drive 授权。",
+                                                )
+                                            except Exception as notify_exc:
+                                                logger.debug("Drive auth desktop notification error: %s", notify_exc)
+
+                                mount_kwargs["on_drive_auth"] = _handle_drive_auth
+                        except (TypeError, ValueError):
+                            pass
+                        kernel_id, mount_res = executor.mount_drive(conn, **mount_kwargs)
+                        with self.changed:
+                            w_rt = self.warm_runtimes.get(endpoint)
+                            if w_rt is not None:
+                                w_rt["kernel_id"] = kernel_id
+                                w_rt["drive_mounted"] = True
+                                w_rt["drive_cache_dir"] = row["drive_cache_dir"]
+                                w_rt["drive_mode"] = mount_res.get("mode") or "fuse"
+                                self._persist_runtime_state()
+                        return {"_stage_meta": {"reused": bool(mount_res.get("reused"))}}
+                    self.phase(row, "mount_drive", _do_mount)
+
+            hf_read_token = self.hub.hf_token() if row["selection"].get("restricted") else None
+            infer_payload = {
+                k: body[k]
+                for k in ("prompt", "inputs", "messages", "parameters", "load_parameters", "image_base64", "files")
+                if k in body and body[k] is not None
+            }
+            infer_payload["_job_id"] = row["id"]
+
+            load_fp = self._load_fingerprint(row, body)
+            can_skip_load = False
+            if not row.get("load_only") and reused_warm and kernel_id:
+                with self.changed:
+                    w = self.warm_runtimes.get(endpoint)
+                    fp_matches = bool(w and w.get("loaded_fingerprint") == load_fp)
+                    legacy_matches = bool(
+                        w
+                        and not w.get("loaded_fingerprint")
+                        and w.get("loaded_runner") == row["runner"]
+                        and w.get("loaded_model") == row["selection"]["repo"]
+                        and w.get("loaded_revision") == row["selection"].get("revision")
+                        and (not row.get("notebook_id") or w.get("notebook_id") == row.get("notebook_id"))
+                    )
+                    can_skip_load = bool(
+                        w
+                        and w.get("kernel_id") == kernel_id
+                        and (fp_matches or legacy_matches)
+                        and row["runner"] != "sglang"
+                    )
+                    warm_gpu = w.get("gpu") if can_skip_load else None
+                    warm_task = w.get("loaded_task") if can_skip_load else None
+            else:
+                warm_gpu = None
+                warm_task = None
+
+            def _is_dead_kernel_state_error(exc):
+                if not isinstance(exc, Problem):
+                    return False
+                blob = f"{exc} {exc.detail or ''}".lower()
+                if exc.code == "kernel_transport_error":
+                    return any(k in blob for k in ("404", "kernel does not exist", "no such kernel", "kernel not found"))
+                if exc.code == "remote_execution_error":
+                    return any(
+                        k in blob
+                        for k in (
+                            "name '_panel_state' is not defined",
+                            "name 'state' is not defined",
+                            "name '_panel_model' is not defined",
+                            "模型未加载",
+                            "model is not loaded",
+                            "pipeline is not loaded",
+                        )
+                    )
+                return False
+
+            def _execute_phase_and_apply(phase_name):
+                nonlocal kernel_id, output
+
+                def _run(p=phase_name):
+                    nonlocal kernel_id, drive_api_auth
+                    run_kwargs = {
+                        "phase": p,
+                        "runner": row["runner"],
+                        "kernel_id": kernel_id,
+                        "selection": row["selection"],
+                        "payload": infer_payload,
+                        "cancel_event": event,
+                        "hf_token": hf_read_token if p == "load" else None,
+                        "use_drive_cache": row["use_drive_cache"],
+                        "drive_cache_dir": row["drive_cache_dir"],
+                        "trust_remote_code": row["trust_remote_code"],
+                        "extra_packages": row["extra_packages"],
+                        "custom_load_code": body["custom_load_code"],
+                        "custom_infer_code": body["custom_infer_code"],
+                        "on_log": lambda line: self.append_log(row, line),
+                        "on_hud": lambda metrics: self.update_hud(row, metrics),
+                    }
+                    if row["use_drive_cache"] and p in ("load", "return"):
+                        if p == "return" and callable(getattr(self.backend, "drive_api_credentials", None)):
+                            try:
+                                drive_api_auth = self.backend.drive_api_credentials(session)
+                            except Exception:
+                                pass
+                        if drive_api_auth is not None:
+                            try:
+                                sig = inspect.signature(executor.run_phase)
+                                if "drive_api_auth" in sig.parameters or any(
+                                    param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                                ):
+                                    run_kwargs["drive_api_auth"] = drive_api_auth
+                            except (TypeError, ValueError):
+                                pass
+                    kernel_id, val = executor.run_phase(conn, **run_kwargs)
+                    return val
+
+                val = self.phase(row, phase_name, _run)
+                if phase_name == "load":
+                    with self.changed:
+                        w_rt = self.warm_runtimes.get(endpoint)
+                        if w_rt is not None:
+                            w_rt["kernel_id"] = kernel_id
+                            w_rt["loaded_runner"] = row["runner"]
+                            w_rt["loaded_model"] = row["selection"]["repo"]
+                            w_rt["loaded_revision"] = row["selection"].get("revision")
+                            w_rt["loaded_task"] = val.get("task") or row["selection"].get("kind")
+                            w_rt["loaded_fingerprint"] = load_fp
+                            w_rt["loaded_at"] = utc()
+                            w_rt["notebook_id"] = row.get("notebook_id")
+                            w_rt["gpu"] = val.get("gpu")
+                            self._persist_runtime_state()
+                    self.update(
+                        row,
+                        gpu=val.get("gpu"),
+                        task=val.get("task") or row["selection"].get("kind"),
+                        cache_source=val.get("cache_source"),
+                    )
+                    if row.get("load_only"):
+                        gpu_label = val.get("gpu") or row["spec"]["accelerator"]
+                        output = {
+                            "kind": "service",
+                            "runner": row["runner"],
+                            "mock": False,
+                            "ready": True,
+                            "text": f"服务已就绪（{gpu_label} · {row['model_label']}）",
+                            "value": {
+                                "ready": True,
+                                "gpu": gpu_label,
+                                "model": row["model_label"],
+                                "runner": row["runner"],
+                                "cache_source": val.get("cache_source"),
+                            },
+                            "revision": row["selection"].get("revision"),
+                            "artifacts": [],
+                        }
+                elif phase_name == "infer":
+                    self.update(row, output_tokens=val.get("tokens"))
+                else:
+                    saved_artifacts = self._save_artifacts(row["id"], val.get("artifacts") or [])
+                    drive_output_dir = val.get("drive_output_dir")
+                    output = {
+                        "kind": row.get("task") or row["selection"].get("kind") or row["runner"],
+                        "runner": row["runner"],
+                        "mock": False,
+                        "text": val.get("text", ""),
+                        "value": val.get("value", val.get("text", "")),
+                        "revision": row["selection"].get("revision"),
+                        "artifacts": saved_artifacts,
+                        "drive_output_dir": drive_output_dir,
+                    }
+                    if drive_output_dir:
+                        self.update(row, drive_output_dir=drive_output_dir)
+                    if row.get("output_tokens") is None and val.get("tokens") is not None:
+                        self.update(row, output_tokens=val.get("tokens"))
+
+            if can_skip_load:
+                self.phase(row, "load", lambda: {"_stage_meta": {"reused": True}})
+                self.update(
+                    row,
+                    gpu=warm_gpu,
+                    task=warm_task or row["selection"].get("kind"),
+                    cache_source="memory",
+                )
+                try:
+                    if event.is_set():
+                        raise executor.Cancelled()
+                    _execute_phase_and_apply("infer")
+                    if event.is_set():
+                        raise executor.Cancelled()
+                    _execute_phase_and_apply("return")
+                except Problem as infer_exc:
+                    if event.is_set() or not _is_dead_kernel_state_error(infer_exc):
+                        raise
+                    self.append_log(row, "检测到保活内核已重置，正在自动刷新连接并重新加载模型…")
+                    try:
+                        refreshed = self.backend.refresh_runtime_connection(session, endpoint)
+                        conn["url"] = refreshed["url"]
+                        conn["token"] = refreshed["token"]
+                        conn["expires_at"] = refreshed["expires_at"]
+                        with self.changed:
+                            w_rt = self.warm_runtimes.get(endpoint)
+                            if w_rt is not None:
+                                w_rt["url"] = refreshed["url"]
+                                w_rt["token"] = refreshed["token"]
+                                w_rt["expires_at"] = refreshed["expires_at"]
+                                w_rt["kernel_id"] = None
+                                w_rt["loaded_fingerprint"] = None
+                                self._persist_runtime_state()
+                    except Problem as ref_exc:
+                        if ref_exc.status == 404 or ref_exc.code == "runtime_not_found":
+                            with self.changed:
+                                if endpoint in self.warm_runtimes:
+                                    self.warm_runtimes.pop(endpoint, None)
+                                    self._persist_runtime_state()
+                            endpoint = None
+                            reused_warm = False
+                            raise Problem(
+                                410,
+                                "保活 Colab 运行时已被回收，请重新启动服务。",
+                                code="runtime_not_found",
+                            ) from ref_exc
+                        raise
+                    kernel_id = None
+                    for retry_phase in ("load", "infer", "return"):
+                        if event.is_set():
+                            raise executor.Cancelled()
+                        _execute_phase_and_apply(retry_phase)
+            else:
+                phases_to_run = ("load",) if row.get("load_only") else ("load", "infer", "return")
+                for phase_name in phases_to_run:
+                    if event.is_set():
+                        raise executor.Cancelled()
+                    _execute_phase_and_apply(phase_name)
+        except Exception as exc:
+            if type(exc).__name__ == "Cancelled":
+                status = "cancelled"
+            elif isinstance(exc, (Problem, hub.HubError)):
+                status = "failed"
+                err = str(exc)
+                err_code = getattr(exc, "code", None)
+                err_detail = getattr(exc, "detail", None)
+            else:
+                logger.exception("Unexpected error executing job %s", row["id"])
+                status = "failed"
+                err = f"执行失败：{type(exc).__name__}: {redact_secrets(str(exc))}"
+                err_code = "internal_error"
+        finally:
+            keep_reused_warm_on_test = bool(reused_warm and not row.get("load_only"))
+            should_retain = (
+                endpoint is not None
+                and row["keep_alive_seconds"] != 0
+                and (
+                    keep_reused_warm_on_test
+                    or (
+                        status != "cancelled"
+                        and not event.is_set()
+                        and (status == "succeeded" or err_code == "drive_auth_required")
+                    )
+                )
+            )
+            if should_retain:
+                with self.changed:
+                    w_rt = self.warm_runtimes.get(endpoint)
+                    if w_rt is not None:
+                        w_rt["state"] = "idle"
+                        w_rt["keep_alive_seconds"] = row["keep_alive_seconds"]
+                        w_rt["idle_deadline_epoch"] = (
+                            None if row["keep_alive_seconds"] == -1 else time.time() + row["keep_alive_seconds"]
+                        )
+                        self._persist_runtime_state()
+                    row["stages"]["release"] = {
+                        "started_at": utc(),
+                        "finished_at": utc(),
+                        "duration_ms": 0.0,
+                        "outcome": "retained",
+                    }
+                    row["resource_state"] = "retained"
+                    self.save(row)
+            elif endpoint is not None and row["resource_state"] != "not_acquired":
+                try:
+                    if session is None:
+                        session = self.backend.credentials()
+                    self.phase(row, "release", lambda: self._release_endpoint(row, session, endpoint))
+                except Exception as rel_exc:
+                    rel_msg = redact_secrets(str(rel_exc))
+                    logger.error("Failed to release runtime %s: %s", endpoint, rel_msg)
+                    status = "failed"
+                    suffix = f"释放待核实（{rel_msg}），运行时可能持续计费，系统将自动重试核对。"
+                    err = f"{err} | {suffix}" if err else suffix
+                    with self.changed:
+                        w_rt = self.warm_runtimes.get(endpoint)
+                        if w_rt is not None:
+                            w_rt["state"] = "cleanup_pending"
+                            self._persist_runtime_state()
+                        self.recovery_error = rel_msg
+
+            with self.changed:
+                if status == "succeeded" and event.is_set():
+                    status = "cancelled"
+                self.update(
+                    row,
+                    status=status,
+                    result=output if status == "succeeded" else None,
+                    error=err,
+                    error_code=err_code,
+                    error_detail=err_detail,
+                    drive_auth_url=None,
+                    phase=None,
+                    finished_at=utc(),
+                    total_ms=elapsed(start),
+                )
+                self.events.pop(row["id"], None)
+                done = self.done_events.get(row["id"])
+                if done:
+                    done.set()
+                self.active_ids.pop(row["id"], None)
+                self._active_threads.pop(row["id"], None)
+                self.changed.notify_all()
+            # Only fire backend macOS desktop notification directly if no browser tab is actively polling
+            # (user closed/backgrounded the tab completely). When a tab is open, the frontend checks
+            # document.hidden / document.hasFocus() / activeNotebook and calls POST /api/notify/desktop
+            # strictly when the user is not viewing this Notebook's page.
+            ui_actively_open = (
+                self._last_ui_poll_monotonic > 0.0
+                and (time.monotonic() - self._last_ui_poll_monotonic) <= 8.0
+            )
+            if status == "succeeded" and row.get("load_only") and not ui_actively_open:
+                gpu_name = row.get("gpu") or (row.get("spec") or {}).get("accelerator") or "GPU"
+                label = row.get("model_label") or row.get("model") or "Colab 服务"
+                try:
+                    self.notify_desktop(
+                        "Colab Studio",
+                        "服务启动完成，可以进行测试了",
+                        f"{label} 已在 {gpu_name} 上加载就绪。",
+                    )
+                except Exception as notify_exc:
+                    logger.debug("Desktop notification callback error: %s", notify_exc)
+            if session is not None:
+                session.close()
+
+    def recover(self):
+        with self.changed:
+            pending_rows = [
+                r for r in self.rows.values()
+                if r["resource_state"] == "cleanup_pending" and r["id"] not in self.active_ids and r.get("endpoint")
+            ]
+            orphans = list(self.orphaned_endpoints)
+        if not pending_rows and not orphans:
+            return
+        session = None
+        last_err = None
+        try:
+            session = self.backend.credentials()
+            owner = self.backend.identity(session)["sub"]
+            for row in pending_rows:
+                if row.get("owner") != owner:
+                    continue
+                try:
+                    self.phase(row, "release", lambda r=row: self._release_endpoint(r, session, r["endpoint"]))
+                    self.update(row, phase=None)
+                except Exception as exc:
+                    last_err = redact_secrets(str(exc))
+                    logger.warning("Recovery release failed for job %s (%s): %s", row["id"], row["endpoint"], last_err)
+            for ep in orphans:
+                try:
+                    self.backend.release_runtime(session, ep)
+                    with self.changed:
+                        self.orphaned_endpoints.discard(ep)
+                        if ep in self.warm_runtimes:
+                            self.warm_runtimes.pop(ep, None)
+                            self._persist_runtime_state()
+                except Exception as exc:
+                    last_err = redact_secrets(str(exc))
+                    logger.warning("Recovery release failed for orphan %s: %s", ep, last_err)
+        except Exception as exc:
+            last_err = redact_secrets(str(exc))
+            logger.warning("Recovery session failed: %s", last_err)
+        finally:
+            if session is not None:
+                session.close()
+        with self.changed:
+            self.recovery_error = last_err
+
+    def _ping_warm_kernel(self, url, token, kernel_id):
+        if callable(self._kernel_pinger):
+            return self._kernel_pinger(url, token, kernel_id)
+        import requests as _requests
+        base = str(url or "").rstrip("/")
+        if not base or not token or not kernel_id:
+            return None
+        resp = _requests.get(
+            f"{base}/api/kernels/{kernel_id}",
+            headers={"X-Colab-Runtime-Proxy-Token": token},
+            timeout=(5, 10),
+        )
+        return resp.status_code
+
+    def _heartbeat_warm_runtime(self):
+        if self.heartbeat_interval <= 0:
+            return
+        now_mono = time.monotonic()
+        if (now_mono - self._last_heartbeat_monotonic) < self.heartbeat_interval:
+            return
+        with self.changed:
+            targets = [
+                (ep, w.get("kernel_id"))
+                for ep, w in self.warm_runtimes.items()
+                if w.get("state") == "idle"
+            ]
+            if not targets:
+                return
+            self._last_heartbeat_monotonic = now_mono
+
+        session = None
+        try:
+            session = self.backend.credentials()
+            for endpoint, kernel_id in targets:
+                try:
+                    refreshed = self.backend.refresh_runtime_connection(session, endpoint)
+                    with self.changed:
+                        w_rt = self.warm_runtimes.get(endpoint)
+                        if w_rt is not None:
+                            w_rt["url"] = refreshed["url"]
+                            w_rt["token"] = refreshed["token"]
+                            w_rt["expires_at"] = refreshed["expires_at"]
+                            self._persist_runtime_state()
+                    if kernel_id:
+                        try:
+                            status_code = self._ping_warm_kernel(refreshed["url"], refreshed["token"], kernel_id)
+                            if status_code == 404:
+                                logger.info("Warm runtime %s kernel %s returned 404 on heartbeat; clearing stale kernel state", endpoint, kernel_id)
+                                with self.changed:
+                                    w_rt = self.warm_runtimes.get(endpoint)
+                                    if w_rt is not None and w_rt.get("kernel_id") == kernel_id:
+                                        w_rt["kernel_id"] = None
+                                        w_rt["loaded_fingerprint"] = None
+                                        self._persist_runtime_state()
+                        except Exception as ping_exc:
+                            logger.debug("Warm kernel heartbeat ping ignored for %s: %s", endpoint, redact_secrets(ping_exc))
+                except Problem as exc:
+                    if exc.status == 404 or exc.code == "runtime_not_found":
+                        logger.info("Warm runtime %s no longer exists in Colab; clearing stale warm state", endpoint)
+                        with self.changed:
+                            w_rt = self.warm_runtimes.get(endpoint)
+                            if w_rt is not None and w_rt.get("state") == "idle":
+                                self.warm_runtimes.pop(endpoint, None)
+                                self._persist_runtime_state()
+                    else:
+                        logger.debug("Warm runtime heartbeat skipped for %s: %s", endpoint, redact_secrets(exc))
+                except Exception as exc:
+                    logger.debug("Warm runtime heartbeat skipped for %s: %s", endpoint, redact_secrets(exc))
+        except Exception as exc:
+            logger.debug("Warm runtime heartbeat session failed: %s", redact_secrets(exc))
+        finally:
+            if session is not None:
+                session.close()
+
+    def _reap_idle_warm_runtime(self):
+        now_ts = time.time()
+        expired_eps = []
+        with self.changed:
+            for ep, warm in list(self.warm_runtimes.items()):
+                if warm.get("state") != "idle" or warm.get("keep_alive_seconds") == -1:
+                    continue
+                deadline_epoch = warm.get("idle_deadline_epoch")
+                if deadline_epoch is not None and now_ts >= deadline_epoch:
+                    warm["state"] = "releasing"
+                    expired_eps.append(ep)
+            if expired_eps:
+                self._persist_runtime_state()
+        if not expired_eps:
+            return
+
+        session = None
+        try:
+            session = self.backend.credentials()
+            for endpoint in expired_eps:
+                try:
+                    self.backend.release_runtime(session, endpoint)
+                    with self.changed:
+                        self.warm_runtimes.pop(endpoint, None)
+                        self._persist_runtime_state()
+                        self.recovery_error = None
+                except Exception as exc:
+                    err_msg = redact_secrets(str(exc))
+                    logger.warning("Idle warm runtime release failed for %s: %s", endpoint, err_msg)
+                    with self.changed:
+                        self.orphaned_endpoints.add(endpoint)
+                        w_rt = self.warm_runtimes.get(endpoint)
+                        if w_rt is not None:
+                            w_rt["state"] = "cleanup_pending"
+                            self._persist_runtime_state()
+                        self.recovery_error = err_msg
+        except Exception as exc:
+            err_msg = redact_secrets(str(exc))
+            logger.warning("Idle warm runtime reaper credentials failed: %s", err_msg)
+            with self.changed:
+                for endpoint in expired_eps:
+                    self.orphaned_endpoints.add(endpoint)
+                    w_rt = self.warm_runtimes.get(endpoint)
+                    if w_rt is not None:
+                        w_rt["state"] = "cleanup_pending"
+                self._persist_runtime_state()
+                self.recovery_error = err_msg
+        finally:
+            if session is not None:
+                session.close()
+
+    def runtime_status(self, live=False):
+        with self.changed:
+            payload = {
+                "warm": self._warm_public_view(),
+                "runtimes": self._runtimes_public_list(),
+                "max_concurrent_runtimes": self.max_concurrent_runtimes,
+                "orphaned_endpoints": sorted(self.orphaned_endpoints),
+                "recovery_error": self.recovery_error,
+            }
+        if live:
+            session = self.backend.credentials()
+            try:
+                live_items = self.backend.list_runtimes(session)
+                payload["live_assignments"] = [
+                    {k: v for k, v in item.items() if k not in ("token", "url")}
+                    for item in live_items
+                ]
+            finally:
+                session.close()
+        return payload
+
+    def update_keep_alive(self, keep_alive_seconds, *, endpoint=None, notebook_id=None):
+        ka = _validate_keep_alive(keep_alive_seconds)
+        if ka == 0:
+            self.release_active_runtime(
+                endpoint=endpoint,
+                notebook_id=notebook_id,
+                all_runtimes=(endpoint is None and notebook_id is None),
+            )
+            return self.runtime_status()
+        with self.changed:
+            matched_rts = []
+            for ep, rt in self.warm_runtimes.items():
+                if endpoint and ep != endpoint:
+                    continue
+                if notebook_id and rt.get("notebook_id") != notebook_id:
+                    continue
+                matched_rts.append(rt)
+            matched_rows = []
+            for jid in self.active_ids:
+                r = self.rows.get(jid)
+                if r is None:
+                    continue
+                if endpoint and r.get("endpoint") != endpoint:
+                    continue
+                if notebook_id and r.get("notebook_id") != notebook_id:
+                    continue
+                matched_rows.append(r)
+            if not matched_rts and not matched_rows:
+                raise Problem(404, "当前没有正在保活的运行时。", code="no_warm_runtime")
+            for active_row in matched_rows:
+                active_row["keep_alive_seconds"] = ka
+                self.save(active_row)
+            for rt in matched_rts:
+                rt["keep_alive_seconds"] = ka
+                if rt.get("state") == "idle":
+                    rt["idle_deadline_epoch"] = None if ka == -1 else time.time() + ka
+            if matched_rts:
+                self._persist_runtime_state()
+            self.changed.notify_all()
+        return self.runtime_status()
+
+    def release_active_runtime(self, endpoint=None, *, notebook_id=None, all_runtimes=False):
+        targets = []
+        skipped_busy = []
+        with self.changed:
+            busy_eps = {
+                ep for ep, rt in self.warm_runtimes.items() if rt.get("state") == "busy"
+            } | {
+                self.rows[jid].get("endpoint")
+                for jid in self.active_ids
+                if jid in self.rows and self.rows[jid].get("endpoint")
+            }
+            if endpoint:
+                if endpoint in busy_eps:
+                    raise Problem(409, "该运行时正在执行任务，请先取消任务。", code="runtime_busy")
+                targets = [endpoint]
+                if endpoint in self.warm_runtimes:
+                    self.warm_runtimes[endpoint]["state"] = "releasing"
+                    self._persist_runtime_state()
+            elif notebook_id:
+                nb_eps = [ep for ep, rt in self.warm_runtimes.items() if rt.get("notebook_id") == notebook_id]
+                nb_active_jobs = [
+                    jid for jid in self.active_ids
+                    if jid in self.rows and self.rows[jid].get("notebook_id") == notebook_id
+                ]
+                if nb_active_jobs or any(ep in busy_eps for ep in nb_eps):
+                    raise Problem(409, "该 Notebook 运行时正在执行任务，请先取消任务。", code="runtime_busy")
+                if not nb_eps:
+                    return {"released": False, "endpoint": None, "released_endpoints": [], "reason": "该 Notebook 当前无活跃运行时。"}
+                targets = nb_eps
+                for ep in targets:
+                    self.warm_runtimes[ep]["state"] = "releasing"
+                self._persist_runtime_state()
+            else:
+                if not self.warm_runtimes:
+                    if self.active_ids:
+                        raise Problem(409, "当前有任务正在运行，请先取消任务再释放运行时。", code="runtime_busy")
+                    return {"released": False, "endpoint": None, "released_endpoints": [], "reason": "当前无活跃保活运行时。"}
+                for ep in list(self.warm_runtimes.keys()):
+                    if ep in busy_eps:
+                        skipped_busy.append(ep)
+                    else:
+                        targets.append(ep)
+                if not targets:
+                    raise Problem(409, "当前有任务正在运行，请先取消任务再释放运行时。", code="runtime_busy")
+                for ep in targets:
+                    self.warm_runtimes[ep]["state"] = "releasing"
+                self._persist_runtime_state()
+
+        released_eps = []
+        session = self.backend.credentials()
+        try:
+            for target in targets:
+                try:
+                    self.backend.release_runtime(session, target)
+                    released_eps.append(target)
+                except Exception:
+                    with self.changed:
+                        self.orphaned_endpoints.add(target)
+                        w_rt = self.warm_runtimes.get(target)
+                        if w_rt is not None:
+                            w_rt["state"] = "cleanup_pending"
+                            self._persist_runtime_state()
+                    raise
+        finally:
+            session.close()
+
+        with self.changed:
+            for target in released_eps:
+                self.warm_runtimes.pop(target, None)
+                self.orphaned_endpoints.discard(target)
+                for row in self.rows.values():
+                    if row.get("endpoint") == target and row["resource_state"] in ("retained", "cleanup_pending"):
+                        row.update(resource_state="released", release_verified_at=utc())
+                        self._clear_stale_release_warning(row)
+                        self.save(row)
+            self._persist_runtime_state()
+            self.recovery_error = None
+        return {
+            "released": bool(released_eps),
+            "endpoint": released_eps[0] if released_eps else None,
+            "released_endpoints": released_eps,
+            "skipped_busy": skipped_busy,
+        }
+
+    def cleanup_orphans(self, endpoints=None):
+        session = self.backend.credentials()
+        released = []
+        failed = []
+        skipped = []
+        try:
+            live = self.backend.list_runtimes(session)
+            live_eps = [item["endpoint"] for item in live]
+            targets = list(endpoints) if endpoints is not None else live_eps
+            with self.changed:
+                busy_eps = {
+                    ep for ep, rt in self.warm_runtimes.items() if rt.get("state") == "busy"
+                } | {
+                    self.rows[jid].get("endpoint")
+                    for jid in self.active_ids
+                    if jid in self.rows and self.rows[jid].get("endpoint")
+                }
+            for ep in targets:
+                if ep in busy_eps:
+                    skipped.append(ep)
+                    continue
+                try:
+                    self.backend.release_runtime(session, ep)
+                    released.append(ep)
+                    with self.changed:
+                        if ep in self.warm_runtimes:
+                            self.warm_runtimes.pop(ep, None)
+                            self._persist_runtime_state()
+                        self.orphaned_endpoints.discard(ep)
+                        for row in self.rows.values():
+                            if row.get("endpoint") == ep and row["resource_state"] in ("retained", "cleanup_pending"):
+                                row.update(resource_state="released", release_verified_at=utc())
+                                self._clear_stale_release_warning(row)
+                                self.save(row)
+                except Exception as exc:
+                    failed.append({"endpoint": ep, "error": redact_secrets(str(exc))})
+            if not failed:
+                with self.changed:
+                    self.recovery_error = None
+        finally:
+            session.close()
+        return {"released": released, "failed": failed, "skipped": skipped}
+
+    def infer_sync(self, body, source="api", timeout_seconds=None, *, _skip_confirm_cu=False):
+        timeout = body.get("timeout_seconds") if timeout_seconds is None else timeout_seconds
+        if timeout is None:
+            timeout = 600
+        if not isinstance(timeout, (int, float)) or not 1 <= timeout <= 1800:
+            raise Problem(400, "timeout_seconds 须在 1 到 1800 秒之间。")
+        submitted = self.submit(body, source=source, _skip_confirm_cu=_skip_confirm_cu)
+        job_id = submitted["id"]
+        with self.changed:
+            done_ev = self.done_events.get(job_id)
+        if done_ev is not None and not done_ev.wait(timeout):
+            raise Problem(
+                504,
+                f"同步推理超过 {timeout} 秒仍未完成，任务仍在后台运行（ID: {job_id}）。",
+                code="sync_timeout",
+                detail={"job_id": job_id},
+            )
+        final = self.get(job_id)
+        if final["status"] == "succeeded":
+            return {
+                "job_id": final["id"],
+                "status": final["status"],
+                "runner": final["runner"],
+                "model": final["model_label"],
+                "runtime": final["runtime"],
+                "resource_state": final["resource_state"],
+                "cache_source": final["cache_source"],
+                "output_tokens": final["output_tokens"],
+                "stages": final["stages"],
+                "hud": final.get("hud") or {},
+                "drive_output_dir": final.get("drive_output_dir"),
+                "logs": final["logs"],
+                "result": final["result"],
+                "artifacts": (final.get("result") or {}).get("artifacts", []),
+            }
+        err_status = 428 if final.get("error_code") == "drive_auth_required" else (409 if final["status"] == "cancelled" else 502)
+        sync_detail = {
+            "job_id": final["id"],
+            "error_detail": final.get("error_detail"),
+            "stages": final["stages"],
+            "logs": final["logs"][-20:],
+        }
+        if isinstance(final.get("error_detail"), dict) and isinstance(final["error_detail"].get("auth_url"), str):
+            sync_detail["auth_url"] = final["error_detail"]["auth_url"]
+        raise Problem(
+            err_status,
+            final.get("error") or f"任务未成功（状态：{final['status']}）。",
+            code=final.get("error_code") or f"job_{final['status']}",
+            detail=sync_detail,
+        )
+
+    def openai_models(self):
+        with self.changed:
+            items = []
+            seen = set()
+            for w in self.warm_runtimes.values():
+                if w.get("loaded_model"):
+                    mid = w["loaded_model"]
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    items.append({
+                        "id": mid,
+                        "object": "model",
+                        "owned_by": "local-colab",
+                        "runner": w.get("loaded_runner"),
+                        "loaded": True,
+                    })
+            for row in reversed(self.rows.values()):
+                mid = row.get("model_label") or row.get("model")
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    items.append({
+                        "id": mid,
+                        "object": "model",
+                        "owned_by": "local-colab",
+                        "runner": row.get("runner"),
+                        "loaded": False,
+                    })
+        return {"object": "list", "data": items}
+
+    def openai_chat_completions(self, body, source="api"):
+        if not isinstance(body, dict):
+            raise Problem(400, "请求体须为 JSON 对象。")
+        if body.get("stream") is True:
+            raise Problem(400, "暂不支持 stream=true，请传 stream=false。", code="stream_not_supported")
+        model = body.get("model")
+        messages = body.get("messages")
+        if not isinstance(model, str) or not model.strip():
+            raise Problem(400, "请提供 model 字段。")
+        if not isinstance(messages, list) or not messages:
+            raise Problem(400, "请提供非空 messages 数组。")
+
+        colab_opts = body.get("colab")
+        if colab_opts is None:
+            colab_opts = {}
+        if not isinstance(colab_opts, dict):
+            raise Problem(400, "colab 扩展配置须为 JSON 对象。")
+
+        passthrough_params = {
+            k: v for k, v in body.items()
+            if k not in ("model", "messages", "stream", "colab")
+        }
+
+        warm_hit = False
+        warm_nb_id = None
+        with self.changed:
+            for w in self.warm_runtimes.values():
+                if (
+                    w.get("state") == "idle"
+                    and w.get("loaded_model") == model.strip()
+                    and w.get("loaded_runner") in ("sglang", "transformers")
+                    and (not colab_opts.get("spec") or colab_opts["spec"] == w["spec"])
+                    and (not colab_opts.get("runner") or colab_opts["runner"] in ("auto", w["loaded_runner"]))
+                ):
+                    warm_hit = True
+                    warm_spec = dict(w["spec"])
+                    warm_runner = w["loaded_runner"]
+                    warm_keep = w.get("keep_alive_seconds") or 600
+                    warm_drive = bool(w.get("drive_mounted"))
+                    warm_drive_dir = w.get("drive_cache_dir") or runners.DEFAULT_DRIVE_CACHE_DIR
+                    warm_nb_id = w.get("notebook_id")
+                    break
+
+        if warm_hit:
+            job_body = {
+                "model": model.strip(),
+                "messages": messages,
+                "parameters": passthrough_params,
+                "load_parameters": colab_opts.get("load_parameters") or {},
+                "spec": colab_opts.get("spec") or warm_spec,
+                "runner": colab_opts.get("runner") or warm_runner,
+                "keep_alive_seconds": colab_opts.get("keep_alive_seconds", warm_keep),
+                "use_drive_cache": colab_opts.get("use_drive_cache", warm_drive),
+                "drive_cache_dir": colab_opts.get("drive_cache_dir", warm_drive_dir),
+                "trust_remote_code": colab_opts.get("trust_remote_code", False),
+                "extra_packages": colab_opts.get("extra_packages") or [],
+                "allow_hf_runtime": colab_opts.get("allow_hf_runtime", False),
+                "confirm_cu": bool(colab_opts.get("confirm_cu", True)),
+            }
+            if warm_nb_id:
+                job_body["notebook_id"] = warm_nb_id
+            if colab_opts.get("files"):
+                job_body["files"] = colab_opts["files"]
+            if colab_opts.get("custom_load_code"):
+                job_body["custom_load_code"] = colab_opts["custom_load_code"]
+            if colab_opts.get("custom_infer_code"):
+                job_body["custom_infer_code"] = colab_opts["custom_infer_code"]
+            res = self.infer_sync(job_body, source=source, timeout_seconds=colab_opts.get("timeout_seconds"), _skip_confirm_cu=True)
+        else:
+            if not colab_opts.get("spec"):
+                raise Problem(
+                    400,
+                    "当前无匹配的热加载模型。冷启动新 GPU 须提供 colab.spec。",
+                    code="cold_start_requires_spec",
+                )
+            job_body = {
+                "model": model.strip(),
+                "messages": messages,
+                "parameters": passthrough_params,
+                "load_parameters": colab_opts.get("load_parameters") or {},
+                "spec": colab_opts["spec"],
+                "runner": colab_opts.get("runner", "auto"),
+                "keep_alive_seconds": colab_opts.get("keep_alive_seconds", DEFAULT_KEEP_ALIVE_SECONDS),
+                "use_drive_cache": colab_opts.get("use_drive_cache", False),
+                "drive_cache_dir": colab_opts.get("drive_cache_dir", runners.DEFAULT_DRIVE_CACHE_DIR),
+                "trust_remote_code": colab_opts.get("trust_remote_code", False),
+                "extra_packages": colab_opts.get("extra_packages") or [],
+                "allow_hf_runtime": colab_opts.get("allow_hf_runtime", True),
+                "confirmed_positive_balance": colab_opts.get("confirmed_positive_balance", True),
+                "confirm_cu": colab_opts.get("confirm_cu", True),
+            }
+            if colab_opts.get("files"):
+                job_body["files"] = colab_opts["files"]
+            if colab_opts.get("custom_load_code"):
+                job_body["custom_load_code"] = colab_opts["custom_load_code"]
+            if colab_opts.get("custom_infer_code"):
+                job_body["custom_infer_code"] = colab_opts["custom_infer_code"]
+            res = self.infer_sync(job_body, source=source, timeout_seconds=colab_opts.get("timeout_seconds"))
+
+        raw_val = (res.get("result") or {}).get("value")
+        if isinstance(raw_val, dict) and raw_val.get("object") == "chat.completion" and isinstance(raw_val.get("choices"), list):
+            completion = copy.deepcopy(raw_val)
+            completion["colab"] = {
+                "job_id": res["job_id"],
+                "runtime": res["runtime"],
+                "runner": res["runner"],
+                "cache_source": res["cache_source"],
+            }
+            return completion
+
+        text = (res.get("result") or {}).get("text", "")
+        tokens = res.get("output_tokens") or 0
+        return {
+            "id": f"chatcmpl-{res['job_id']}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": res["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 0, "completion_tokens": tokens, "total_tokens": tokens},
+            "colab": {
+                "job_id": res["job_id"],
+                "runtime": res["runtime"],
+                "runner": res["runner"],
+                "cache_source": res["cache_source"],
+            },
+        }
+
+    def shutdown(self):
+        with self.changed:
+            if self._stop:
+                return
+            self._stop = True
+            self.changed.notify_all()
+            worker_threads = list(self._active_threads.values())
+        if self._worker.is_alive():
+            self._worker.join(timeout=3.0)
+        for t in worker_threads:
+            if t.is_alive():
+                t.join(timeout=3.0)
+        expired_eps = []
+        with self.changed:
+            now_ts = time.time()
+            for ep, warm in list(self.warm_runtimes.items()):
+                if warm.get("state") != "idle":
+                    continue
+                ka = warm.get("keep_alive_seconds", 0)
+                deadline_epoch = warm.get("idle_deadline_epoch")
+                should_preserve = ka == -1 or (isinstance(deadline_epoch, (int, float)) and deadline_epoch > now_ts)
+                if not should_preserve:
+                    expired_eps.append(ep)
+            self._persist_runtime_state()
+        for idle_ep in expired_eps:
+            try:
+                self.release_active_runtime(idle_ep)
+            except Exception as exc:
+                logger.warning("Failed to release warm runtime %s on shutdown: %s", idle_ep, redact_secrets(exc))
+
+    def _run_job_thread(self, row, body, start):
+        try:
+            self.execute(row, body, start)
+        except Exception:
+            logger.exception("Unhandled job thread crash for %s", row.get("id"))
+            with self.changed:
+                self.active_ids.pop(row.get("id"), None)
+                self._active_threads.pop(row.get("id"), None)
+                self.changed.notify_all()
+
+    def work(self):
+        while True:
+            self.recover()
+            self._reap_idle_warm_runtime()
+            self._heartbeat_warm_runtime()
+            dispatched = []
+            with self.changed:
+                if self._stop:
+                    return
+                busy_lanes = set(self.active_ids.values())
+                remaining_wait = deque()
+                while self.waiting:
+                    item = self.waiting.popleft()
+                    row, body, start = item
+                    lane = self._job_lane(row)
+                    if lane not in busy_lanes:
+                        busy_lanes.add(lane)
+                        self.active_ids[row["id"]] = lane
+                        self.update(row, status="running", queue_ms=elapsed(start), started_at=utc())
+                        t = Thread(
+                            target=self._run_job_thread,
+                            args=(row, body, start),
+                            name=f"job-{row['id'][:8]}",
+                            daemon=True,
+                        )
+                        self._active_threads[row["id"]] = t
+                        dispatched.append(t)
+                    else:
+                        remaining_wait.append(item)
+                self.waiting = remaining_wait
+                if not dispatched:
+                    wait_sec = self.reaper_interval
+                    now_ts = time.time()
+                    for rt in self.warm_runtimes.values():
+                        if rt.get("state") == "idle" and rt.get("keep_alive_seconds") != -1:
+                            deadline_epoch = rt.get("idle_deadline_epoch")
+                            if deadline_epoch is not None:
+                                wait_sec = max(0.05, min(wait_sec, deadline_epoch - now_ts))
+                    self.changed.wait(wait_sec)
+            for t in dispatched:
+                t.start()

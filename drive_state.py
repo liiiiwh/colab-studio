@@ -1,0 +1,842 @@
+"""Google Drive single-source-of-truth state persistence for Studio settings, Pi SDK config, Notebooks, and sessions."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+
+import requests
+
+import runners
+from colab_backend import Problem, is_valid_gpu_accelerator, redact_secrets
+
+logger = logging.getLogger(__name__)
+
+DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+CRM_PROJECTS_URL = "https://cloudresourcemanager.googleapis.com/v1/projects"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+VALID_GPUS = ("T4", "L4", "G4", "A100", "H100")
+VALID_SHAPES = ("SHAPE_STANDARD", "SHAPE_HIGHMEM")
+VALID_LOCALES = ("en", "zh")
+DEFAULT_LOCALE = "en"
+SAFE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PI_CONFIG_MAP = (
+    ("pi-settings.json", "settings.json"),
+    ("pi-models.json", "models.json"),
+    ("pi-auth.json", "auth.json"),
+)
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _parse_iso_epoch(raw: str | None) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _file_mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _set_mtime(path: Path, epoch: float | None) -> None:
+    if epoch is None:
+        return
+    try:
+        os.utime(path, (epoch, epoch))
+    except OSError:
+        pass
+
+
+def _write_bytes_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as wf:
+            wf.write(data)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def _drive_query_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _check_drive_response(resp, action: str) -> None:
+    if resp.ok:
+        return
+    status = getattr(resp, "status_code", 502)
+    raw_text = redact_secrets(getattr(resp, "text", "")[:1000])
+    if status in (401, 403):
+        raise Problem(
+            403,
+            "Google Drive 权限不足，请重新连接 Google 账号并授予 Drive 权限。",
+            code="drive_scope_required",
+            detail=f"{action} HTTP {status}: {raw_text}",
+        )
+    raise Problem(
+        502,
+        f"Google Drive 同步失败（HTTP {status}）。",
+        code="drive_sync_failed",
+        detail=f"{action} HTTP {status}: {raw_text}",
+    )
+
+
+def _multipart_payload(meta: dict, body_bytes: bytes, content_type: str) -> tuple[dict[str, str], bytes]:
+    boundary = f"colabstudio-{uuid4().hex}"
+    meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    parts = [
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8"),
+        meta_bytes,
+        f"\r\n--{boundary}\r\nContent-Type: {content_type}\r\n\r\n".encode("utf-8"),
+        body_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    return {"Content-Type": f"multipart/related; boundary={boundary}"}, b"".join(parts)
+
+
+def _drive_path_segments(drive_cache_dir: str) -> list[str]:
+    norm = runners.validate_drive_cache_dir(drive_cache_dir)
+    rel = norm.removeprefix("/content/drive/MyDrive").strip("/")
+    if not rel:
+        return ["colab-inference-cache"]
+    return [seg for seg in rel.split("/") if seg]
+
+
+class DriveStateManager:
+    """Persists Studio settings, Pi SDK configs, Notebooks, and Pi sessions on Google Drive."""
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        pi_agent_dir: str | Path,
+        notebooks_dir: str | Path,
+        *,
+        drive_root_name: str | None = None,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        self.data_dir = Path(data_dir)
+        self.pi_agent_dir = Path(pi_agent_dir)
+        self.notebooks_dir = Path(notebooks_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.pi_agent_dir.mkdir(parents=True, exist_ok=True)
+        (self.pi_agent_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        self.notebooks_dir.mkdir(parents=True, exist_ok=True)
+
+        self.settings_path = self.data_dir / "studio-settings.json"
+        self.sync_status_path = self.data_dir / "drive-sync-status.json"
+        self._drive_root_override = drive_root_name
+        self._timeout = timeout
+        self._lock = Lock()
+        self._folder_cache: dict[tuple[str, str], str] = {}
+        self._quota_project: str | None = None
+        self.last_sync = self._load_sync_status()
+
+    def _load_sync_status(self) -> dict:
+        if self.sync_status_path.is_file():
+            try:
+                data = json.loads(self.sync_status_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                pass
+        return {"ok": None, "synced_at": None, "error": None, "code": None, "detail": None, "summary": None}
+
+    def _record_sync_status(
+        self,
+        *,
+        ok: bool,
+        error: str | None = None,
+        code: str | None = None,
+        detail=None,
+        summary: dict | None = None,
+    ) -> dict:
+        status = {
+            "ok": ok,
+            "synced_at": _utc() if ok else self.last_sync.get("synced_at"),
+            "error": redact_secrets(error) if error else None,
+            "code": code,
+            "detail": detail if not ok else None,
+            "summary": summary if summary is not None else self.last_sync.get("summary"),
+        }
+        self.last_sync = status
+        try:
+            _write_bytes_atomic(self.sync_status_path, json.dumps(status, ensure_ascii=False).encode("utf-8"), 0o600)
+        except OSError as exc:
+            logger.warning("Failed to persist drive sync status: %s", exc)
+        return dict(status)
+
+    def _default_settings(self) -> dict:
+        return {
+            "default_gpu": "L4",
+            "default_shape": "SHAPE_STANDARD",
+            "keep_alive_seconds": -1,
+            "use_drive_cache": True,
+            "drive_cache_dir": runners.DEFAULT_DRIVE_CACHE_DIR,
+            "ui_locale": DEFAULT_LOCALE,
+            "hf_token": None,
+            "updated_at": None,
+        }
+
+    def _read_raw_settings(self) -> dict:
+        base = self._default_settings()
+        if self.settings_path.is_file():
+            try:
+                loaded = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    base.update(loaded)
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not parse studio-settings.json: %s", exc)
+        return base
+
+    def get_settings(self) -> dict:
+        with self._lock:
+            raw = self._read_raw_settings()
+            return self._public_settings(raw)
+
+    def _public_settings(self, raw: dict) -> dict:
+        raw_loc = str(raw.get("ui_locale") or DEFAULT_LOCALE).strip().lower()
+        ui_locale = "zh" if raw_loc.startswith("zh") else "en"
+        return {
+            "default_gpu": raw.get("default_gpu") or "L4",
+            "default_shape": raw.get("default_shape") or "SHAPE_STANDARD",
+            "keep_alive_seconds": raw.get("keep_alive_seconds", -1),
+            "use_drive_cache": bool(raw.get("use_drive_cache", True)),
+            "drive_cache_dir": raw.get("drive_cache_dir") or runners.DEFAULT_DRIVE_CACHE_DIR,
+            "ui_locale": ui_locale,
+            "has_hf_token": bool(raw.get("hf_token")),
+            "updated_at": raw.get("updated_at"),
+            "drive_sync": dict(self.last_sync),
+        }
+
+    def get_hf_token(self) -> str | None:
+        with self._lock:
+            tok = self._read_raw_settings().get("hf_token")
+            return tok if isinstance(tok, str) and tok.strip() else None
+
+    def update_settings(self, patch: dict, *, session=None) -> tuple[dict, dict]:
+        if not isinstance(patch, dict):
+            raise Problem(400, "设置内容须为 JSON 对象。")
+        with self._lock:
+            cur = self._read_raw_settings()
+            if "default_gpu" in patch and patch["default_gpu"] is not None:
+                gpu = str(patch["default_gpu"]).strip().upper()
+                if not is_valid_gpu_accelerator(gpu, allow_auto=False):
+                    raise Problem(400, f"不支持的 GPU：{gpu}")
+                cur["default_gpu"] = gpu
+            if "default_shape" in patch and patch["default_shape"] is not None:
+                shape = str(patch["default_shape"]).strip()
+                if shape not in VALID_SHAPES:
+                    raise Problem(400, f"不支持的内存规格：{shape}")
+                cur["default_shape"] = shape
+            if "keep_alive_seconds" in patch and patch["keep_alive_seconds"] is not None:
+                ka = patch["keep_alive_seconds"]
+                if type(ka) is not int or (ka != -1 and not 0 <= ka <= 86400):
+                    raise Problem(400, "keep_alive_seconds 须为 -1、0 或 1~86400 的整数。")
+                cur["keep_alive_seconds"] = ka
+            if "use_drive_cache" in patch and patch["use_drive_cache"] is not None:
+                cur["use_drive_cache"] = bool(patch["use_drive_cache"])
+            if "drive_cache_dir" in patch and patch["drive_cache_dir"] is not None:
+                try:
+                    new_dir = runners.validate_drive_cache_dir(patch["drive_cache_dir"])
+                except ValueError as exc:
+                    raise Problem(400, str(exc)) from None
+                if new_dir != cur.get("drive_cache_dir"):
+                    self._folder_cache.clear()
+                cur["drive_cache_dir"] = new_dir
+            if "ui_locale" in patch and patch["ui_locale"] is not None:
+                raw_loc = str(patch["ui_locale"]).strip().lower()
+                if raw_loc in ("en", "en-us", "en_us"):
+                    cur["ui_locale"] = "en"
+                elif raw_loc in ("zh", "zh-cn", "zh_cn", "zh-hans"):
+                    cur["ui_locale"] = "zh"
+                else:
+                    raise Problem(400, f"Unsupported UI locale: {raw_loc}")
+            if "hf_token" in patch:
+                tok = patch["hf_token"]
+                if tok is None or tok == "":
+                    cur["hf_token"] = None
+                elif isinstance(tok, str) and re.fullmatch(r"hf_[A-Za-z0-9]{12,256}", tok.strip()):
+                    cur["hf_token"] = tok.strip()
+                else:
+                    raise Problem(400, "HF 令牌格式无效。")
+            cur["updated_at"] = _utc()
+            _write_bytes_atomic(self.settings_path, json.dumps(cur, ensure_ascii=False, indent=2).encode("utf-8"), 0o600)
+
+        sync_res = {"ok": False, "skipped": True, "error": None}
+        if session is not None:
+            sync_res = self.push_settings(session)
+        return self.get_settings(), sync_res
+
+    def _quota_headers(self, extra: dict | None = None) -> dict[str, str]:
+        hdrs = dict(extra or {})
+        if self._quota_project:
+            hdrs["X-Goog-User-Project"] = self._quota_project
+        return hdrs
+
+    def _discover_quota_project(self, session) -> str | None:
+        try:
+            resp = session.get(CRM_PROJECTS_URL, params={"pageSize": 20}, timeout=self._timeout)
+        except Exception:
+            return None
+        if not getattr(resp, "ok", False):
+            return None
+        try:
+            projects = resp.json().get("projects") or []
+        except Exception:
+            return None
+        active_pids = [
+            str(p["projectId"])
+            for p in projects
+            if isinstance(p, dict) and p.get("lifecycleState") == "ACTIVE" and p.get("projectId")
+        ]
+        if not active_pids:
+            return None
+        for pid in active_pids:
+            try:
+                probe = session.get(
+                    DRIVE_FILES_URL,
+                    params={"pageSize": 1, "fields": "files(id)"},
+                    headers={"X-Goog-User-Project": pid},
+                    timeout=self._timeout,
+                )
+            except Exception:
+                continue
+            if getattr(probe, "ok", False):
+                self._quota_project = pid
+                return pid
+        first_pid = active_pids[0]
+        enable_url = f"https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project={first_pid}"
+        raise Problem(
+            403,
+            f"请在 Google Cloud 项目 {first_pid} 中启用免费的 Google Drive API，启用后系统会自动完成同步。",
+            code="drive_api_not_enabled",
+            detail={"project_id": first_pid, "projects": active_pids, "enable_url": enable_url},
+        )
+
+    def _is_quota_or_disabled_403(self, resp) -> bool:
+        if getattr(resp, "status_code", 0) != 403:
+            return False
+        txt = (getattr(resp, "text", "") or "").lower()
+        return "quota project" in txt or "has not been used in project" in txt or "service_disabled" in txt
+
+    def _drive_get(self, session, url: str, *, params=None, action: str = "drive_get"):
+        try:
+            resp = session.get(url, params=params, headers=self._quota_headers(), timeout=self._timeout)
+        except requests.RequestException as exc:
+            raise Problem(
+                503,
+                "无法连接 Google Drive，请检查网络后重试。",
+                code="drive_network_error",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        if self._is_quota_or_disabled_403(resp):
+            discovered = self._discover_quota_project(session)
+            if discovered:
+                try:
+                    resp = session.get(url, params=params, headers=self._quota_headers(), timeout=self._timeout)
+                except requests.RequestException as exc:
+                    raise Problem(
+                        503,
+                        "无法连接 Google Drive，请检查网络后重试。",
+                        code="drive_network_error",
+                        detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                    ) from exc
+        _check_drive_response(resp, action)
+        return resp
+
+    def _drive_list_children(self, session, parent_id: str, *, name: str | None = None, mime_type: str | None = None) -> list[dict]:
+        clauses = [f"'{_drive_query_escape(parent_id)}' in parents", "trashed = false"]
+        if name is not None:
+            clauses.insert(0, f"name = '{_drive_query_escape(name)}'")
+        if mime_type is not None:
+            clauses.append(f"mimeType = '{_drive_query_escape(mime_type)}'")
+        resp = self._drive_get(
+            session,
+            DRIVE_FILES_URL,
+            params={"q": " and ".join(clauses), "fields": "files(id,name,mimeType,modifiedTime)", "pageSize": 200},
+            action="list_files",
+        )
+        data = resp.json() if hasattr(resp, "json") else {}
+        return list(data.get("files") or [])
+
+    def _ensure_folder(self, session, parent_id: str, name: str, *, create: bool = True) -> str | None:
+        cache_key = (parent_id, name)
+        if cache_key in self._folder_cache:
+            return self._folder_cache[cache_key]
+        found = self._drive_list_children(session, parent_id, name=name, mime_type=FOLDER_MIME)
+        if found:
+            fid = found[0]["id"]
+            self._folder_cache[cache_key] = fid
+            return fid
+        if not create:
+            return None
+        try:
+            resp = session.post(
+                DRIVE_FILES_URL,
+                params={"fields": "id,name"},
+                headers=self._quota_headers(),
+                json={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
+                timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            raise Problem(
+                503,
+                "创建 Google Drive 目录失败，请检查网络后重试。",
+                code="drive_network_error",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        _check_drive_response(resp, f"create_folder({name})")
+        fid = resp.json()["id"]
+        self._folder_cache[cache_key] = fid
+        return fid
+
+    def _resolve_root_folder(self, session, *, create: bool = True) -> str | None:
+        if self._drive_root_override:
+            segments = [self._drive_root_override]
+        else:
+            raw = self._read_raw_settings()
+            segments = _drive_path_segments(raw.get("drive_cache_dir") or runners.DEFAULT_DRIVE_CACHE_DIR)
+        parent = "root"
+        for seg in segments:
+            fid = self._ensure_folder(session, parent, seg, create=create)
+            if fid is None:
+                return None
+            parent = fid
+        return parent
+
+    def _resolve_subdir(self, session, sub_name: str, *, create: bool = True) -> str | None:
+        root_id = self._resolve_root_folder(session, create=create)
+        if root_id is None:
+            return None
+        return self._ensure_folder(session, root_id, sub_name, create=create)
+
+    def _upsert_file(self, session, parent_id: str, filename: str, content: bytes, mime_type: str) -> str:
+        existing = self._drive_list_children(session, parent_id, name=filename)
+        if existing:
+            file_id = existing[0]["id"]
+            headers, body = _multipart_payload({"name": filename, "mimeType": mime_type}, content, mime_type)
+            try:
+                resp = session.patch(
+                    f"{DRIVE_UPLOAD_URL}/{file_id}",
+                    params={"uploadType": "multipart", "fields": "id,name"},
+                    headers=self._quota_headers(headers),
+                    data=body,
+                    timeout=self._timeout,
+                )
+            except requests.RequestException as exc:
+                raise Problem(
+                    503,
+                    f"更新 Google Drive 文件 {filename} 失败。",
+                    code="drive_network_error",
+                    detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                ) from exc
+            _check_drive_response(resp, f"update_file({filename})")
+            return resp.json().get("id") or file_id
+
+        headers, body = _multipart_payload(
+            {"name": filename, "mimeType": mime_type, "parents": [parent_id]},
+            content,
+            mime_type,
+        )
+        try:
+            resp = session.post(
+                DRIVE_UPLOAD_URL,
+                params={"uploadType": "multipart", "fields": "id,name"},
+                headers=self._quota_headers(headers),
+                data=body,
+                timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            raise Problem(
+                503,
+                f"上传 Google Drive 文件 {filename} 失败。",
+                code="drive_network_error",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        _check_drive_response(resp, f"create_file({filename})")
+        return resp.json()["id"]
+
+    def _download_file(self, session, file_id: str) -> bytes:
+        resp = self._drive_get(session, f"{DRIVE_FILES_URL}/{file_id}", params={"alt": "media"}, action="download_file")
+        return resp.content
+
+    def _delete_named_file(self, session, parent_id: str, filename: str) -> bool:
+        existing = self._drive_list_children(session, parent_id, name=filename)
+        deleted = False
+        for item in existing:
+            try:
+                resp = session.delete(
+                    f"{DRIVE_FILES_URL}/{item['id']}",
+                    headers=self._quota_headers(),
+                    timeout=self._timeout,
+                )
+            except requests.RequestException as exc:
+                raise Problem(
+                    503,
+                    f"删除 Google Drive 文件 {filename} 失败。",
+                    code="drive_network_error",
+                    detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                ) from exc
+            if getattr(resp, "status_code", 200) != 404:
+                _check_drive_response(resp, f"delete_file({filename})")
+            deleted = True
+        return deleted
+
+    def push_settings(self, session) -> dict:
+        with self._lock:
+            raw = self._read_raw_settings()
+        payload = json.dumps(raw, ensure_ascii=False, indent=2).encode("utf-8")
+        state_id = self._resolve_subdir(session, "state", create=True)
+        fid = self._upsert_file(session, state_id, "studio-settings.json", payload, "application/json")
+        st = self._record_sync_status(ok=True)
+        return {"ok": True, "file_id": fid, "synced_at": st["synced_at"]}
+
+    def push_pi_config(self, session) -> dict:
+        state_id = self._resolve_subdir(session, "state", create=True)
+        uploaded = []
+        for remote_name, local_name in PI_CONFIG_MAP:
+            local_path = self.pi_agent_dir / local_name
+            if local_path.is_file():
+                self._upsert_file(session, state_id, remote_name, local_path.read_bytes(), "application/json")
+                uploaded.append(remote_name)
+        st = self._record_sync_status(ok=True)
+        return {"ok": True, "uploaded": uploaded, "synced_at": st["synced_at"]}
+
+    def push_notebook(self, session, nb: dict, *, ipynb: dict | None = None, session_file: Path | None = None) -> dict:
+        nb_id = str(nb.get("id") or "")
+        if not SAFE_FILE_ID_RE.fullmatch(nb_id):
+            raise Problem(400, "无效的 Notebook ID。")
+        nb_folder = self._resolve_subdir(session, "notebooks", create=True)
+        now_sync = _utc()
+        nb_payload = dict(nb)
+        if not nb_payload.get("synced_to_drive_at") or str(nb_payload.get("updated_at") or "") > str(nb_payload.get("synced_to_drive_at") or ""):
+            nb_payload["synced_to_drive_at"] = now_sync
+        json_id = self._upsert_file(
+            session,
+            nb_folder,
+            f"{nb_id}.json",
+            json.dumps(nb_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+            "application/json",
+        )
+        ipynb_id = None
+        if ipynb is not None:
+            ipynb_id = self._upsert_file(
+                session,
+                nb_folder,
+                f"{nb_id}.ipynb",
+                json.dumps(ipynb, ensure_ascii=False, indent=2).encode("utf-8"),
+                "application/x-ipynb+json",
+            )
+        session_id = None
+        if session_file is not None and Path(session_file).is_file():
+            sess_folder = self._resolve_subdir(session, "pi-sessions", create=True)
+            session_id = self._upsert_file(
+                session,
+                sess_folder,
+                f"{nb_id}.jsonl",
+                Path(session_file).read_bytes(),
+                "application/x-ndjson",
+            )
+        st = self._record_sync_status(ok=True)
+        return {
+            "ok": True,
+            "drive_file_id": json_id,
+            "drive_ipynb_file_id": ipynb_id,
+            "drive_session_file_id": session_id,
+            "synced_at": st["synced_at"],
+        }
+
+    def delete_notebook(self, session, nb_id: str) -> dict:
+        if not SAFE_FILE_ID_RE.fullmatch(str(nb_id)):
+            raise Problem(400, "无效的 Notebook ID。")
+        nb_folder = self._resolve_subdir(session, "notebooks", create=False)
+        if nb_folder:
+            self._delete_named_file(session, nb_folder, f"{nb_id}.json")
+            self._delete_named_file(session, nb_folder, f"{nb_id}.ipynb")
+        sess_folder = self._resolve_subdir(session, "pi-sessions", create=False)
+        if sess_folder:
+            self._delete_named_file(session, sess_folder, f"{nb_id}.jsonl")
+        st = self._record_sync_status(ok=True)
+        return {"ok": True, "deleted": True, "synced_at": st["synced_at"]}
+
+    def push_session_file(self, session, session_id: str, session_file: str | Path) -> dict:
+        if not SAFE_FILE_ID_RE.fullmatch(str(session_id)):
+            raise Problem(400, "无效的会话 ID。")
+        path = Path(session_file)
+        if not path.is_file():
+            return {"ok": True, "skipped": True, "synced_at": self.last_sync.get("synced_at")}
+        sess_folder = self._resolve_subdir(session, "pi-sessions", create=True)
+        fid = self._upsert_file(
+            session,
+            sess_folder,
+            f"{session_id}.jsonl",
+            path.read_bytes(),
+            "application/x-ndjson",
+        )
+        st = self._record_sync_status(ok=True)
+        return {"ok": True, "drive_session_file_id": fid, "synced_at": st["synced_at"]}
+
+    def delete_session(self, session, session_id: str) -> dict:
+        if not SAFE_FILE_ID_RE.fullmatch(str(session_id)):
+            raise Problem(400, "无效的会话 ID。")
+        sess_folder = self._resolve_subdir(session, "pi-sessions", create=False)
+        deleted = False
+        if sess_folder:
+            deleted = self._delete_named_file(session, sess_folder, f"{session_id}.jsonl")
+        st = self._record_sync_status(ok=True)
+        return {"ok": True, "deleted": deleted, "synced_at": st["synced_at"]}
+
+    def pull_all(self, session) -> dict:
+        """Pull newer Studio settings, Pi SDK configs, Notebooks, and Pi sessions from Google Drive."""
+        self._folder_cache.clear()
+        root_id = self._resolve_root_folder(session, create=True)
+        pulled_settings = False
+        pulled_pi_files = 0
+        pulled_notebooks = 0
+        pulled_sessions = 0
+
+        # 1. state/ (studio-settings.json + pi-*.json)
+        state_id = self._ensure_folder(session, root_id, "state", create=False)
+        if state_id:
+            state_items = {item["name"]: item for item in self._drive_list_children(session, state_id)}
+            if "studio-settings.json" in state_items:
+                raw_bytes = self._download_file(session, state_items["studio-settings.json"]["id"])
+                try:
+                    remote_cfg = json.loads(raw_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    remote_cfg = None
+                if isinstance(remote_cfg, dict):
+                    with self._lock:
+                        local_cfg = self._read_raw_settings()
+                        local_ts = str(local_cfg.get("updated_at") or "")
+                        remote_ts = str(remote_cfg.get("updated_at") or "")
+                        if not local_ts or remote_ts > local_ts:
+                            merged = self._default_settings()
+                            merged.update(remote_cfg)
+                            _write_bytes_atomic(
+                                self.settings_path,
+                                json.dumps(merged, ensure_ascii=False, indent=2).encode("utf-8"),
+                                0o600,
+                            )
+                            pulled_settings = True
+
+            for remote_name, local_name in PI_CONFIG_MAP:
+                if remote_name in state_items:
+                    item = state_items[remote_name]
+                    local_path = self.pi_agent_dir / local_name
+                    remote_ts = _parse_iso_epoch(item.get("modifiedTime"))
+                    local_ts = _file_mtime(local_path)
+                    if local_ts is not None and remote_ts is not None and local_ts >= remote_ts - 1.0:
+                        continue
+                    data = self._download_file(session, item["id"])
+                    try:
+                        json.loads(data.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    _write_bytes_atomic(local_path, data, 0o600)
+                    _set_mtime(local_path, remote_ts)
+                    pulled_pi_files += 1
+
+        # 2. notebooks/*.json
+        nb_id_folder = self._ensure_folder(session, root_id, "notebooks", create=False)
+        if nb_id_folder:
+            for item in self._drive_list_children(session, nb_id_folder):
+                fname = item.get("name") or ""
+                if not fname.endswith(".json") or not SAFE_FILE_ID_RE.fullmatch(fname):
+                    continue
+                data = self._download_file(session, item["id"])
+                try:
+                    remote_nb = json.loads(data.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if not isinstance(remote_nb, dict) or not remote_nb.get("id"):
+                    continue
+                local_path = self.notebooks_dir / fname
+                should_write = True
+                if local_path.is_file():
+                    try:
+                        local_nb = json.loads(local_path.read_text(encoding="utf-8"))
+                        if str(local_nb.get("updated_at") or "") >= str(remote_nb.get("updated_at") or ""):
+                            should_write = False
+                    except (OSError, ValueError):
+                        pass
+                if should_write:
+                    if not remote_nb.get("synced_to_drive_at"):
+                        remote_nb["synced_to_drive_at"] = remote_nb.get("updated_at") or _utc()
+                        data = json.dumps(remote_nb, ensure_ascii=False, indent=2).encode("utf-8")
+                    _write_bytes_atomic(local_path, data, 0o600)
+                    pulled_notebooks += 1
+
+        # 3. pi-sessions/*.jsonl (never overwrite a newer local session with an older remote copy)
+        sess_folder = self._ensure_folder(session, root_id, "pi-sessions", create=False)
+        if sess_folder:
+            sess_dir = self.pi_agent_dir / "sessions"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            for item in self._drive_list_children(session, sess_folder):
+                fname = item.get("name") or ""
+                if not fname.endswith(".jsonl") or not SAFE_FILE_ID_RE.fullmatch(fname):
+                    continue
+                local_path = sess_dir / fname
+                remote_ts = _parse_iso_epoch(item.get("modifiedTime"))
+                local_ts = _file_mtime(local_path)
+                if local_ts is not None and remote_ts is not None and local_ts >= remote_ts - 1.0:
+                    continue
+                data = self._download_file(session, item["id"])
+                _write_bytes_atomic(local_path, data, 0o600)
+                _set_mtime(local_path, remote_ts)
+                pulled_sessions += 1
+
+        summary = {
+            "pulled_settings": pulled_settings,
+            "pulled_pi_files": pulled_pi_files,
+            "pulled_notebooks": pulled_notebooks,
+            "pulled_sessions": pulled_sessions,
+        }
+        st = self._record_sync_status(ok=True, summary=summary)
+        return {"ok": True, **summary, "synced_at": st["synced_at"]}
+
+    def reconcile_all(self, session, notebook_store=None, *, ipynb_builder=None) -> dict:
+        """Bidirectional automatic sync: pull newer remote state, then push any unsynced local state."""
+        pulled = self.pull_all(session)
+        pushed_settings = False
+        pushed_pi = False
+        pushed_notebooks = 0
+        pushed_sessions = 0
+
+        root_id = self._resolve_root_folder(session, create=True)
+        state_id = self._ensure_folder(session, root_id, "state", create=False)
+        remote_state_items = (
+            {item["name"]: item for item in self._drive_list_children(session, state_id)}
+            if state_id
+            else {}
+        )
+
+        if not pulled.get("pulled_settings"):
+            with self._lock:
+                local_cfg = self._read_raw_settings()
+            if local_cfg.get("updated_at"):
+                remote_item = remote_state_items.get("studio-settings.json")
+                remote_ts = _parse_iso_epoch(remote_item.get("modifiedTime")) if remote_item else None
+                local_ts = _parse_iso_epoch(local_cfg.get("updated_at"))
+                if remote_item is None or (local_ts is not None and remote_ts is not None and local_ts > remote_ts + 1.0):
+                    self.push_settings(session)
+                    pushed_settings = True
+
+        if pulled.get("pulled_pi_files", 0) == 0:
+            need_push_pi = False
+            for remote_name, local_name in PI_CONFIG_MAP:
+                lp = self.pi_agent_dir / local_name
+                if not lp.is_file():
+                    continue
+                ritem = remote_state_items.get(remote_name)
+                if ritem is None:
+                    need_push_pi = True
+                    break
+                r_ts = _parse_iso_epoch(ritem.get("modifiedTime"))
+                l_ts = _file_mtime(lp)
+                if l_ts is not None and r_ts is not None and l_ts > r_ts + 1.0:
+                    need_push_pi = True
+                    break
+            if need_push_pi:
+                self.push_pi_config(session)
+                pushed_pi = True
+
+        pushed_session_names: set[str] = set()
+        if notebook_store is not None:
+            for item in notebook_store.list():
+                nb = notebook_store.get(item["id"])
+                synced_at = str(nb.get("synced_to_drive_at") or "")
+                updated_at = str(nb.get("updated_at") or "")
+                if not synced_at or (updated_at and updated_at > synced_at):
+                    sf = self.pi_agent_dir / "sessions" / f"{nb['id']}.jsonl"
+                    res = self.push_notebook(
+                        session,
+                        nb,
+                        ipynb=ipynb_builder(nb) if callable(ipynb_builder) else None,
+                        session_file=sf if sf.is_file() else None,
+                    )
+                    if sf.is_file():
+                        pushed_session_names.add(sf.name)
+                        pushed_sessions += 1
+                    if hasattr(notebook_store, "mark_synced"):
+                        notebook_store.mark_synced(
+                            nb["id"],
+                            drive_file_id=res.get("drive_file_id"),
+                            drive_ipynb_file_id=res.get("drive_ipynb_file_id"),
+                        )
+                    pushed_notebooks += 1
+
+        # Push any local Pi session files (per-notebook or studio-global.jsonl) newer than Drive
+        sess_dir = self.pi_agent_dir / "sessions"
+        if sess_dir.is_dir():
+            sess_folder = self._ensure_folder(session, root_id, "pi-sessions", create=False)
+            remote_sessions = (
+                {item["name"]: item for item in self._drive_list_children(session, sess_folder)}
+                if sess_folder
+                else {}
+            )
+            for lp in sorted(sess_dir.glob("*.jsonl")):
+                fname = lp.name
+                if fname in pushed_session_names or not SAFE_FILE_ID_RE.fullmatch(fname):
+                    continue
+                ritem = remote_sessions.get(fname)
+                r_ts = _parse_iso_epoch(ritem.get("modifiedTime")) if ritem else None
+                l_ts = _file_mtime(lp)
+                if ritem is None or (l_ts is not None and r_ts is not None and l_ts > r_ts + 1.0):
+                    sid = fname[:-len(".jsonl")]
+                    self.push_session_file(session, sid, lp)
+                    pushed_sessions += 1
+
+        summary = {
+            "pulled_settings": pulled.get("pulled_settings", False),
+            "pulled_pi_files": pulled.get("pulled_pi_files", 0),
+            "pulled_notebooks": pulled.get("pulled_notebooks", 0),
+            "pulled_sessions": pulled.get("pulled_sessions", 0),
+            "pushed_settings": pushed_settings,
+            "pushed_pi": pushed_pi,
+            "pushed_notebooks": pushed_notebooks,
+            "pushed_sessions": pushed_sessions,
+            "auto": True,
+        }
+        st = self._record_sync_status(ok=True, summary=summary)
+        return {"ok": True, **summary, "synced_at": st["synced_at"]}
+
+    def sync_best_effort(self, backend, op_fn) -> dict:
+        """Run a Drive sync op using current Google credentials, returning visible ok/error status."""
+        session = None
+        try:
+            session = backend.credentials()
+        except Problem as exc:
+            if exc.status == 401:
+                return {"ok": False, "skipped": True, "code": "not_connected", "error": "尚未连接 Google 账号。"}
+            self._record_sync_status(ok=False, error=str(exc), code=exc.code)
+            return {"ok": False, "code": exc.code, "error": str(exc)}
+        try:
+            return op_fn(session)
+        except Problem as exc:
+            self._record_sync_status(ok=False, error=str(exc), code=exc.code, detail=exc.detail)
+            return {"ok": False, "code": exc.code, "error": str(exc), "detail": exc.detail}
+        finally:
+            if session is not None:
+                session.close()

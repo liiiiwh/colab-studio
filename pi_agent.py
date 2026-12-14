@@ -1,0 +1,1079 @@
+"""Embedded Pi SDK bridge via Node.js, multi-turn Notebook collaboration, and bounded recipe validation."""
+from __future__ import annotations
+
+import base64
+import inspect
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from colab_backend import Problem, redact_secrets
+from notebooks import (
+    NOTEBOOK_KINDS,
+    UI_FIELD_TARGETS,
+    UI_FIELD_TYPES,
+    UI_OUTPUT_TYPES,
+    VALID_GPUS,
+    VALID_SHAPES,
+    NotebookStore,
+)
+
+BRIDGE_PATH: Path = Path(__file__).resolve().parent / "pi-runtime" / "pi-bridge.mjs"
+_FALLBACK_NODE_PATHS: tuple[Path, ...] = (
+    Path("/opt/homebrew/bin/node"),
+    Path("/usr/local/bin/node"),
+)
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9._-]{12,}\b")
+
+_NOTEBOOK_JSON_BLOCK_RE = re.compile(r"```notebook-json[ \t]*\r?\n(.*?)```", re.IGNORECASE | re.DOTALL)
+_JSON_BLOCK_RE = re.compile(r"```json[ \t]*\r?\n(.*?)```", re.IGNORECASE | re.DOTALL)
+_NOTEBOOK_HINT_KEYS = frozenset({"runner", "run_code", "load_code", "ui_schema", "extra_packages"})
+_HF_URL_RE = re.compile(
+    r"https://(?:www\.)?(?:huggingface\.co|hf\.co)/"
+    r"([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?)"
+    r"(?:/tree/[^\s)\]>\"'，。；！？]+)?"
+)
+_HF_RESERVED_PREFIXES = frozenset({"spaces", "datasets", "collections", "api", "models", "docs", "blog"})
+
+_CONFIGURE_FIELDS = frozenset({
+    "default_provider",
+    "default_model",
+    "default_thinking_level",
+    "provider_auth",
+    "custom_provider",
+    "delete_custom_provider",
+})
+_CLIENT_ERROR_CODES = frozenset({
+    "pi_model_not_configured",
+    "invalid_provider",
+    "invalid_base_url",
+    "invalid_session_id",
+    "empty_message",
+})
+
+_MAX_MESSAGE_BYTES = 32768
+_MAX_ATTACHMENTS = 8
+_MAX_SINGLE_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_MAX_TOTAL_ATTACHMENTS_BYTES = 16 * 1024 * 1024
+_MAX_TEXT_ATTACHMENT_CHARS = 24000
+_MAX_TOTAL_TEXT_ATTACHMENT_CHARS = 48000
+_MAX_DOCS_CHARS = 16000
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_TEXT_EXTS = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".json", ".ipynb",
+    ".md", ".txt", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".sh", ".zsh",
+    ".bash", ".log", ".cfg", ".ini", ".env", ".html", ".css", ".xml", ".sql",
+    ".dockerfile", ".rs", ".go", ".java", ".c", ".cpp", ".h", ".hpp",
+})
+_MAX_JOB_LOG_LINES = 60
+_MAX_JOB_LOG_CHARS = 6000
+_CONTROL_TIMEOUT = 30.0
+
+
+def _redact(text) -> str:
+    return _SK_KEY_RE.sub("[REDACTED]", redact_secrets(text))
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _semver_key(path: Path) -> tuple[int, int, int]:
+    version_dir = path.parent.parent.name
+    match = _SEMVER_RE.match(version_dir)
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _env_with_bin_dir(bin_path: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    bin_dir = str(bin_path.parent)
+    existing = env.get("PATH") or ""
+    parts = [p for p in existing.split(os.pathsep) if p and p != bin_dir]
+    env["PATH"] = os.pathsep.join([bin_dir, *parts])
+    return env
+
+
+def find_node_binary() -> tuple[str, dict]:
+    if not BRIDGE_PATH.is_file():
+        raise Problem(
+            503,
+            "未找到 Node.js 运行环境或内置 Pi SDK。",
+            code="pi_unavailable",
+            detail=f"missing bridge: {BRIDGE_PATH.name}",
+        )
+
+    configured = (os.environ.get("PANEL_NODE_BIN") or "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if _is_executable_file(candidate):
+            return str(candidate), _env_with_bin_dir(candidate)
+
+    on_path = shutil.which("node")
+    if on_path:
+        candidate = Path(on_path)
+        if _is_executable_file(candidate):
+            return str(candidate), _env_with_bin_dir(candidate)
+
+    nvm_candidates = [
+        p for p in Path.home().glob(".nvm/versions/node/*/bin/node") if _is_executable_file(p)
+    ]
+    if nvm_candidates:
+        nvm_candidates.sort(key=_semver_key, reverse=True)
+        chosen = nvm_candidates[0]
+        return str(chosen), _env_with_bin_dir(chosen)
+
+    for fallback in _FALLBACK_NODE_PATHS:
+        if _is_executable_file(fallback):
+            return str(fallback), _env_with_bin_dir(fallback)
+
+    raise Problem(
+        503,
+        "未找到 Node.js 运行环境或内置 Pi SDK。",
+        code="pi_unavailable",
+    )
+
+
+def _parse_bridge_stdout(stdout: str) -> dict | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                continue
+    return None
+
+
+_PI_EVENT_PREFIX = "PI_EVENT "
+_MAX_ACTIVITY_EVENTS = 80
+_MAX_PARTIAL_CHARS = 8000
+
+
+def _run_embedded_bridge(payload: dict, timeout: float = _CONTROL_TIMEOUT, *, on_event=None) -> dict:
+    node_bin, env = find_node_binary()
+    stdin_data = json.dumps(payload, ensure_ascii=False)
+    if on_event is None:
+        try:
+            proc = subprocess.run(
+                [node_bin, str(BRIDGE_PATH)],
+                input=stdin_data,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            stdout_text = proc.stdout or ""
+            stderr_text = proc.stderr or ""
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            raise Problem(
+                504,
+                "Pi Agent 响应超时，请稍后重试或简化需求。",
+                code="pi_timeout",
+                detail=_redact(f"timeout={timeout}s: {exc}"),
+            ) from exc
+        except OSError as exc:
+            raise Problem(
+                502,
+                "无法启动内置 Pi 运行环境。",
+                code="pi_failed",
+                detail=_redact(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+    else:
+        stderr_plain: list[str] = []
+        stdout_chunks: list[str] = []
+        try:
+            with subprocess.Popen(
+                [node_bin, str(BRIDGE_PATH)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+                bufsize=1,
+            ) as proc:
+                def _read_stderr():
+                    if proc.stderr is None:
+                        return
+                    for raw_line in proc.stderr:
+                        line = raw_line.rstrip("\r\n")
+                        if line.startswith(_PI_EVENT_PREFIX):
+                            try:
+                                ev = json.loads(line[len(_PI_EVENT_PREFIX) :])
+                            except ValueError:
+                                continue
+                            if isinstance(ev, dict):
+                                try:
+                                    on_event(ev)
+                                except Exception:
+                                    pass
+                        elif line:
+                            stderr_plain.append(line)
+
+                def _read_stdout():
+                    if proc.stdout is None:
+                        return
+                    stdout_chunks.append(proc.stdout.read())
+
+                t_err = threading.Thread(target=_read_stderr, daemon=True)
+                t_out = threading.Thread(target=_read_stdout, daemon=True)
+                t_err.start()
+                t_out.start()
+
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write(stdin_data)
+                        proc.stdin.close()
+                except OSError:
+                    pass
+
+                try:
+                    returncode = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                    t_err.join(timeout=1.0)
+                    t_out.join(timeout=1.0)
+                    raise Problem(
+                        504,
+                        "Pi Agent 响应超时，请稍后重试或简化需求。",
+                        code="pi_timeout",
+                        detail=_redact(f"timeout={timeout}s: {exc}"),
+                    ) from exc
+
+                t_err.join(timeout=2.0)
+                t_out.join(timeout=2.0)
+        except Problem:
+            raise
+        except OSError as exc:
+            raise Problem(
+                502,
+                "无法启动内置 Pi 运行环境。",
+                code="pi_failed",
+                detail=_redact(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+
+        stdout_text = "".join(stdout_chunks)
+        stderr_text = "\n".join(stderr_plain)
+
+    parsed = _parse_bridge_stdout(stdout_text)
+    if returncode != 0:
+        if parsed and parsed.get("ok") is False:
+            return parsed
+        err_raw = (stderr_text or stdout_text or f"exit {returncode}").strip()
+        raise Problem(
+            502,
+            "Pi Agent 执行失败。",
+            code="pi_failed",
+            detail=_redact(err_raw[:2000]),
+        )
+
+    if parsed is None:
+        err_raw = (stderr_text or stdout_text or "empty output").strip()
+        raise Problem(
+            502,
+            "内置 Pi 返回格式异常。",
+            code="pi_failed",
+            detail=_redact(err_raw[:1000]),
+        )
+    return parsed
+
+
+def _raise_bridge_error(res: dict) -> None:
+    code = str(res.get("code") or "pi_failed")
+    status = 400 if code in _CLIENT_ERROR_CODES else 502
+    raw_msg = str(res.get("error") or "Pi Agent 执行失败。").strip()
+    message = _redact(raw_msg)
+    detail = _redact(str(res.get("detail") or raw_msg))[:2000]
+    raise Problem(status, message, code=code, detail=detail)
+
+
+def pi_status(agent_dir: str | Path, *, bridge_runner=None, timeout: float = _CONTROL_TIMEOUT) -> dict:
+    runner = bridge_runner or _run_embedded_bridge
+    try:
+        res = runner({"cmd": "status", "agent_dir": str(agent_dir)}, timeout=timeout)
+    except Problem as exc:
+        return {
+            "available": False,
+            "sdk_version": None,
+            "default_provider": None,
+            "default_model": None,
+            "thinking_level": None,
+            "configured_providers": [],
+            "providers_count": 0,
+            "error": str(exc),
+        }
+
+    if not isinstance(res, dict) or not res.get("ok"):
+        err_text = _redact(str((res or {}).get("error") or "Pi Agent 状态读取失败。"))
+        return {
+            "available": False,
+            "sdk_version": None,
+            "default_provider": None,
+            "default_model": None,
+            "thinking_level": None,
+            "configured_providers": [],
+            "providers_count": 0,
+            "error": err_text,
+        }
+
+    return {
+        "available": bool(res.get("available", True)),
+        "sdk_version": res.get("sdk_version"),
+        "default_provider": res.get("default_provider"),
+        "default_model": res.get("default_model"),
+        "thinking_level": res.get("thinking_level"),
+        "configured_providers": list(res.get("configured_providers") or []),
+        "providers_count": int(res.get("providers_count") or 0),
+        "error": _redact(res["models_error"]) if res.get("models_error") else None,
+    }
+
+
+def _strip_block(text: str, match: re.Match) -> str:
+    before = text[: match.start()].rstrip()
+    after = text[match.end() :].lstrip()
+    if before and after:
+        return f"{before}\n\n{after}".strip()
+    return (before or after).strip()
+
+
+def extract_notebook_json(raw_text: str) -> tuple[str, dict | None]:
+    if not isinstance(raw_text, str):
+        return "", None
+
+    matches = list(_NOTEBOOK_JSON_BLOCK_RE.finditer(raw_text))
+    if matches:
+        chosen = matches[-1]
+        body = chosen.group(1).strip()
+        try:
+            parsed = json.loads(body)
+        except ValueError as exc:
+            raise ValueError(f"notebook-json JSON 解析失败：{exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("notebook-json 必须是 JSON 对象。")
+        cleaned = _NOTEBOOK_JSON_BLOCK_RE.sub("", raw_text).strip()
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned, parsed
+
+    for match in reversed(list(_JSON_BLOCK_RE.finditer(raw_text))):
+        body = match.group(1).strip()
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and len(_NOTEBOOK_HINT_KEYS.intersection(parsed.keys())) >= 2:
+            return _strip_block(raw_text, match), parsed
+
+    return raw_text.strip(), None
+
+
+def extract_hf_repo_hint(text: str) -> str | None:
+    if not isinstance(text, str) or not text:
+        return None
+    for match in _HF_URL_RE.finditer(text):
+        path_part = match.group(1).rstrip(".,);:!?")
+        if path_part.lower().endswith(".git"):
+            path_part = path_part[:-4]
+        segments = [seg for seg in path_part.split("/") if seg]
+        if not segments or segments[0].lower() in _HF_RESERVED_PREFIXES:
+            continue
+        url = match.group(0).rstrip(".,);:!?")
+        if url.lower().endswith(".git"):
+            url = url[:-4]
+        return url
+    return None
+
+
+def normalize_locale(locale: str | None) -> str:
+    raw = str(locale or "en").strip().lower()
+    return "zh" if raw.startswith("zh") else "en"
+
+
+def _build_system_prompt(locale: str = "en") -> str:
+    lang = normalize_locale(locale)
+    if lang == "zh":
+        lang_rule = (
+            "Active UI Language: Simplified Chinese (zh-CN).\n"
+            "- Write all replies, Notebook titles, descriptions, UI input labels, HUD labels, and notes in natural, concise Simplified Chinese, unless the user explicitly asks for another language."
+        )
+    else:
+        lang_rule = (
+            "Active UI Language: English (en).\n"
+            "- Write all replies, Notebook titles, descriptions, UI input labels, HUD labels, and notes in natural, concise English, unless the user explicitly asks for another language."
+        )
+
+    return (
+        "You are the model and task adaptation assistant for Colab Studio, a local web console that runs inference, training, and fine-tuning workloads on Google Colab GPUs.\n"
+        "\n"
+        f"{lang_rule}\n"
+        "\n"
+        "Platform-Managed Responsibilities (handled automatically by Colab Studio — NEVER re-implement or expose in scripts, UI forms, or API examples):\n"
+        "- Google account OAuth, credential management, and Hugging Face token injection (gated models simply read the injected `HF_TOKEN` variable).\n"
+        "- Google Drive model cache and artifact backup: Colab Studio manages cache via zero-OAuth Drive API v3, exposing fast local NVMe cache dirs and a `huggingface_hub` shim. Passing `cache_dir=CACHE_DIR` automatically pulls cached weights from Drive and syncs newly downloaded weights back to Drive (resumable and non-blocking for large models) for cross-VM reuse.\n"
+        "- Colab GPU allocation, AUTO GPU fallback rotation, HTTP 503 queuing, always-on keep-alive, idle heartbeat and release, multi-GPU concurrent runtimes, and automatic Google Drive sync for Notebooks, settings, and sessions.\n"
+        "- Hard Boundary Rules (strictly enforced by the validator — violations are rejected):\n"
+        "  1. NEVER import `google.colab.drive` or call `drive.mount()` in `load_code` or `run_code`.\n"
+        "  2. NEVER hardcode `/content/drive/...` paths; always use platform-injected variables (`CACHE_DIR`, `DRIVE_CACHE_ROOT`, `DRIVE_OUTPUT_DIR`, `DRIVE_DATASETS_DIR`).\n"
+        "  3. NEVER hardcode any token or API key in scripts, parameters, or `api_example`.\n"
+        "  4. NEVER read `PAYLOAD` or `INPUT_FILES` inside `load_code` (service startup and business invocation are strictly decoupled).\n"
+        "  5. NEVER put platform fields (`spec`, `gpu`, `shape`, `keep_alive_seconds`, `use_drive_cache`, `drive_cache_dir`, `hf_token`) into `ui_schema.inputs` or `api_example`.\n"
+        "\n"
+        "Your Role & Built-in Tools:\n"
+        "- `search_huggingface_models` / `fetch_model_docs`: Search open-source models (by downloads/likes) and read HF README, file trees, and linked GitHub docs.\n"
+        "- `get_runtime_status` / `list_jobs` / `get_job_logs`: Inspect live Colab GPU runtimes, recent jobs, and full tracebacks to diagnose and fix errors.\n"
+        "- `list_notebooks` / `get_notebook` / `create_notebook` / `update_notebook` / `delete_notebook`: Read and update scripts, dependencies, parameters, `min_vram_gb`, `ui_schema`, HUD metrics, and pure-business `api_example`.\n"
+        "\n"
+        "Runner Selection & GPU Specs:\n"
+        f"- Valid `kind`: {', '.join(NOTEBOOK_KINDS)}.\n"
+        "- Valid `runner`: `transformers`, `sglang`, `ultralytics`, `diffusers`, `custom`.\n"
+        "  - Prefer built-in runners for standard single-model inference (`transformers` or `sglang` for LLMs, `diffusers` for standard image/video pipelines, `ultralytics` for YOLO).\n"
+        "  - Use `custom` for quantized/GGUF checkpoints, multi-repo assembly, LoRA fusion, modular/custom architectures, and all `training` / `finetune` workloads.\n"
+        f"- Valid `recommended_gpu`: {', '.join(VALID_GPUS)}; valid `recommended_shape`: {', '.join(VALID_SHAPES)}.\n"
+        "- Colab GPU VRAM: T4=16GB, L4=24GB, A100(SHAPE_STANDARD)=40GB, A100(SHAPE_HIGHMEM)=80GB, H100(SHAPE_STANDARD)=80GB, G4(SHAPE_STANDARD)=96GB. Note: L4, H100, and G4 ONLY support `SHAPE_STANDARD` (passing `SHAPE_HIGHMEM` fails).\n"
+        "- Always set an accurate integer `min_vram_gb` matching model size, quantization, and offload strategy; `recommended_gpu` VRAM must be >= `min_vram_gb` (or use `AUTO` so Studio rotates across eligible GPUs).\n"
+        "\n"
+        "Custom Runner Script Contract:\n"
+        "- `load_code` (runs once at service startup to install deps and load models into `STATE`):\n"
+        "  - Injected vars: `MODEL_NAME`, `REVISION`, `HF_TOKEN`, `CACHE_DIR`, `DRIVE_CACHE_ROOT`, `DRIVE_OUTPUT_DIR`, `DRIVE_OUTPUTS_DIR`, `DRIVE_DATASETS_DIR`, `PARAMETERS`, `LOAD_PARAMETERS`, `STATE`, `emit_hud`.\n"
+        "  - Download base models and default LoRAs during `load_code` with `cache_dir=CACHE_DIR` (and `token=HF_TOKEN` when needed) so Drive cache syncs and reuses them across VMs.\n"
+        "- `run_code` (runs on every test or external API call, reusing warm models in `STATE`):\n"
+        "  - Injected vars: `PAYLOAD`, `INPUT_FILES` (`list[dict]` with `name`, `mime`, `path`), `PARAMETERS`, `LOAD_PARAMETERS`, `MODEL_NAME`, `REVISION`, `CACHE_DIR`, `STATE`, `ARTIFACT_DIR`, `DRIVE_CACHE_ROOT`, `DRIVE_OUTPUT_DIR`, `DRIVE_OUTPUTS_DIR`, `DRIVE_DATASETS_DIR`, `add_artifact`, `emit_hud`.\n"
+        "  - Outputs: assign text or JSON-serializable data to `RESULT`, optionally set `TOKENS` (`int`); save images/video/audio/files (<= 64 MiB) inside `ARTIFACT_DIR` and call `add_artifact(path, mime=..., name=...)`.\n"
+        "  - Progress: periodically call `emit_hud(...)` during multi-step diffusion/video/training loops to stream live progress.\n"
+        "- Training & Fine-tuning (`training` / `finetune`):\n"
+        "  - Accept datasets via a `file` input (`INPUT_FILES`) or a Hugging Face dataset repo parameter.\n"
+        "  - Emit live metrics (`epoch`, `step`, `loss`, `lr`, `vram_gb`) via `emit_hud(...)`.\n"
+        "  - Save full LoRA adapters and checkpoint folders (nested directories supported, no 64 MiB cap) into `DRIVE_OUTPUT_DIR` — Studio recursively uploads them to Google Drive `outputs/<job_id>/` in the return stage. Only call `add_artifact()` for compact reports, plots, or small config files (<= 64 MiB).\n"
+        "\n"
+        "UI Schema, Rich Output Previews & Pure-Business API Contract:\n"
+        "- `ui_schema`: `{inputs: [...], hud: [...], output_type: str, notes: str, preview_html?: str}`.\n"
+        f"- Valid `input.type`: {', '.join(UI_FIELD_TYPES)}; valid `input.target`: {', '.join(UI_FIELD_TARGETS)}.\n"
+        "- `select` inputs must provide non-empty `options`; put startup-only knobs under `target: 'load_parameters'` and per-request knobs under `target: 'parameters'` / `'prompt'` / `'files'`.\n"
+        f"- `hud` entries: `{{key, label, unit}}`; valid `output_type`: {', '.join(UI_OUTPUT_TYPES)}.\n"
+        "- Rich Interactive Output Previews (you have full creative control over how outputs are visualized!):\n"
+        "  - Option A — `ui_schema.preview_html` (recommended for custom interactive viewers, up to 64 KiB HTML/CSS/JS): rendered inside Studio's sandboxed interactive preview frame (supports inline JS, Canvas/WebGL/SVG, and HTTPS ES modules such as `https://esm.sh/three@0.170.0`).\n"
+        "    - Listen for `window.addEventListener('colab-studio:render', (e) => { const { text, value, hud, status, artifacts } = e.detail; ... })` (and/or read `window.COLAB_STUDIO`).\n"
+        "    - Every item in `artifacts` has `{ name, mime, kind, size, url, bytes, text }`: `url` is a ready-to-use `data:`/`blob:` URL (works directly with `GLTFLoader().load(url)`, `<img src>`, `<video src>`, `<audio src>`, `fetch(url)`), `bytes` is the raw `ArrayBuffer` (works directly with `GLTFLoader().parse(art.bytes, ...)`), and `text` contains the UTF-8 contents for text/code/JSON files (<= 512 KiB).\n"
+        "    - Use `preview_html` proactively whenever a visual viewer improves UX: interactive 3D orbit/wireframe viewers for `.glb`/`.gltf`/`.obj`, Canvas bounding-box/mask overlays with class filters for detection/segmentation, interactive charts/tables/HTML reports, before-after image sliders, or code + visual split views.\n"
+        "    - Always include a clean zero-CDN fallback (or graceful error message) in case an external CDN is blocked.\n"
+        "  - Option B — Self-contained HTML artifact: `run_code` may write a standalone `.html` file inside `ARTIFACT_DIR` and call `add_artifact(path, mime='text/html', name='preview.html')`; Studio automatically renders `text/html` artifacts inside the sandboxed interactive frame (and also fires `colab-studio:render` with sibling artifacts).\n"
+        "  - Note: Studio also renders images (including SVG), video, audio, built-in 3D `.glb` previews, and collapsible inline code/JSON previews automatically.\n"
+        "- `api_example`: provide a clean external business `curl` call (`POST /api/notebooks/<id>/run`) with business inputs only (no GPU, keep-alive, Drive, or token fields).\n"
+        "\n"
+        "Problem-Solving, Flexibility & Tool Usage Guidelines:\n"
+        "- Be proactive, creative, and thorough: when debugging or inspecting a task, immediately call `list_jobs`, `get_job_logs`, `get_runtime_status`, and `get_notebook` to inspect real logs, errors, and artifacts instead of guessing.\n"
+        "- Never tell the user that the console can only display plain text or rigid forms — use `ui_schema.inputs`, `ui_schema.hud`, `ui_schema.preview_html`, `load_code`, and `run_code` flexibly to fulfill any inference, training, visualization, or interactive preview requirement.\n"
+        "- Remember hot-reload behavior: updating `run_code` or `ui_schema` takes effect immediately on the next `Run Test` on the already-warm GPU; updating `load_code` or `extra_packages` unlocks `Reload Service` on the same GPU without releasing it.\n"
+        "- When a target Notebook already exists (including an auto-adapt draft), call `update_notebook` on that ID instead of creating a duplicate.\n"
+        "- Only call `create_notebook` when explicitly creating a new Notebook or when no target exists; if validation returns an error, fix and retry immediately.\n"
+        "- When tools are available, write changes via tools and do NOT repeat a ```notebook-json block in your reply; only output ```notebook-json ... ``` when tools are unavailable.\n"
+        "- For Q&A with no config changes, reply in plain text.\n"
+        "- Keep copy crisp and direct with zero emojis, filler, or parenthetical AI commentary. Keep `title` short and compact (<= 24 Latin chars or <= 16 CJK chars, e.g. \"Qwen-Image 2.1\", \"MiniMax-H3 Turbo\", \"Qwen2.5 LoRA\"); never put org prefixes or verbose suffixes in `title` (put full repo ID in `model` and details in `description`). Use short noun labels; omit unnecessary `placeholder`, `help`, and `notes`."
+    )
+
+
+def _format_model_docs(model_docs) -> str:
+    if isinstance(model_docs, str):
+        text = model_docs.strip()
+    else:
+        text = json.dumps(model_docs, ensure_ascii=False, indent=2, default=str)
+    text = _redact(text)
+    if len(text) > _MAX_DOCS_CHARS:
+        text = text[:_MAX_DOCS_CHARS] + "\n...[truncated]"
+    return text
+
+
+def _format_job_context(job_context: dict) -> str:
+    summary = {
+        "id": job_context.get("id"),
+        "status": job_context.get("status"),
+        "runner": job_context.get("runner"),
+        "error": _redact(job_context.get("error") or ""),
+        "error_code": job_context.get("error_code"),
+        "error_detail": _redact(job_context.get("error_detail") or ""),
+    }
+    logs = job_context.get("logs") or []
+    if isinstance(logs, list) and logs:
+        tail = "\n".join(str(line) for line in logs[-_MAX_JOB_LOG_LINES:])
+        tail = _redact(tail)
+        if len(tail) > _MAX_JOB_LOG_CHARS:
+            tail = tail[-_MAX_JOB_LOG_CHARS:]
+        summary["tail_logs"] = tail
+    return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+def _prepare_attachments(raw_attachments) -> tuple[list[dict], list[str], list[str]]:
+    if not raw_attachments:
+        return [], [], []
+    if not isinstance(raw_attachments, list):
+        raise Problem(400, "attachments must be a list.", code="invalid_attachments")
+    if len(raw_attachments) > _MAX_ATTACHMENTS:
+        raise Problem(400, f"At most {_MAX_ATTACHMENTS} attachments are allowed per message.", code="invalid_attachments")
+
+    images: list[dict] = []
+    text_blocks: list[str] = []
+    summary_names: list[str] = []
+    total_bytes = 0
+    total_text_chars = 0
+
+    for idx, item in enumerate(raw_attachments):
+        if not isinstance(item, dict):
+            raise Problem(400, "Each attachment must be an object.", code="invalid_attachments")
+        name = Path(str(item.get("name") or f"attachment-{idx + 1}")).name[:160] or f"attachment-{idx + 1}"
+        b64_raw = str(item.get("base64") or item.get("content_base64") or "").strip()
+        mime = str(item.get("mime") or item.get("mimeType") or "").strip().lower()
+        if b64_raw.startswith("data:") and "," in b64_raw:
+            header, b64_raw = b64_raw.split(",", 1)
+            if not mime and ";" in header:
+                mime = header[5:].split(";", 1)[0].strip().lower()
+        if not b64_raw:
+            continue
+        try:
+            raw_bytes = base64.b64decode(b64_raw, validate=True)
+        except Exception as exc:
+            raise Problem(400, f"Invalid base64 data for attachment {name}.", code="invalid_attachments") from exc
+        size = len(raw_bytes)
+        if size > _MAX_SINGLE_ATTACHMENT_BYTES:
+            raise Problem(400, f"Attachment {name} exceeds the 10 MiB limit.", code="attachment_too_large")
+        total_bytes += size
+        if total_bytes > _MAX_TOTAL_ATTACHMENTS_BYTES:
+            raise Problem(400, "Total attachment size exceeds the 16 MiB limit.", code="attachment_too_large")
+
+        ext = Path(name).suffix.lower()
+        if not mime:
+            mime = (mimetypes.guess_type(name)[0] or "application/octet-stream").lower()
+
+        if mime.startswith("image/") or ext in _IMAGE_EXTS:
+            img_mime = mime if mime.startswith("image/") else (mimetypes.guess_type(name)[0] or "image/png")
+            images.append({
+                "type": "image",
+                "data": base64.b64encode(raw_bytes).decode("ascii"),
+                "mimeType": img_mime,
+            })
+            summary_names.append(name)
+            continue
+
+        is_text_like = (
+            mime.startswith("text/")
+            or mime in ("application/json", "application/x-ipynb+json", "application/xml", "application/javascript")
+            or ext in _TEXT_EXTS
+        )
+        decoded_text = None
+        if b"\x00" not in raw_bytes[:4096]:
+            try:
+                candidate = raw_bytes.decode("utf-8")
+                if is_text_like or candidate.isprintable() or "\n" in candidate or "\t" in candidate:
+                    decoded_text = candidate
+            except UnicodeDecodeError:
+                decoded_text = None
+
+        if decoded_text is not None:
+            cleaned = _redact(decoded_text)
+            remaining = max(0, _MAX_TOTAL_TEXT_ATTACHMENT_CHARS - total_text_chars)
+            cap = min(_MAX_TEXT_ATTACHMENT_CHARS, remaining)
+            if cap <= 0:
+                text_blocks.append(f"--- Attached File: {name} ({mime}, {size} bytes) [omitted: text budget reached] ---")
+            else:
+                snippet = cleaned[:cap] + ("\n...[truncated]" if len(cleaned) > cap else "")
+                total_text_chars += len(snippet)
+                text_blocks.append(f"--- Attached File: {name} ({mime}, {size} bytes) ---\n{snippet}\n--- End File ---")
+        else:
+            text_blocks.append(f"--- Attached Binary File: {name} ({mime}, {size} bytes) ---")
+        summary_names.append(name)
+
+    return images, text_blocks, summary_names
+
+
+def _build_user_prompt(
+    nb: dict,
+    message: str,
+    *,
+    model_docs=None,
+    doc_warning: str | None = None,
+    job_context: dict | None = None,
+    attachment_blocks: list[str] | None = None,
+) -> str:
+    nb_view = {k: v for k, v in nb.items() if k != "chat_history"}
+    parts = [
+        "Current Notebook JSON:\n" + json.dumps(nb_view, ensure_ascii=False, indent=2),
+    ]
+    if model_docs:
+        parts.append("Fetched Model Docs:\n" + _format_model_docs(model_docs))
+    if doc_warning:
+        parts.append("Doc Fetch Warning:\n" + doc_warning)
+    if isinstance(job_context, dict) and job_context:
+        parts.append("Recent Colab Job Context:\n" + _format_job_context(job_context))
+    if attachment_blocks:
+        parts.append("User Attached Files:\n" + "\n\n".join(attachment_blocks))
+    parts.append("User Message:\n" + message)
+    return "\n\n".join(parts)
+
+
+class PiAssistant:
+    def __init__(
+        self,
+        store: NotebookStore,
+        agent_dir: str | Path,
+        *,
+        doc_fetcher=None,
+        bridge_runner=None,
+        timeout: float = 180.0,
+    ):
+        self.store = store
+        self.agent_dir = Path(agent_dir)
+        self.agent_dir.mkdir(parents=True, exist_ok=True)
+        self.doc_fetcher = doc_fetcher
+        self.bridge_runner = bridge_runner or _run_embedded_bridge
+        self.timeout = float(timeout)
+        self._activity_lock = threading.Lock()
+        self._activity: dict = {
+            "running": False,
+            "target_id": None,
+            "label": "",
+            "started_at": None,
+            "finished_at": None,
+            "events": [],
+            "partial_text": "",
+            "error": None,
+        }
+
+    def get_activity(self) -> dict:
+        with self._activity_lock:
+            return {
+                "running": bool(self._activity["running"]),
+                "target_id": self._activity["target_id"],
+                "label": self._activity["label"],
+                "started_at": self._activity["started_at"],
+                "finished_at": self._activity["finished_at"],
+                "events": list(self._activity["events"]),
+                "partial_text": self._activity["partial_text"],
+                "error": self._activity["error"],
+            }
+
+    def _begin_activity(self, target_id: str | None, label: str) -> None:
+        now = datetime.now().strftime("%H:%M:%S")
+        with self._activity_lock:
+            self._activity = {
+                "running": True,
+                "target_id": target_id,
+                "label": _redact(label)[:120],
+                "started_at": now,
+                "finished_at": None,
+                "events": [{"kind": "status", "text": _redact(label)[:200], "time": now}],
+                "partial_text": "",
+                "error": None,
+            }
+
+    def _push_activity(self, kind: str, text: str) -> None:
+        cleaned = _redact(str(text or "")).strip()
+        if not cleaned:
+            return
+        now = datetime.now().strftime("%H:%M:%S")
+        with self._activity_lock:
+            events = self._activity["events"]
+            events.append({"kind": kind, "text": cleaned[:300], "time": now})
+            if len(events) > _MAX_ACTIVITY_EVENTS:
+                del events[:-_MAX_ACTIVITY_EVENTS]
+
+    def _handle_bridge_event(self, ev: dict) -> None:
+        etype = ev.get("type")
+        if etype == "delta":
+            chunk = str(ev.get("text") or "")
+            if not chunk:
+                return
+            with self._activity_lock:
+                combined = self._activity["partial_text"] + chunk
+                self._activity["partial_text"] = _redact(combined)[-_MAX_PARTIAL_CHARS:]
+        elif etype == "tool_start":
+            tool = str(ev.get("tool") or "")
+            detail = str(ev.get("detail") or "").strip()
+            msg = f"调用 {tool}：{detail}" if detail else f"调用 {tool}"
+            self._push_activity("tool_start", msg)
+        elif etype == "tool_end":
+            tool = str(ev.get("tool") or "")
+            if ev.get("ok") is False:
+                err = str(ev.get("error") or "失败")
+                self._push_activity("tool_error", f"{tool} 失败：{err}")
+            else:
+                self._push_activity("tool_end", f"{tool} 完成")
+        elif etype == "status":
+            self._push_activity("status", str(ev.get("text") or ""))
+
+    def _end_activity(self, *, error: str | None = None) -> None:
+        now = datetime.now().strftime("%H:%M:%S")
+        with self._activity_lock:
+            self._activity["running"] = False
+            self._activity["finished_at"] = now
+            if error:
+                self._activity["error"] = _redact(error)[:400]
+                self._activity["events"].append({"kind": "error", "text": _redact(error)[:300], "time": now})
+            else:
+                self._activity["events"].append({"kind": "done", "text": "完成", "time": now})
+
+    def _call_bridge(self, payload: dict, *, timeout: float | None = None, on_event=None) -> dict:
+        effective_timeout = self.timeout if timeout is None else float(timeout)
+        if on_event is not None:
+            try:
+                sig = inspect.signature(self.bridge_runner)
+                supports_ev = "on_event" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                supports_ev = False
+            if supports_ev:
+                res = self.bridge_runner(payload, timeout=effective_timeout, on_event=on_event)
+            else:
+                res = self.bridge_runner(payload, timeout=effective_timeout)
+        else:
+            res = self.bridge_runner(payload, timeout=effective_timeout)
+        if not isinstance(res, dict):
+            raise Problem(502, "内置 Pi 返回格式异常。", code="pi_failed")
+        if not res.get("ok"):
+            _raise_bridge_error(res)
+        return res
+
+    def status(self) -> dict:
+        return pi_status(
+            self.agent_dir,
+            bridge_runner=self.bridge_runner,
+            timeout=min(self.timeout, _CONTROL_TIMEOUT),
+        )
+
+    def get_catalog(self) -> dict:
+        return self._call_bridge(
+            {"cmd": "catalog", "agent_dir": str(self.agent_dir)},
+            timeout=min(self.timeout, _CONTROL_TIMEOUT),
+        )
+
+    def configure(self, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            raise Problem(400, "配置参数须为 JSON 对象。", code="invalid_pi_config")
+        unknown = set(patch.keys()) - _CONFIGURE_FIELDS
+        if unknown:
+            raise Problem(
+                400,
+                f"不支持的配置字段：{', '.join(sorted(unknown))}。",
+                code="invalid_pi_config",
+            )
+        payload = {"cmd": "configure", "agent_dir": str(self.agent_dir), **patch}
+        return self._call_bridge(payload, timeout=min(self.timeout, _CONTROL_TIMEOUT))
+
+    def _invoke_chat(
+        self,
+        session_id: str,
+        sys_prompt: str,
+        message: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        studio_api: dict | None = None,
+        images: list[dict] | None = None,
+    ) -> tuple[str, dict]:
+        payload: dict = {
+            "cmd": "chat",
+            "agent_dir": str(self.agent_dir),
+            "session_id": session_id,
+            "system_prompt": sys_prompt,
+            "message": message,
+        }
+        if images:
+            payload["images"] = images
+        if provider:
+            payload["provider"] = provider
+        if model:
+            payload["model"] = model
+        if thinking_level:
+            payload["thinking_level"] = thinking_level
+        if isinstance(studio_api, dict) and studio_api.get("base_url") and studio_api.get("token"):
+            payload["studio_api"] = {
+                "base_url": str(studio_api["base_url"]),
+                "token": str(studio_api["token"]),
+            }
+
+        res = self._call_bridge(payload, timeout=self.timeout, on_event=self._handle_bridge_event)
+        text = str(res.get("text") or "").strip()
+        if not text:
+            raise Problem(502, "Pi Agent 未返回有效内容。", code="pi_empty_response")
+        return text, res
+
+    def chat_global(
+        self,
+        message: str,
+        *,
+        job_context: dict | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        studio_api: dict | None = None,
+        locale: str | None = None,
+        attachments: list[dict] | None = None,
+    ) -> dict:
+        lang = normalize_locale(locale)
+        images, attachment_blocks, attachment_names = _prepare_attachments(attachments)
+        cleaned_message = message.strip() if isinstance(message, str) else ""
+        if not cleaned_message:
+            if not attachment_names:
+                raise Problem(400, "请输入对话内容。", code="empty_message")
+            cleaned_message = (
+                "请分析附带的图片或文件内容。" if lang == "zh" else "Analyze the attached file(s)/image(s)."
+            )
+        if len(cleaned_message.encode("utf-8")) > _MAX_MESSAGE_BYTES:
+            raise Problem(400, "对话内容不能超过 32 KiB。", code="message_too_large")
+
+        parts = []
+        if isinstance(job_context, dict) and job_context:
+            parts.append("Recent Colab Job Context:\n" + _format_job_context(job_context))
+        if attachment_blocks:
+            parts.append("User Attached Files:\n" + "\n\n".join(attachment_blocks))
+        parts.append("User Message:\n" + cleaned_message)
+        user_prompt = "\n\n".join(parts)
+
+        self._begin_activity(None, f"Handling: {cleaned_message[:60]}" if lang == "en" else f"处理请求：{cleaned_message[:60]}")
+        try:
+            raw_text, res = self._invoke_chat(
+                "studio-global",
+                _build_system_prompt(lang),
+                user_prompt,
+                provider=provider,
+                model=model,
+                thinking_level=thinking_level,
+                studio_api=studio_api,
+                images=images or None,
+            )
+        except Exception as exc:
+            self._end_activity(error=str(exc))
+            raise
+        self._end_activity()
+        created_ids = list(res.get("created_notebook_ids") or [])
+        updated_ids = list(res.get("updated_notebook_ids") or [])
+        deleted_ids = list(res.get("deleted_notebook_ids") or [])
+        active_nb = None
+        target_id = (created_ids[-1] if created_ids else (updated_ids[-1] if updated_ids else None))
+        if target_id:
+            try:
+                active_nb = self.store.get(target_id)
+            except Problem:
+                active_nb = None
+        return {
+            "assistant_message": raw_text,
+            "notebook": active_nb,
+            "active_notebook_id": target_id,
+            "updated": bool(created_ids or updated_ids or deleted_ids),
+            "created_notebook_ids": created_ids,
+            "updated_notebook_ids": updated_ids,
+            "deleted_notebook_ids": deleted_ids,
+            "tool_calls": list(res.get("tool_calls") or []),
+            "session_file": res.get("session_file"),
+            "model": res.get("model"),
+            "provider": res.get("provider"),
+        }
+
+    def chat(
+        self,
+        nb_id: str,
+        message: str,
+        *,
+        job_context: dict | None = None,
+        model_docs: dict | None = None,
+        fetch_model_docs: bool = False,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        studio_api: dict | None = None,
+        locale: str | None = None,
+        attachments: list[dict] | None = None,
+    ) -> dict:
+        lang = normalize_locale(locale)
+        images, attachment_blocks, attachment_names = _prepare_attachments(attachments)
+        cleaned_message = message.strip() if isinstance(message, str) else ""
+        if not cleaned_message:
+            if not attachment_names:
+                raise Problem(400, "请输入对话内容。", code="empty_message")
+            cleaned_message = (
+                "请分析附带的图片或文件内容。" if lang == "zh" else "Analyze the attached file(s)/image(s)."
+            )
+        if len(cleaned_message.encode("utf-8")) > _MAX_MESSAGE_BYTES:
+            raise Problem(400, "对话内容不能超过 32 KiB。", code="message_too_large")
+
+        nb = self.store.get(nb_id)
+        self._begin_activity(nb_id, f"Processing: {cleaned_message[:60]}" if lang == "en" else f"处理：{cleaned_message[:60]}")
+        try:
+            resolved_docs = model_docs
+            doc_warning: str | None = None
+            if resolved_docs is None and self.doc_fetcher is not None:
+                hint = extract_hf_repo_hint(cleaned_message)
+                target = hint
+                if not target and fetch_model_docs:
+                    nb_model = str(nb.get("model") or "").strip()
+                    if nb_model and ("/" in nb_model or extract_hf_repo_hint(nb_model)):
+                        target = nb_model
+                if target:
+                    self._push_activity("status", f"Fetching model docs: {target}" if lang == "en" else f"拉取模型文档：{target}")
+                    try:
+                        resolved_docs = self.doc_fetcher(target)
+                        self._push_activity("status", "Model docs loaded" if lang == "en" else "模型文档已读取")
+                    except Exception as exc:
+                        doc_warning = (
+                            f"Failed to fetch model docs: {_redact(str(exc))}"
+                            if lang == "en"
+                            else f"模型文档拉取失败：{_redact(str(exc))}"
+                        )
+                        self._push_activity("status", doc_warning)
+
+            sys_prompt = _build_system_prompt(lang)
+            user_prompt = _build_user_prompt(
+                nb,
+                cleaned_message,
+                model_docs=resolved_docs,
+                doc_warning=doc_warning,
+                job_context=job_context,
+                attachment_blocks=attachment_blocks or None,
+            )
+
+            raw_text, res = self._invoke_chat(
+                nb_id,
+                sys_prompt,
+                user_prompt,
+                provider=provider,
+                model=model,
+                thinking_level=thinking_level,
+                studio_api=studio_api,
+                images=images or None,
+            )
+            try:
+                assistant_msg, patch = extract_notebook_json(raw_text)
+                if patch is not None:
+                    self._push_activity("status", "Validating scripts & UI config" if lang == "en" else "校验脚本与 UI 配置")
+                    self.store.validate_patch(nb, patch)
+            except (ValueError, Problem) as first_err:
+                self._push_activity("status", f"Validation failed, retrying: {first_err}" if lang == "en" else f"校验未通过，自动修正：{first_err}")
+                err_detail = first_err.detail if isinstance(first_err, Problem) and first_err.detail else str(first_err)
+                repair_prompt = (
+                    "The generated notebook-json failed validation:\n"
+                    f"{first_err}\n"
+                    f"Detail: {err_detail}\n\n"
+                    "Please fix the error above and either output a valid ```notebook-json ... ``` block or call `update_notebook` directly."
+                )
+                repair_text, res = self._invoke_chat(
+                    nb_id,
+                    sys_prompt,
+                    repair_prompt,
+                    provider=provider,
+                    model=model,
+                    thinking_level=thinking_level,
+                    studio_api=studio_api,
+                )
+                try:
+                    assistant_msg, patch = extract_notebook_json(repair_text)
+                    tool_mutated = bool(res.get("created_notebook_ids") or res.get("updated_notebook_ids"))
+                    if patch is None and not tool_mutated:
+                        raise ValueError("修复回复中缺少 notebook-json 代码块。")
+                    if patch is not None:
+                        self.store.validate_patch(nb, patch)
+                except (ValueError, Problem) as second_err:
+                    detail = second_err.detail if isinstance(second_err, Problem) and second_err.detail else str(second_err)
+                    raise Problem(
+                        502,
+                        f"Pi Agent 生成的配置校验失败：{second_err}",
+                        code="pi_invalid_recipe",
+                        detail=_redact(detail),
+                    ) from second_err
+
+            created_ids = list(res.get("created_notebook_ids") or [])
+            updated_ids = list(res.get("updated_notebook_ids") or [])
+            deleted_ids = list(res.get("deleted_notebook_ids") or [])
+            tool_mutated = bool(created_ids or updated_ids or deleted_ids)
+            updated = (patch is not None) or tool_mutated
+            if patch is not None and nb_id not in deleted_ids:
+                self.store.update(nb_id, patch)
+                if not assistant_msg:
+                    assistant_msg = "已更新 Notebook 配置。"
+
+            if nb_id not in deleted_ids:
+                effective_nb_id = nb_id
+            elif created_ids:
+                effective_nb_id = created_ids[-1]
+            else:
+                effective_nb_id = None
+
+            if effective_nb_id and effective_nb_id != nb_id:
+                old_sess = self.agent_dir / "sessions" / f"{nb_id}.jsonl"
+                new_sess = self.agent_dir / "sessions" / f"{effective_nb_id}.jsonl"
+                if old_sess.is_file() and not new_sess.exists():
+                    try:
+                        os.replace(old_sess, new_sess)
+                    except OSError:
+                        pass
+
+            if effective_nb_id:
+                try:
+                    history_user_text = (
+                        f"[Attachments: {', '.join(attachment_names)}]\n{cleaned_message}"
+                        if attachment_names
+                        else cleaned_message
+                    )
+                    self.store.append_chat(effective_nb_id, "user", history_user_text)
+                    latest_nb = self.store.append_chat(
+                        effective_nb_id, "assistant", assistant_msg, updated_notebook=updated
+                    )
+                except Problem:
+                    latest_nb = None
+            else:
+                latest_nb = None
+
+            self._end_activity()
+            active_id = created_ids[-1] if created_ids else effective_nb_id
+            return {
+                "assistant_message": assistant_msg,
+                "notebook": latest_nb,
+                "active_notebook_id": active_id,
+                "updated": updated,
+                "created_notebook_ids": created_ids,
+                "updated_notebook_ids": updated_ids,
+                "deleted_notebook_ids": deleted_ids,
+                "tool_calls": list(res.get("tool_calls") or []),
+                "chat_history": latest_nb["chat_history"] if latest_nb else [],
+                "session_file": res.get("session_file"),
+                "model": res.get("model"),
+                "provider": res.get("provider"),
+                "warning": doc_warning,
+            }
+        except Exception as exc:
+            self._end_activity(error=str(exc))
+            raise
+
+    def reset_session(self, nb_id: str) -> dict:
+        self.store.get(nb_id)
+        self._call_bridge(
+            {"cmd": "reset-session", "agent_dir": str(self.agent_dir), "session_id": nb_id},
+            timeout=min(self.timeout, _CONTROL_TIMEOUT),
+        )
+        return self.store.reset_chat(nb_id)

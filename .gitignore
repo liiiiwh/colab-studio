@@ -1,0 +1,29 @@
+# Local runtime state, secrets, and credentials (never commit)
+.colab-panel/
+.local-inference-key
+.runtime/
+*.key
+*.pem
+*.plist
+auth.json
+studio-settings.json
+runtime-state.json
+last-account.json
+account-attempt.json
+
+# Python & Node dependencies/artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+pi-runtime/node_modules/
+node_modules/
+
+# OS, temp & archives
+.DS_Store
+*.log
+*.tmp
+*.tar.gz
+torchinductor_*/

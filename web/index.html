@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Colab Studio</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/panel.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="brand-name">Colab Studio</span>
+        <span id="account-pill" class="pill pill-muted" role="status" data-i18n="account.disconnected">Disconnected</span>
+        <div id="controls" class="btn-group" hidden>
+          <button id="login" type="button" class="quiet small" data-i18n="btn.connectGoogle">Connect Google</button>
+          <button id="detect" type="button" class="quiet small" data-i18n="btn.refresh">Refresh</button>
+          <button id="net-test" type="button" class="quiet small" data-i18n="btn.network">Network</button>
+          <span id="drive-sync-pill" class="pill pill-muted" role="status" data-i18n="drive.autoSync">Drive Auto-Sync</span>
+          <button id="btn-drive-pull" type="button" class="quiet small" data-i18n="btn.retrySync" hidden>Retry Sync</button>
+          <span id="cu-eta-pill" class="pill pill-muted" role="status" hidden></span>
+        </div>
+      </div>
+
+      <div id="runtime-group" class="topbar-runtime" hidden>
+        <span id="runtime-status" class="pill pill-muted" role="status" data-i18n="runtime.idle">Idle</span>
+        <select id="warm-keep-alive" class="compact-select" aria-label="Keep-alive" data-i18n-aria-label="label.keepAlive">
+          <option value="-1" selected data-i18n="ka.forever">Always On</option>
+          <option value="1800" data-i18n="ka.30m">30 min</option>
+          <option value="600" data-i18n="ka.10m">10 min</option>
+          <option value="7200" data-i18n="ka.2h">2 hours</option>
+          <option value="0" data-i18n="ka.release">Release after run</option>
+        </select>
+        <button id="runtime-save-keep-alive" type="button" class="quiet small" data-i18n="btn.apply">Apply</button>
+        <button id="runtime-live" type="button" class="quiet small" data-i18n="btn.check">Check</button>
+        <button id="runtime-release" type="button" class="quiet small" data-i18n="btn.release">Release</button>
+        <button id="runtime-cleanup" type="button" class="danger-quiet small" data-i18n="btn.cleanup">Cleanup</button>
+      </div>
+
+      <div class="topbar-end">
+        <button id="btn-locale" type="button" class="quiet small" title="Switch language">中文</button>
+        <button id="btn-settings" type="button" class="quiet small" aria-expanded="false" data-i18n="btn.settings">Settings</button>
+      </div>
+    </header>
+
+    <div id="notice" class="notice-bar" role="status" aria-live="polite" hidden></div>
+
+    <div id="google-first-banner" class="google-first-banner" hidden>
+      <span data-i18n="banner.googleFirst">Connect your Google account to sync settings and Notebooks automatically</span>
+      <button id="btn-connect-google-banner" type="button" class="small" data-i18n="btn.connectGoogle">Connect Google</button>
+    </div>
+
+    <section id="unlock" class="drawer-strip" hidden>
+      <div class="strip-row">
+        <span id="unlock-msg" class="strip-title" data-i18n="unlock.needed">Unlock Required</span>
+        <div class="btn-group">
+          <button id="retry-unlock" type="button" class="small" data-i18n="btn.retryUnlock">Retry Unlock</button>
+          <button id="desktop" type="button" class="quiet small" data-i18n="btn.openBrowser">Open in Browser</button>
+        </div>
+      </div>
+      <details id="keyfile-fallback">
+        <summary data-i18n="unlock.importKey">Import Key File</summary>
+        <div class="keyfile-body">
+          <code id="key-path" class="mono"></code>
+          <input id="keyfile" type="file" aria-label="Local API key file" data-i18n-aria-label="unlock.keyAria">
+        </div>
+      </details>
+    </section>
+
+    <section id="settings-panel" class="settings-panel" hidden>
+      <div id="consent" class="settings-block" hidden>
+        <form id="code-form" class="inline-bar">
+          <label for="code" class="inline-label" data-i18n="oauth.codeLabel">Google Auth Code</label>
+          <input id="code" type="password" autocomplete="off" required placeholder="Paste authorization code" data-i18n-placeholder="oauth.codePlaceholder">
+          <button type="submit" class="small" data-i18n="btn.finish">Finish</button>
+          <button id="cancel-login" type="button" class="quiet small" data-i18n="btn.cancel">Cancel</button>
+        </form>
+      </div>
+
+      <div id="account-warnings" class="banner banner-warn" role="alert" hidden></div>
+      <div id="runtime-recovery-error" class="banner banner-error" role="alert" hidden></div>
+
+      <form id="settings-form" class="settings-form">
+        <div class="settings-grid">
+          <div class="settings-item">
+            <label for="setting-default-gpu" data-i18n="settings.defaultGpu">Default GPU</label>
+            <div class="inline-bar">
+              <select id="setting-default-gpu">
+                <option value="T4">T4 · 16GB</option>
+                <option value="L4" selected>L4 · 24GB</option>
+                <option value="A100">A100 · 40/80GB</option>
+                <option value="H100">H100 · 80GB</option>
+                <option value="G4">G4 · 96GB</option>
+              </select>
+              <select id="setting-default-shape" aria-label="Memory Shape" data-i18n-aria-label="settings.shapeAria">
+                <option value="SHAPE_STANDARD" selected data-i18n="shape.standard">Standard RAM</option>
+                <option value="SHAPE_HIGHMEM" data-i18n="shape.highmem">High RAM</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-item">
+            <label for="setting-keep-alive" data-i18n="settings.defaultKeepAlive">Default Keep-Alive</label>
+            <div class="inline-bar">
+              <select id="setting-keep-alive">
+                <option value="-1" selected data-i18n="ka.forever">Always On</option>
+                <option value="1800" data-i18n="ka.30m">30 min</option>
+                <option value="600" data-i18n="ka.10m">10 min</option>
+                <option value="7200" data-i18n="ka.2h">2 hours</option>
+                <option value="0" data-i18n="ka.release">Release after run</option>
+              </select>
+              <label class="check-inline">
+                <input id="setting-use-drive-cache" type="checkbox" checked>
+                <span>Google Drive</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-item">
+            <label for="drive-cache-dir" data-i18n="settings.driveRoot">Drive Cache Root</label>
+            <input id="drive-cache-dir" type="text" value="/content/drive/MyDrive/colab-inference-cache">
+          </div>
+
+          <div class="settings-item">
+            <label for="hf-key" data-i18n="settings.hfToken">HF Token</label>
+            <div class="inline-bar">
+              <input id="hf-key" type="password" autocomplete="off" placeholder="hf_...">
+              <button id="save-hf" type="button" class="quiet small" data-i18n="btn.saveToken">Save Token</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-actions">
+          <button id="btn-open-pi-config" type="button" class="quiet small" data-i18n="btn.piModelConfig">Pi Model Settings</button>
+          <button id="btn-save-settings" type="submit" class="small" data-i18n="btn.saveSettings">Save Settings</button>
+        </div>
+      </form>
+
+      <div id="net-status" class="status-card" role="status" hidden></div>
+      <div id="runtime-live-list" class="status-card" hidden></div>
+      <div id="runtime-cleanup-result" class="status-card" hidden></div>
+
+      <div class="settings-footer">
+        <span id="build" class="muted mono"></span>
+      </div>
+    </section>
+
+    <main class="studio-grid">
+      <aside class="pane pane-left">
+        <div class="pane-head">
+          <h2 class="pane-title">Notebooks</h2>
+        </div>
+
+        <div class="quick-create" id="quick-create-box">
+          <input id="quick-input" type="text" placeholder="Model URL, prompt, or paste image/file" aria-label="Model URL, prompt, or paste image/file" data-i18n-placeholder="quick.placeholder" data-i18n-aria-label="quick.placeholder">
+          <div id="quick-attachments" class="attach-strip" hidden></div>
+          <input id="quick-attach-input" type="file" multiple hidden>
+          <div class="quick-actions">
+            <button id="btn-auto-adapt" type="button" class="small" data-i18n="btn.autoAdapt">Auto Adapt</button>
+            <button id="btn-quick-attach" type="button" class="quiet small" data-i18n="btn.attach" title="Attach image or file">Attach</button>
+            <button id="btn-new-blank" type="button" class="quiet small" data-i18n="btn.new">New</button>
+          </div>
+          <div id="quick-status" class="inline-note" hidden></div>
+        </div>
+
+        <div class="search-wrap">
+          <input id="nb-search" type="search" placeholder="Search" aria-label="Search Notebooks" data-i18n-placeholder="search.placeholder" data-i18n-aria-label="search.aria">
+        </div>
+
+        <ul id="nb-list" class="nb-list"></ul>
+      </aside>
+
+      <section class="pane pane-center">
+        <div id="workbench-empty" class="empty-state">
+          <p class="empty-title" data-i18n="empty.selectOrCreate">Select or create a Notebook</p>
+        </div>
+
+        <div id="workbench-active" class="workbench-active" hidden>
+          <div class="nb-header">
+            <div class="nb-heading">
+              <h1 id="nb-title"></h1>
+              <p id="nb-desc" class="nb-desc" hidden></p>
+              <div id="nb-badges" class="badge-row"></div>
+            </div>
+            <div class="nb-actions">
+              <a id="btn-export-ipynb" class="btn-link quiet small" download data-i18n="btn.exportIpynb">Export .ipynb</a>
+              <button id="btn-delete-nb" type="button" class="danger-quiet small" data-i18n="btn.delete">Delete</button>
+            </div>
+          </div>
+
+          <div class="runtime-strip">
+            <div class="strip-field">
+              <label for="spec">GPU</label>
+              <select id="spec"></select>
+            </div>
+            <div class="strip-field">
+              <label for="keep-alive" data-i18n="label.keepAlive">Keep-Alive</label>
+              <select id="keep-alive">
+                <option value="-1" selected data-i18n="ka.forever">Always On</option>
+                <option value="1800" data-i18n="ka.30m">30 min</option>
+                <option value="600" data-i18n="ka.10m">10 min</option>
+                <option value="7200" data-i18n="ka.2h">2 hours</option>
+                <option value="0" data-i18n="ka.release">Release after run</option>
+              </select>
+            </div>
+            <label class="check-inline drive-check">
+              <input id="use-drive-cache" type="checkbox" checked>
+              <span>Google Drive</span>
+            </label>
+            <div class="service-actions">
+              <span id="service-status" class="pill pill-muted" data-i18n="service.stopped">Stopped</span>
+              <button id="btn-start-service" type="button" class="small" data-i18n="btn.startService">Start Service</button>
+              <button id="btn-stop-service" type="button" class="danger-quiet small" data-i18n="btn.stopService" hidden>Stop Service</button>
+            </div>
+          </div>
+
+          <form id="run-form" class="run-form">
+            <div id="schema-notes" class="schema-notes" hidden></div>
+            <div id="dynamic-inputs" class="dynamic-inputs"></div>
+            <div class="run-bar">
+              <button id="btn-run" type="submit" data-i18n="btn.runTest">Run Test</button>
+              <button id="btn-cancel" type="button" class="danger-quiet" data-i18n="btn.stop" hidden>Stop</button>
+              <span id="run-status" class="run-status"></span>
+            </div>
+          </form>
+
+          <div id="output-area" class="output-area">
+            <div id="hud-section" class="hud-section" hidden>
+              <div class="subhead">
+                <span data-i18n="section.liveMetrics">Live Metrics</span>
+                <span id="hud-updated" class="muted mono"></span>
+              </div>
+              <div id="hud-grid" class="hud-grid"></div>
+            </div>
+
+            <div id="drive-auth-slot"></div>
+            <div id="job-error-slot"></div>
+            <div id="job-output-slot"></div>
+            <div id="job-stages-slot"></div>
+            <div id="job-logs-slot"></div>
+
+            <div id="nb-jobs-section" class="jobs-strip" hidden>
+              <div class="subhead">
+                <span data-i18n="section.runHistory">Run History</span>
+              </div>
+              <div id="nb-jobs-list" class="jobs-pills"></div>
+            </div>
+          </div>
+
+          <div class="bottom-drawers">
+            <details id="script-drawer">
+              <summary data-i18n="drawer.scripts">Scripts &amp; Config</summary>
+              <form id="script-form" class="drawer-form">
+                <div class="drawer-grid">
+                  <div>
+                    <label for="edit-title" data-i18n="edit.title">Title</label>
+                    <input id="edit-title" type="text">
+                  </div>
+                  <div>
+                    <label for="edit-kind" data-i18n="edit.kind">Kind</label>
+                    <select id="edit-kind">
+                      <option value="inference" data-i18n="kind.inference">Inference</option>
+                      <option value="training" data-i18n="kind.training">Training</option>
+                      <option value="finetune" data-i18n="kind.finetune">Fine-tune</option>
+                      <option value="custom" data-i18n="kind.custom">Custom</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="drawer-grid">
+                  <div>
+                    <label for="edit-model" data-i18n="edit.model">Model</label>
+                    <input id="edit-model" type="text" placeholder="org/repo">
+                  </div>
+                  <div>
+                    <label for="edit-runner" data-i18n="edit.runner">Runner</label>
+                    <select id="edit-runner">
+                      <option value="auto">auto</option>
+                      <option value="transformers">transformers</option>
+                      <option value="sglang">sglang</option>
+                      <option value="ultralytics">ultralytics</option>
+                      <option value="diffusers">diffusers</option>
+                      <option value="custom">custom</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="drawer-grid">
+                  <div>
+                    <label for="edit-recommended-gpu" data-i18n="edit.recommendedGpu">Recommended GPU</label>
+                    <select id="edit-recommended-gpu">
+                      <option value="AUTO" data-i18n="gpu.autoRotate">Auto-rotate eligible GPUs</option>
+                      <option value="T4">T4 · 16GB</option>
+                      <option value="L4">L4 · 24GB</option>
+                      <option value="A100">A100 · 40/80GB</option>
+                      <option value="H100">H100 · 80GB</option>
+                      <option value="G4">G4 · 96GB</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="edit-min-vram" data-i18n="edit.minVram">Min VRAM (GB)</label>
+                    <input id="edit-min-vram" type="number" min="0" max="1024" placeholder="Auto" data-i18n-placeholder="placeholder.auto">
+                  </div>
+                </div>
+
+                <div>
+                  <label for="edit-extra-packages" data-i18n="edit.extraPackages">Packages</label>
+                  <input id="edit-extra-packages" type="text" placeholder="Space or comma separated" data-i18n-placeholder="edit.packagesPlaceholder">
+                </div>
+
+                <label class="check-inline">
+                  <input id="edit-trust-remote-code" type="checkbox">
+                  <span>trust_remote_code</span>
+                </label>
+
+                <div>
+                  <label for="edit-load-code" data-i18n="edit.loadCode">Load Script</label>
+                  <textarea id="edit-load-code" rows="6" class="code-area"></textarea>
+                </div>
+
+                <div>
+                  <label for="edit-run-code" data-i18n="edit.runCode">Run Script</label>
+                  <textarea id="edit-run-code" rows="8" class="code-area"></textarea>
+                </div>
+
+                <div>
+                  <label for="edit-preview-html" data-i18n="edit.previewHtml">Output Preview (HTML/JS)</label>
+                  <textarea id="edit-preview-html" rows="6" class="code-area" placeholder="Optional custom interactive HTML/JS output preview" data-i18n-placeholder="edit.previewHtmlPlaceholder"></textarea>
+                </div>
+
+                <div class="drawer-actions">
+                  <button id="btn-save-script" type="submit" class="small" data-i18n="btn.save">Save</button>
+                </div>
+              </form>
+            </details>
+
+            <details id="api-drawer">
+              <summary>API</summary>
+              <div class="drawer-body">
+                <div id="nb-api-example" class="snippet-block" hidden></div>
+                <div class="snippet-block">
+                  <div class="snippet-head">
+                    <strong>curl</strong>
+                    <button id="copy-curl" type="button" class="quiet small" data-i18n="btn.copy">Copy</button>
+                  </div>
+                  <pre id="snippet-curl"></pre>
+                </div>
+                <div class="snippet-block">
+                  <div class="snippet-head">
+                    <strong>Python</strong>
+                    <button id="copy-python" type="button" class="quiet small" data-i18n="btn.copy">Copy</button>
+                  </div>
+                  <pre id="snippet-python"></pre>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <aside class="pane pane-right">
+        <div class="pane-head">
+          <div class="pane-head-group">
+            <h2 class="pane-title">Pi Agent</h2>
+            <span id="pi-status" class="pill pill-muted" data-i18n="pi.checking">Checking</span>
+          </div>
+          <div class="btn-group">
+            <button id="btn-pi-config" type="button" class="quiet small" aria-expanded="false" data-i18n="btn.modelConfig">Model</button>
+            <button id="btn-chat-reset" type="button" class="quiet small" data-i18n="btn.clear">Clear</button>
+          </div>
+        </div>
+        <div class="pi-session-bar">
+          <span id="pi-session-badge" class="pi-session-badge" data-i18n="pi.globalSession">Global Session</span>
+        </div>
+
+        <section id="pi-config-panel" class="pi-config-panel" hidden>
+          <div id="pi-catalog-error" class="banner banner-error" role="alert" hidden></div>
+
+          <form id="pi-config-form" class="pi-config-form">
+            <div class="pi-field">
+              <label for="pi-provider" data-i18n="pi.provider">Provider</label>
+              <select id="pi-provider"></select>
+            </div>
+
+            <div class="pi-field">
+              <label for="pi-model" data-i18n="pi.model">Model</label>
+              <select id="pi-model"></select>
+              <input id="pi-model-custom" type="text" placeholder="Or enter model ID" data-i18n-placeholder="pi.modelCustomPlaceholder">
+            </div>
+
+            <div class="pi-field">
+              <label for="pi-thinking" data-i18n="pi.thinking">Thinking</label>
+              <select id="pi-thinking">
+                <option value="off">off</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium" selected>medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+            </div>
+
+            <div class="pi-field">
+              <label for="pi-api-key">API Key</label>
+              <input id="pi-api-key" type="password" autocomplete="off" placeholder="Enter API Key" data-i18n-placeholder="pi.apiKeyPlaceholder">
+            </div>
+
+            <div class="pi-config-actions">
+              <button id="btn-pi-save-config" type="submit" class="small" data-i18n="btn.saveConfig">Save Config</button>
+              <button id="btn-pi-clear-key" type="button" class="danger-quiet small" data-i18n="btn.clearKey">Clear Key</button>
+            </div>
+          </form>
+
+          <details id="pi-custom-provider-drawer">
+            <summary data-i18n="pi.customEndpoint">Custom Provider</summary>
+            <div id="pi-custom-list" class="pi-custom-list"></div>
+            <form id="pi-custom-form" class="pi-config-form">
+              <div class="pi-field">
+                <label for="pi-custom-id" data-i18n="pi.customId">Provider ID</label>
+                <input id="pi-custom-id" type="text" placeholder="my-openai" required>
+              </div>
+              <div class="pi-field">
+                <label for="pi-custom-name" data-i18n="pi.customName">Name</label>
+                <input id="pi-custom-name" type="text" placeholder="Optional" data-i18n-placeholder="placeholder.optional">
+              </div>
+              <div class="pi-field">
+                <label for="pi-custom-base-url">Base URL</label>
+                <input id="pi-custom-base-url" type="url" placeholder="https://api.example.com/v1" required>
+              </div>
+              <div class="pi-field">
+                <label for="pi-custom-api" data-i18n="pi.protocol">API Protocol</label>
+                <select id="pi-custom-api">
+                  <option value="openai-completions">openai-completions</option>
+                  <option value="openai-responses">openai-responses</option>
+                  <option value="anthropic-messages">anthropic-messages</option>
+                  <option value="google-generative-ai">google-generative-ai</option>
+                </select>
+              </div>
+              <div class="pi-field">
+                <label for="pi-custom-api-key">API Key</label>
+                <input id="pi-custom-api-key" type="password" autocomplete="off" placeholder="Enter API Key" data-i18n-placeholder="pi.apiKeyPlaceholder">
+              </div>
+              <div class="pi-field">
+                <label for="pi-custom-models" data-i18n="pi.modelsList">Models</label>
+                <input id="pi-custom-models" type="text" placeholder="Comma-separated model IDs" data-i18n-placeholder="pi.modelsPlaceholder" required>
+              </div>
+              <div class="pi-config-actions">
+                <button id="btn-pi-save-custom" type="submit" class="small" data-i18n="btn.saveCustomProvider">Save Provider</button>
+              </div>
+            </form>
+          </details>
+        </section>
+
+        <div id="chat-chips" class="chip-row">
+          <button type="button" class="chip" data-chip="adapt" data-i18n="chip.adapt">Adapt Model</button>
+          <button type="button" class="chip" data-chip="controls" data-i18n="chip.controls">Add Controls</button>
+          <button type="button" class="chip" data-chip="train" data-i18n="chip.train">Switch to Train</button>
+          <button type="button" class="chip" data-chip="fix" data-i18n="chip.fix">Fix Error</button>
+        </div>
+
+        <div id="chat-thread" class="chat-thread"></div>
+        <div id="chat-loading" class="chat-loading" hidden data-i18n="pi.thinkingNow">Pi is working…</div>
+
+        <form id="chat-form" class="chat-composer">
+          <div id="chat-attachments" class="attach-strip" hidden></div>
+          <div class="chat-composer-row">
+            <input id="chat-attach-input" type="file" multiple hidden>
+            <button id="btn-chat-attach" type="button" class="quiet small" data-i18n="btn.attach" title="Attach image or file">Attach</button>
+            <textarea id="chat-input" rows="2" placeholder="Ask Pi, or paste text/image/file…" data-i18n-placeholder="chat.placeholder"></textarea>
+            <button id="btn-chat-send" type="submit" class="small" data-i18n="btn.send">Send</button>
+          </div>
+        </form>
+      </aside>
+    </main>
+    <div id="global-service-popup" class="global-popup-backdrop" role="alertdialog" aria-labelledby="global-popup-title" hidden>
+      <div class="global-popup-card">
+        <div id="global-popup-title" class="global-popup-title" data-i18n="popup.readyTitle">Service Ready</div>
+        <p id="global-popup-body" class="global-popup-body"></p>
+        <div class="global-popup-actions">
+          <button id="btn-global-popup-open" type="button" class="small" data-i18n="btn.goTest">Go to Test</button>
+          <button id="btn-global-popup-close" type="button" class="quiet small" data-i18n="btn.dismiss">Dismiss</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

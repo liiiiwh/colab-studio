@@ -1,0 +1,1073 @@
+"""Loopback-only Colab inference workbench and local OpenAI/sync/async HTTP API."""
+import argparse
+import errno
+import fcntl
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import signal
+import subprocess
+import time
+from datetime import datetime, timezone
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from urllib.parse import parse_qs, urlsplit
+
+import colab_backend
+import drive_state
+import hub
+import notebooks
+import pi_agent
+import runners
+from colab_backend import Login, Problem, redact_secrets
+from jobs import Jobs
+
+logger = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT.parent / ".colab-panel"
+KEY = ROOT.parent / ".local-inference-key"
+FILES = (
+    "app.py",
+    "start.py",
+    "start.sh",
+    "打开推理台.command",
+    "colab_backend.py",
+    "drive_state.py",
+    "hub.py",
+    "notebooks.py",
+    "pi_agent.py",
+    "pi-runtime/pi-bridge.mjs",
+    "runners.py",
+    "kernel_step.py",
+    "jobs.py",
+    "web/index.html",
+    "web/panel.js",
+    "web/style.css",
+    "web/preview-sandbox.html",
+)
+BUILD = "colab-panel-v12-" + hashlib.sha256(
+    b"".join((ROOT / n).read_bytes() for n in FILES if (ROOT / n).is_file())
+).hexdigest()[:12]
+
+CSP = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
+    "frame-src 'self'; "
+    "frame-ancestors 'none'; "
+    "form-action 'none'; "
+    "base-uri 'none'"
+)
+PREVIEW_SANDBOX_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; "
+    "style-src 'unsafe-inline' blob: data: https:; "
+    "img-src data: blob: https:; "
+    "media-src data: blob: https:; "
+    "font-src data: blob: https:; "
+    "connect-src data: blob: https:; "
+    "worker-src blob:; "
+    "child-src blob: data:; "
+    "frame-ancestors 'self'"
+)
+MAX_INFER_BODY = 36 * 1024 * 1024
+
+
+class _RedactingFormatter(logging.Formatter):
+    def format(self, record):
+        return redact_secrets(super().format(record))
+
+
+def configure_logging():
+    root_logger = logging.getLogger()
+    formatter = _RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not root_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        root_logger.addHandler(handler)
+        root_logger.setLevel(logging.INFO)
+    else:
+        for handler in root_logger.handlers:
+            handler.setFormatter(formatter)
+
+
+def save_summary(data_dir, name, values):
+    with NamedTemporaryFile(mode="w", dir=data_dir, delete=False) as tmp:
+        json.dump(values, tmp, ensure_ascii=False)
+    os.replace(tmp.name, data_dir / name)
+
+
+def open_desktop(url):
+    try:
+        return (
+            subprocess.run(
+                ["/usr/bin/open", url],
+                timeout=10,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _seed_hf_token_from_drive(drive_mgr, hub_client):
+    tok = drive_mgr.get_hf_token()
+    if not tok:
+        return
+    if not hasattr(hub_client, "keyring") or not hasattr(hub_client, "HF_KEY"):
+        return
+    try:
+        existing = hub_client.keyring.get_password(hub_client.HF_KEY, "read-token")
+        if existing != tok:
+            hub_client.keyring.set_password(hub_client.HF_KEY, "read-token", tok)
+    except Exception as exc:
+        logger.debug("Skipping local HF keychain seed: %s", redact_secrets(exc))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(60)
+
+    def log_message(self, fmt, *args):
+        logger.debug("HTTP %s - %s", self.address_string(), fmt % args)
+
+    def _data_dir(self):
+        return getattr(self.server, "data_dir", DATA)
+
+    def _backend(self):
+        return getattr(self.server, "backend", colab_backend)
+
+    def _hub(self):
+        return getattr(self.server, "hub", hub)
+
+    def _notebooks(self):
+        store = getattr(self.server, "notebooks", None)
+        if store is None:
+            store = notebooks.NotebookStore(self._data_dir() / "notebooks")
+            self.server.notebooks = store
+        return store
+
+    def _drive_state(self):
+        mgr = getattr(self.server, "drive_state", None)
+        if mgr is None:
+            data_dir = self._data_dir()
+            mgr = drive_state.DriveStateManager(data_dir, data_dir / "pi-agent", data_dir / "notebooks")
+            self.server.drive_state = mgr
+        return mgr
+
+    def _pi(self):
+        assistant = getattr(self.server, "pi", None)
+        if assistant is None:
+            data_dir = self._data_dir()
+            hub_client = self._hub()
+            fetcher = getattr(hub_client, "fetch_repo_docs", hub.fetch_repo_docs)
+            assistant = pi_agent.PiAssistant(self._notebooks(), data_dir / "pi-agent", doc_fetcher=fetcher)
+            self.server.pi = assistant
+        return assistant
+
+    def _sync_notebook_to_drive(self, backend, store, drive_mgr, pi, nb):
+        sess_path = pi.agent_dir / "sessions" / f"{nb['id']}.jsonl"
+        sync_res = drive_mgr.sync_best_effort(
+            backend,
+            lambda sess: drive_mgr.push_notebook(
+                sess,
+                nb,
+                ipynb=notebooks.export_ipynb(nb),
+                session_file=sess_path if sess_path.is_file() else None,
+            ),
+        )
+        if sync_res.get("ok"):
+            nb = store.mark_synced(
+                nb["id"],
+                drive_file_id=sync_res.get("drive_file_id"),
+                drive_ipynb_file_id=sync_res.get("drive_ipynb_file_id"),
+            )
+        return nb, sync_res
+
+    def _base_headers(self, extra_headers=None, *, csp=None):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", CSP if csp is None else csp)
+        for k, v in (extra_headers or ()):
+            self.send_header(k, v)
+
+    def send(self, status, data, mime="application/json", extra_headers=None, *, csp=None):
+        content = json.dumps(data, ensure_ascii=False).encode("utf-8") if mime == "application/json" else data
+        self.send_response(status)
+        if mime.startswith(("text/", "application/json", "application/javascript")):
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+        else:
+            self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self._base_headers(extra_headers, csp=csp)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def send_file(self, path: Path, mime: str):
+        size = path.stat().st_size
+        range_hdr = self.headers.get("Range")
+        start, end = 0, size - 1
+        status = 200
+        extra = [
+            ("Accept-Ranges", "bytes"),
+            ("Content-Disposition", f'inline; filename="{path.name}"'),
+        ]
+        if range_hdr and size > 0:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+            if match:
+                s_raw, e_raw = match.group(1), match.group(2)
+                if s_raw == "" and e_raw != "":
+                    length = int(e_raw)
+                    start = max(0, size - length)
+                    end = size - 1
+                elif s_raw != "":
+                    start = int(s_raw)
+                    end = int(e_raw) if e_raw != "" else size - 1
+                if start >= size or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self._base_headers()
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                status = 206
+                extra.append(("Content-Range", f"bytes {start}-{end}/{size}"))
+
+        length = max(0, end - start + 1) if size > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(length))
+        self._base_headers(extra)
+        self.end_headers()
+        if length == 0:
+            return
+        with path.open("rb") as src:
+            src.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = src.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def body(self, limit=750000):
+        if self.headers.get_content_type() != "application/json":
+            raise Problem(415, "请使用 application/json。")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= limit:
+                raise Problem(413, "请求大小超出限制。")
+            obj = json.loads(self.rfile.read(length))
+            if not isinstance(obj, dict):
+                raise ValueError
+            return obj
+        except Problem:
+            raise
+        except (ValueError, UnicodeError, RecursionError):
+            raise Problem(400, "JSON 对象无效。") from None
+
+    def optional_body(self, limit=8192):
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len or raw_len == "0":
+            return {}
+        return self.body(limit=limit)
+
+    def _cookie_session(self):
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return ""
+        morsel = jar.get("panel_session")
+        return morsel.value if morsel else ""
+
+    def _ui_cookie_header(self, token):
+        return [("Set-Cookie", f"panel_session={token}; HttpOnly; SameSite=Strict; Path=/")]
+
+    def route(self):
+        method, s = self.command, self.server
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
+        host = f"127.0.0.1:{s.server_port}"
+        if self.headers.get_all("Host") != [host]:
+            raise Problem(400, "请使用启动时显示的本机地址。")
+        if self.headers.get("Origin") not in (None, "http://" + host):
+            raise Problem(403, "只接受本机同源请求。")
+
+        assets = {
+            "/": ("index.html", "text/html"),
+            "/panel.js": ("panel.js", "text/javascript"),
+            "/style.css": ("style.css", "text/css"),
+        }
+        if method == "GET" and path in assets:
+            name, mime = assets[path]
+            asset_path = ROOT / "web" / name
+            if not asset_path.is_file():
+                raise Problem(404, "前端静态资源缺失。")
+            return self.send(200, asset_path.read_bytes(), mime)
+
+        if method == "GET" and path == "/favicon.ico":
+            return self.send(204, b"", "image/x-icon")
+
+        if method == "GET" and path == "/preview-sandbox":
+            sandbox_path = ROOT / "web" / "preview-sandbox.html"
+            if not sandbox_path.is_file():
+                raise Problem(404, "预览沙箱页面缺失。")
+            return self.send(200, sandbox_path.read_bytes(), "text/html", csp=PREVIEW_SANDBOX_CSP)
+
+        if method == "GET" and path == "/health":
+            return self.send(
+                200,
+                {
+                    "build": BUILD,
+                    "mode": "real",
+                    "address": f"http://{host}",
+                    "key_file": str(KEY),
+                    "runners": list(runners.VALID_RUNNER_INPUTS),
+                },
+            )
+
+        auth_hdr = self.headers.get("Authorization", "")
+        bearer = auth_hdr.removeprefix("Bearer ") if auth_hdr.startswith("Bearer ") else ""
+        primary = bool(bearer) and hmac.compare_digest(bearer.encode(), s.key.encode())
+        cookie_tok = self._cookie_session()
+        now = time.monotonic()
+
+        with s.tokens_lock:
+            s.tokens = {k: v for k, v in s.tokens.items() if v[1] > now}
+            role = s.tokens.get(bearer, (None, 0))[0]
+            cookie_role = s.tokens.get(cookie_tok, (None, 0))[0] if cookie_tok else None
+
+            if path == "/api/ui-session" and method == "POST":
+                if self.headers.get("Origin") != "http://" + host or self.headers.get("Sec-Fetch-Site") != "same-origin":
+                    raise Problem(403, "仅允许本机推理台页面同源建立会话。")
+                token = secrets.token_urlsafe(32)
+                s.tokens[token] = ("ui", now + 8 * 3600)
+                return self.send(200, {"session": token}, extra_headers=self._ui_cookie_header(token))
+
+            if path == "/ui/open" and method == "POST":
+                if self.headers.get("Origin") != "http://" + host or self.headers.get("Sec-Fetch-Site") != "same-origin":
+                    raise Problem(403, "请从本机面板点击解锁。")
+                if now < s.next_open:
+                    raise Problem(429, "已请求打开本机浏览器，请稍候。")
+                s.next_open = now + 10
+                ticket = secrets.token_urlsafe(32)
+                s.tokens[ticket] = ("ticket", now + 60)
+                if not open_desktop(f"http://{host}/#" + ticket):
+                    s.tokens.pop(ticket, None)
+                    raise Problem(503, "系统浏览器未打开，请双击项目内的打开推理台.command。")
+                return self.send(200, {"opened": True})
+
+            if path == "/api/browser-ticket" and method == "POST" and primary:
+                ticket = secrets.token_urlsafe(32)
+                s.tokens[ticket] = ("ticket", now + 60)
+                return self.send(200, {"ticket": ticket})
+
+            if path == "/api/browser-claim" and method == "POST" and role == "ticket":
+                del s.tokens[bearer]
+                token = secrets.token_urlsafe(32)
+                s.tokens[token] = ("ui", now + 8 * 3600)
+                return self.send(200, {"session": token}, extra_headers=self._ui_cookie_header(token))
+
+        # Safe GET artifact & ipynb downloads allow HttpOnly SameSite=Strict session cookie in addition to Bearer.
+        art_match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})/artifacts/([^/]+)", path)
+        if art_match and method == "GET":
+            if not (primary or role == "ui" or cookie_role == "ui"):
+                raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
+            art_path, mime = s.jobs.artifact_path(art_match.group(1), art_match.group(2))
+            return self.send_file(art_path, mime)
+
+        ipynb_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})/export\.ipynb", path)
+        if ipynb_match and method == "GET":
+            if not (primary or role == "ui" or cookie_role == "ui"):
+                raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
+            nb = self._notebooks().get(ipynb_match.group(1))
+            raw_ipynb = json.dumps(notebooks.export_ipynb(nb), ensure_ascii=False, indent=2).encode("utf-8")
+            return self.send(
+                200,
+                raw_ipynb,
+                "application/x-ipynb+json",
+                extra_headers=[("Content-Disposition", f'attachment; filename="{nb["id"]}.ipynb"')],
+            )
+
+        if not primary and role != "ui":
+            raise Problem(401, "请解锁推理台或提供有效的本机 API 密钥（Authorization: Bearer <key>）。")
+
+        backend = self._backend()
+        hub_client = self._hub()
+        data_dir = self._data_dir()
+        store = self._notebooks()
+        drive_mgr = self._drive_state()
+        pi = self._pi()
+
+        if path in ("/api/network", "/api/network/test") and method in ("GET", "POST"):
+            return self.send(200, backend.check_connectivity())
+        if path == "/api/network/browser" and method == "POST":
+            return self.send(200, {"verified": True, "reason": ""})
+
+        if path == "/api/models/check" and method == "POST":
+            body = self.body(4096)
+            return self.send(
+                200,
+                hub_client.resolve_model_target(
+                    body.get("repo"),
+                    runner=body.get("runner") or "auto",
+                    revision=body.get("revision"),
+                ),
+            )
+        if path == "/api/models/search" and method == "POST":
+            body = self.body(4096)
+            return self.send(
+                200,
+                {
+                    "models": hub_client.search_models(
+                        body.get("query"),
+                        pipeline_tag=body.get("pipeline_tag"),
+                        sort=body.get("sort") or "downloads",
+                        limit=body.get("limit") or 10,
+                    )
+                },
+            )
+        if path == "/api/models/docs" and method == "POST":
+            body = self.body(4096)
+            return self.send(
+                200,
+                hub_client.fetch_repo_docs(body.get("repo"), revision=body.get("revision")),
+            )
+        if path == "/api/models/token" and method == "POST":
+            tok = self.body(2048).get("token")
+            hub_client.save_token(tok)
+            drive_mgr.update_settings({"hf_token": tok})
+            sync_res = drive_mgr.sync_best_effort(backend, drive_mgr.push_settings)
+            return self.send(200, {"saved": True, "drive_sync": sync_res})
+
+        if path == "/api/settings":
+            if method == "GET":
+                return self.send(200, drive_mgr.get_settings())
+            if method == "PUT":
+                body = self.body(8192)
+                if isinstance(body.get("hf_token"), str) and body["hf_token"].strip():
+                    hub_client.save_token(body["hf_token"].strip())
+                pub, _ = drive_mgr.update_settings(body)
+                sync_res = drive_mgr.sync_best_effort(backend, drive_mgr.push_settings)
+                return self.send(200, {"settings": drive_mgr.get_settings(), "drive_sync": sync_res})
+
+        if path == "/api/drive/pull" and method == "POST":
+            session = backend.credentials()
+            try:
+                res = drive_mgr.reconcile_all(session, store, ipynb_builder=notebooks.export_ipynb)
+            finally:
+                session.close()
+            _seed_hf_token_from_drive(drive_mgr, hub_client)
+            return self.send(200, res)
+
+        if path == "/api/drive/push" and method == "POST":
+            session = backend.credentials()
+            try:
+                drive_mgr.push_settings(session)
+                drive_mgr.push_pi_config(session)
+                pushed_nbs = 0
+                for nb in store.list():
+                    sess_path = pi.agent_dir / "sessions" / f"{nb['id']}.jsonl"
+                    drive_mgr.push_notebook(
+                        session,
+                        nb,
+                        ipynb=notebooks.export_ipynb(nb),
+                        session_file=sess_path if sess_path.is_file() else None,
+                    )
+                    pushed_nbs += 1
+            finally:
+                session.close()
+            return self.send(200, {"ok": True, "pushed_notebooks": pushed_nbs, "drive_sync": dict(drive_mgr.last_sync)})
+
+        studio_api = {"base_url": f"http://{host}", "token": s.key}
+        if path == "/api/pi/status" and method == "GET":
+            return self.send(200, pi.status())
+        if path == "/api/pi/activity" and method == "GET":
+            return self.send(200, pi.get_activity())
+        if path == "/api/pi/catalog" and method == "GET":
+            return self.send(200, pi.get_catalog())
+        if path == "/api/pi/config" and method == "PUT":
+            catalog = pi.configure(self.body(65536))
+            sync_res = drive_mgr.sync_best_effort(backend, drive_mgr.push_pi_config)
+            return self.send(200, {"catalog": catalog, "drive_sync": sync_res})
+        if path == "/api/pi/chat" and method == "POST":
+            body = self.body(MAX_INFER_BODY)
+            job_ctx = s.jobs.get(body["job_id"]) if body.get("job_id") else None
+            ui_locale = pi_agent.normalize_locale(body.get("locale") or drive_mgr.get_settings().get("ui_locale"))
+            nb_target = body.get("notebook_id")
+            if isinstance(nb_target, str) and nb_target.strip():
+                chat_res = pi.chat(
+                    nb_target.strip(),
+                    body.get("message"),
+                    job_context=job_ctx,
+                    fetch_model_docs=bool(body.get("fetch_model_docs", False)),
+                    provider=body.get("provider"),
+                    model=body.get("model"),
+                    thinking_level=body.get("thinking_level"),
+                    studio_api=studio_api,
+                    locale=ui_locale,
+                    attachments=body.get("attachments"),
+                )
+                updated_nb = chat_res.get("notebook")
+                sync_res = {"ok": True}
+                if updated_nb is not None:
+                    updated_nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, updated_nb)
+                return self.send(
+                    200,
+                    {**chat_res, "notebook": updated_nb, "notebooks": store.list(), "drive_sync": sync_res},
+                )
+            chat_res = pi.chat_global(
+                body.get("message"),
+                job_context=job_ctx,
+                provider=body.get("provider"),
+                model=body.get("model"),
+                thinking_level=body.get("thinking_level"),
+                studio_api=studio_api,
+                locale=ui_locale,
+                attachments=body.get("attachments"),
+            )
+            global_sess = pi.agent_dir / "sessions" / "studio-global.jsonl"
+            sync_res = (
+                drive_mgr.sync_best_effort(
+                    backend,
+                    lambda sess: drive_mgr.push_session_file(sess, "studio-global", global_sess),
+                )
+                if global_sess.is_file()
+                else dict(drive_mgr.last_sync)
+            )
+            return self.send(200, {**chat_res, "notebooks": store.list(), "drive_sync": sync_res})
+
+        if path == "/api/account/status" and method == "GET":
+            last_path = data_dir / "last-account.json"
+            attempt_path = data_dir / "account-attempt.json"
+            return self.send(
+                200,
+                {
+                    "previous": json.loads(last_path.read_text()) if last_path.is_file() else None,
+                    "attempt": json.loads(attempt_path.read_text()) if attempt_path.is_file() else None,
+                },
+            )
+
+        if path == "/api/account" and method == "GET":
+            try:
+                session = backend.credentials()
+                try:
+                    data = backend.account(session)
+                finally:
+                    session.close()
+            except Problem as error:
+                save_summary(data_dir, "account-attempt.json", {"time": datetime.now(timezone.utc).isoformat(), "status": error.status})
+                raise
+            data.pop("owner", None)
+            checked = datetime.now(timezone.utc).isoformat()
+            blocker = data.get("blocker") or {}
+            status = blocker.get("status", 200)
+            save_summary(
+                data_dir,
+                "last-account.json",
+                {
+                    "time": checked,
+                    "identity_verified": data["identity_verified"],
+                    "connected": data["connected"],
+                    "runtime_error": blocker.get("status"),
+                    "positive_balance": bool(data.get("usage") and data["usage"].get("paid_compute_units_balance", 0) > 0),
+                },
+            )
+            save_summary(data_dir, "account-attempt.json", {"time": checked, "status": status})
+            if blocker:
+                data["error"] = blocker["error"]
+            return self.send(status, data)
+
+        if path == "/api/login/start" and method == "POST":
+            return self.send(200, s.login.start())
+        if path == "/api/login/cancel" and method == "POST":
+            body = self.body(4096)
+            if not isinstance(body.get("attempt"), str):
+                raise Problem(400, "缺少关联请求。")
+            s.login.cancel(body["attempt"])
+            return self.send(200, {"cancelled": True})
+        if path == "/api/login/finish" and method == "POST":
+            body = self.body(8192)
+            login_res = s.login.finish(body.get("code"), body.get("attempt"))
+            sync_res = drive_mgr.sync_best_effort(backend, drive_mgr.pull_all)
+            if sync_res.get("ok"):
+                _seed_hf_token_from_drive(drive_mgr, hub_client)
+            out = dict(login_res) if isinstance(login_res, dict) else {"connected": True}
+            out["drive_sync"] = sync_res
+            return self.send(200, out)
+
+        if path == "/api/runtime" and method == "GET":
+            live = query.get("live", ["0"])[0] in ("1", "true", "yes")
+            return self.send(200, s.jobs.runtime_status(live=live))
+        if path == "/api/runtime/keep-alive" and method == "POST":
+            body = self.body(4096)
+            return self.send(
+                200,
+                s.jobs.update_keep_alive(
+                    body.get("keep_alive_seconds"),
+                    endpoint=body.get("endpoint"),
+                    notebook_id=body.get("notebook_id"),
+                ),
+            )
+        if path == "/api/runtime/release" and method == "POST":
+            body = self.optional_body(4096)
+            return self.send(
+                200,
+                s.jobs.release_active_runtime(
+                    endpoint=body.get("endpoint"),
+                    notebook_id=body.get("notebook_id"),
+                    all_runtimes=bool(body.get("all", False)),
+                ),
+            )
+        if path == "/api/runtime/cleanup" and method == "POST":
+            body = self.optional_body(8192)
+            eps = body.get("endpoints")
+            if eps is not None and (not isinstance(eps, list) or not all(isinstance(x, str) for x in eps)):
+                raise Problem(400, "endpoints 须为字符串数组。")
+            return self.send(200, s.jobs.cleanup_orphans(endpoints=eps))
+
+        if path == "/api/notebooks":
+            if method == "GET":
+                return self.send(200, {"notebooks": store.list()})
+            if method == "POST":
+                body = self.body(MAX_INFER_BODY)
+                auto_adapt = bool(body.get("auto_adapt", False))
+                force_regen = bool(body.get("force_regenerate", False))
+                prompt_text = str(body.get("prompt") or "").strip()
+                raw_model = str(body.get("model") or "").strip()
+                raw_attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else None
+                ui_locale = pi_agent.normalize_locale(body.get("locale") or drive_mgr.get_settings().get("ui_locale"))
+
+                if raw_model and auto_adapt and not force_regen and not raw_attachments:
+                    cached = store.find_by_model(raw_model)
+                    if cached is not None:
+                        return self.send(
+                            200,
+                            {
+                                "notebook": cached,
+                                "cached": True,
+                                "updated": False,
+                                "assistant_message": "已复用缓存配置。" if ui_locale == "zh" else "Reused cached Notebook configuration.",
+                            },
+                        )
+
+                create_fields = {
+                    k: v
+                    for k, v in body.items()
+                    if k not in ("auto_adapt", "force_regenerate", "prompt", "locale", "attachments")
+                }
+                if prompt_text and not create_fields.get("title") and not raw_model:
+                    create_fields["title"] = prompt_text[:48]
+                elif raw_attachments and not create_fields.get("title") and not raw_model:
+                    first_name = str((raw_attachments[0] or {}).get("name") or "").strip() if isinstance(raw_attachments[0], dict) else ""
+                    create_fields["title"] = (Path(first_name).stem[:40] if first_name else "Attached Task")
+                nb = store.create(create_fields)
+
+                if auto_adapt or ((prompt_text or raw_attachments) and not str(nb.get("run_code") or "").strip()):
+                    if prompt_text:
+                        adapt_msg = prompt_text
+                    elif raw_model:
+                        adapt_msg = (
+                            f"请根据模型仓库 {raw_model} 的文档完成适配，直接调用 update_notebook 更新当前 Notebook（{nb['id']}）的依赖、加载与运行脚本、最低显存、输入表单和指标配置。"
+                            if ui_locale == "zh"
+                            else f"Adapt the model repository {raw_model} based on its documentation, and call update_notebook on Notebook ({nb['id']}) to populate dependencies, load_code, run_code, min_vram_gb, ui_schema, HUD metrics, and api_example."
+                        )
+                    else:
+                        adapt_msg = (
+                            f"请根据附带的图片或文件内容完成适配，直接调用 update_notebook 更新当前 Notebook（{nb['id']}）的标题、依赖、加载与运行脚本、最低显存、输入表单和指标配置。"
+                            if ui_locale == "zh"
+                            else f"Adapt a Notebook based on the attached file(s)/image(s), and call update_notebook on Notebook ({nb['id']}) to populate title, dependencies, load_code, run_code, min_vram_gb, ui_schema, HUD metrics, and api_example."
+                        )
+                    try:
+                        chat_res = pi.chat(
+                            nb["id"],
+                            adapt_msg,
+                            fetch_model_docs=bool(raw_model),
+                            studio_api=studio_api,
+                            locale=ui_locale,
+                            attachments=raw_attachments,
+                        )
+                    except Problem:
+                        if not str(nb.get("run_code") or "").strip():
+                            try:
+                                store.delete(nb["id"])
+                            except Exception:
+                                pass
+                        raise
+                    target_nb = chat_res.get("notebook")
+                    if target_nb is None:
+                        fallback_id = chat_res.get("active_notebook_id") or nb["id"]
+                        try:
+                            target_nb = store.get(fallback_id)
+                        except Problem:
+                            target_nb = nb
+                    updated_nb, sync_res = self._sync_notebook_to_drive(
+                        backend, store, drive_mgr, pi, target_nb
+                    )
+                    return self.send(
+                        201,
+                        {
+                            "notebook": updated_nb,
+                            "notebooks": store.list(),
+                            "cached": False,
+                            "updated": chat_res["updated"],
+                            "assistant_message": chat_res["assistant_message"],
+                            "warning": chat_res.get("warning"),
+                            "drive_sync": sync_res,
+                        },
+                    )
+
+                nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, nb)
+                return self.send(201, {"notebook": nb, "cached": False, "drive_sync": sync_res})
+
+        nb_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})(?:/(start|run|chat|chat/reset|sync-drive))?", path)
+        if nb_match:
+            nb_id, sub = nb_match.group(1), nb_match.group(2)
+            if sub is None:
+                if method == "GET":
+                    return self.send(200, {"notebook": store.get(nb_id)})
+                if method == "PUT":
+                    nb = store.update(nb_id, self.body(MAX_INFER_BODY))
+                    nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, nb)
+                    return self.send(200, {"notebook": nb, "drive_sync": sync_res})
+                if method == "DELETE":
+                    res = store.delete(nb_id)
+                    sess_path = pi.agent_dir / "sessions" / f"{nb_id}.jsonl"
+                    try:
+                        sess_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    sync_res = drive_mgr.sync_best_effort(backend, lambda sess: drive_mgr.delete_notebook(sess, nb_id))
+                    return self.send(200, {**res, "drive_sync": sync_res})
+
+            if sub == "sync-drive" and method == "POST":
+                nb = store.get(nb_id)
+                session = backend.credentials()
+                try:
+                    sess_path = pi.agent_dir / "sessions" / f"{nb_id}.jsonl"
+                    pushed = drive_mgr.push_notebook(
+                        session,
+                        nb,
+                        ipynb=notebooks.export_ipynb(nb),
+                        session_file=sess_path if sess_path.is_file() else None,
+                    )
+                finally:
+                    session.close()
+                updated_nb = store.mark_synced(
+                    nb_id,
+                    drive_file_id=pushed.get("drive_file_id"),
+                    drive_ipynb_file_id=pushed.get("drive_ipynb_file_id"),
+                )
+                return self.send(200, {"notebook": updated_nb, "synced": True, **pushed})
+
+            if sub == "start" and method == "POST":
+                nb = store.get(nb_id)
+                req_body = self.optional_body(MAX_INFER_BODY)
+                studio_cfg = drive_mgr.get_settings()
+                merged_req = dict(req_body)
+                if not merged_req.get("auto_gpu") and not merged_req.get("candidate_specs") and ("spec" not in merged_req or merged_req["spec"] is None):
+                    rec_gpu = nb.get("recommended_gpu") or studio_cfg["default_gpu"]
+                    if str(rec_gpu).upper() == "AUTO":
+                        merged_req["auto_gpu"] = True
+                    else:
+                        rec_shape = (
+                            "SHAPE_STANDARD"
+                            if str(rec_gpu).upper() in ("L4", "H100", "G4")
+                            else (nb.get("recommended_shape") or studio_cfg["default_shape"])
+                        )
+                        merged_req["spec"] = {
+                            "variant": "VARIANT_GPU",
+                            "accelerator": rec_gpu,
+                            "shape": rec_shape,
+                        }
+                merged_req.setdefault("keep_alive_seconds", studio_cfg["keep_alive_seconds"])
+                merged_req.setdefault("use_drive_cache", studio_cfg["use_drive_cache"])
+                merged_req.setdefault("drive_cache_dir", studio_cfg["drive_cache_dir"])
+                is_async = bool(merged_req.get("async", False))
+                job_payload = store.build_start_payload(nb, merged_req)
+                src = "api" if primary else "panel"
+                if is_async:
+                    return self.send(202, s.jobs.submit(job_payload, source=src))
+                return self.send(200, s.jobs.infer_sync(job_payload, source=src))
+
+            if sub == "run" and method == "POST":
+                nb = store.get(nb_id)
+                req_body = self.optional_body(MAX_INFER_BODY)
+                studio_cfg = drive_mgr.get_settings()
+                merged_req = dict(req_body)
+                # External business API calls omit GPU/keep-alive/Drive settings:
+                # inherit the already-warm runtime for this Notebook first, then Notebook/Studio defaults.
+                rt_status = s.jobs.runtime_status(live=False)
+                rt_list = rt_status.get("runtimes")
+                if not isinstance(rt_list, list):
+                    rt_list = [rt_status["warm"]] if rt_status.get("warm") else []
+                warm_rt = next((r for r in rt_list if isinstance(r, dict) and r.get("notebook_id") == nb_id), None)
+                if warm_rt is None and nb.get("model"):
+                    warm_rt = next(
+                        (
+                            r for r in rt_list
+                            if isinstance(r, dict)
+                            and not r.get("notebook_id")
+                            and r.get("model")
+                            and str(r.get("model")).lower() == str(nb.get("model")).lower()
+                        ),
+                        None,
+                    )
+                warm_matches = warm_rt is not None
+                if not merged_req.get("auto_gpu") and not merged_req.get("candidate_specs") and ("spec" not in merged_req or merged_req["spec"] is None):
+                    if warm_matches and isinstance(warm_rt.get("spec"), dict):
+                        merged_req["spec"] = dict(warm_rt["spec"])
+                    elif nb.get("recommended_gpu"):
+                        if str(nb["recommended_gpu"]).upper() == "AUTO":
+                            merged_req["auto_gpu"] = True
+                        else:
+                            rec_acc = nb["recommended_gpu"]
+                            rec_shape = (
+                                "SHAPE_STANDARD"
+                                if str(rec_acc).upper() in ("L4", "H100", "G4")
+                                else (nb.get("recommended_shape") or studio_cfg["default_shape"])
+                            )
+                            merged_req["spec"] = {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": rec_acc,
+                                "shape": rec_shape,
+                            }
+                    else:
+                        def_acc = studio_cfg["default_gpu"]
+                        def_shape = (
+                            "SHAPE_STANDARD"
+                            if str(def_acc).upper() in ("L4", "H100", "G4")
+                            else studio_cfg["default_shape"]
+                        )
+                        merged_req["spec"] = {
+                            "variant": "VARIANT_GPU",
+                            "accelerator": def_acc,
+                            "shape": def_shape,
+                        }
+                if "keep_alive_seconds" not in merged_req or merged_req["keep_alive_seconds"] is None:
+                    if warm_matches and warm_rt.get("keep_alive_seconds") is not None:
+                        merged_req["keep_alive_seconds"] = warm_rt["keep_alive_seconds"]
+                    else:
+                        merged_req["keep_alive_seconds"] = studio_cfg["keep_alive_seconds"]
+                if "use_drive_cache" not in merged_req or merged_req["use_drive_cache"] is None:
+                    if warm_matches:
+                        merged_req["use_drive_cache"] = bool(warm_rt.get("drive_mounted", False))
+                    else:
+                        merged_req["use_drive_cache"] = studio_cfg["use_drive_cache"]
+                if "drive_cache_dir" not in merged_req or not merged_req["drive_cache_dir"]:
+                    if warm_matches and warm_rt.get("drive_cache_dir"):
+                        merged_req["drive_cache_dir"] = warm_rt["drive_cache_dir"]
+                    else:
+                        merged_req["drive_cache_dir"] = studio_cfg["drive_cache_dir"]
+                is_async = bool(merged_req.get("async", False))
+                job_payload = store.build_run_payload(nb, merged_req)
+                src = "api" if primary else "panel"
+                if is_async:
+                    return self.send(202, s.jobs.submit(job_payload, source=src))
+                return self.send(200, s.jobs.infer_sync(job_payload, source=src))
+
+            if sub == "chat" and method == "POST":
+                body = self.body(MAX_INFER_BODY)
+                job_ctx = s.jobs.get(body["job_id"]) if body.get("job_id") else None
+                ui_locale = pi_agent.normalize_locale(body.get("locale") or drive_mgr.get_settings().get("ui_locale"))
+                chat_res = pi.chat(
+                    nb_id,
+                    body.get("message"),
+                    job_context=job_ctx,
+                    fetch_model_docs=bool(body.get("fetch_model_docs", False)),
+                    provider=body.get("provider"),
+                    model=body.get("model"),
+                    thinking_level=body.get("thinking_level"),
+                    studio_api=studio_api,
+                    locale=ui_locale,
+                    attachments=body.get("attachments"),
+                )
+                updated_nb = chat_res.get("notebook")
+                sync_res = {"ok": True}
+                if updated_nb is not None:
+                    updated_nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, updated_nb)
+                return self.send(
+                    200,
+                    {**chat_res, "notebook": updated_nb, "notebooks": store.list(), "drive_sync": sync_res},
+                )
+
+            if sub == "chat/reset" and method == "POST":
+                nb = pi.reset_session(nb_id)
+                drive_mgr.sync_best_effort(backend, lambda sess: drive_mgr.delete_session(sess, nb_id))
+                nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, nb)
+                return self.send(200, {"notebook": nb, "reset": True, "drive_sync": sync_res})
+
+        if path == "/api/notify/desktop" and method == "POST":
+            body = self.body(4096)
+            title = str(body.get("title") or "Colab Studio").strip()[:120]
+            subtitle = str(body.get("subtitle") or "Service ready for testing").strip()[:160]
+            message = str(body.get("message") or "").strip()[:300]
+            if not message:
+                raise Problem(400, "缺少通知内容。")
+            sent = s.jobs.notify_desktop(title, subtitle, message)
+            return self.send(200, {"ok": True, "sent": sent})
+
+        if path == "/api/jobs":
+            if method == "GET":
+                if not primary:
+                    s.jobs.mark_ui_active()
+                return self.send(200, s.jobs.list())
+            if method == "POST":
+                return self.send(202, s.jobs.submit(self.body(MAX_INFER_BODY), source="api" if primary else "panel"))
+
+        match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})(/cancel)?", path)
+        if match and (method, bool(match.group(2))) in {("GET", False), ("POST", True)}:
+            if method == "GET" and not primary:
+                s.jobs.mark_ui_active()
+            row = s.jobs.get(match.group(1), cancel=bool(match.group(2)))
+            return self.send(202 if row["status"] == "cancelling" else 200, row)
+
+        if path == "/api/infer" and method == "POST":
+            return self.send(200, s.jobs.infer_sync(self.body(MAX_INFER_BODY), source="api" if primary else "panel"))
+
+        if path == "/v1/models" and method == "GET":
+            return self.send(200, s.jobs.openai_models())
+        if path == "/v1/chat/completions" and method == "POST":
+            return self.send(
+                200,
+                s.jobs.openai_chat_completions(self.body(MAX_INFER_BODY), source="api" if primary else "panel"),
+            )
+
+        raise Problem(404, "地址不存在。")
+
+    def do_GET(self):
+        try:
+            self.route()
+        except (Problem, hub.HubError) as e:
+            payload = {"error": str(e)}
+            if getattr(e, "code", None):
+                payload["code"] = e.code
+            if getattr(e, "detail", None) is not None:
+                payload["detail"] = e.detail
+            self.send(e.status, payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            logger.exception("Unhandled error handling %s %s", self.command, redact_secrets(self.path))
+            self.send(
+                500,
+                {
+                    "error": "本机服务处理异常，请检查网络、账号或查看服务日志。",
+                    "code": "internal_error",
+                    "detail": redact_secrets(f"{type(exc).__name__}: {exc}"),
+                },
+            )
+
+    do_POST = do_GET
+    do_PUT = do_GET
+    do_DELETE = do_GET
+
+
+def main():
+    os.umask(0o077)
+    configure_logging()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8870)
+    parser.add_argument("--generate-key", action="store_true")
+    args = parser.parse_args()
+    if args.generate_key:
+        print(secrets.token_urlsafe(32))
+        return
+
+    DATA.mkdir(exist_ok=True)
+    lock = (DATA / "service.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if not KEY.exists():
+        with KEY.open("x") as out:
+            out.write(secrets.token_urlsafe(32) + "\n")
+    key = os.environ.get("LOCAL_INFERENCE_KEY") or KEY.read_text().strip()
+    if not re.fullmatch("[A-Za-z0-9_-]{32,128}", key):
+        parser.error("本机密钥格式无效")
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+    server.key = key
+    server.login = Login()
+    server.jobs = Jobs(DATA)
+    server.notebooks = notebooks.NotebookStore(DATA / "notebooks")
+    server.pi_agent_dir = DATA / "pi-agent"
+    server.pi = pi_agent.PiAssistant(server.notebooks, server.pi_agent_dir, doc_fetcher=hub.fetch_repo_docs)
+    server.drive_state = drive_state.DriveStateManager(DATA, server.pi_agent_dir, DATA / "notebooks")
+    server.tokens = {}
+    server.tokens_lock = Lock()
+    server.next_open = 0
+    server.data_dir = DATA
+
+    import threading
+
+    server._drive_sync_stop = threading.Event()
+
+    def _auto_drive_sync_loop():
+        while not server._drive_sync_stop.is_set():
+            res = server.drive_state.sync_best_effort(
+                colab_backend,
+                lambda s: server.drive_state.reconcile_all(s, server.notebooks, ipynb_builder=notebooks.export_ipynb),
+            )
+            if res.get("ok"):
+                _seed_hf_token_from_drive(server.drive_state, hub)
+                logger.info("Auto Google Drive sync completed: %s", res)
+                wait_sec = 180.0
+            elif res.get("skipped"):
+                wait_sec = 60.0
+            else:
+                logger.warning("Auto Google Drive sync failed (will retry): %s", res.get("error"))
+                wait_sec = 30.0
+            server._drive_sync_stop.wait(wait_sec)
+
+    threading.Thread(target=_auto_drive_sync_loop, name="drive-auto-sync", daemon=True).start()
+
+    def _handle_signal(signum, _frame):
+        logger.info("Received signal %s, shutting down cleanly...", signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        tmp = DATA / "address.tmp"
+        tmp.write_text(url)
+        tmp.replace(DATA / "address")
+        print(f"{BUILD} {url}", flush=True)
+        server.serve_forever()
+    finally:
+        server._drive_sync_stop.set()
+        server.jobs.shutdown()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
