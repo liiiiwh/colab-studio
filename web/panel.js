@@ -1122,6 +1122,7 @@
     "reuse_runtime_busy",
     "reuse_runtime_not_found",
     "reuse_runtime_reclaimed",
+    "kernel_transport_error",
     "auth_required",
     "cancelled",
   ]);

@@ -163,7 +163,7 @@ class RunPhaseHappyPathTests(unittest.TestCase):
         )
         self.assertEqual(kid1, "kern-warm")
         self.assertEqual(infer_res, {"done": True, "tokens": 5})
-        self.assertEqual(seen_calls[-1]["timeout"], 300.0)
+        self.assertEqual(seen_calls[-1]["timeout"], 900.0)
 
         kid2, ret_res = kernel_step.run_phase(
             _conn(),
@@ -1819,6 +1819,172 @@ class ErrorVisibilityTests(unittest.TestCase):
                 artifact_http_session=_NotFoundRangeHttp(),
             )
             self.assertEqual(base64.b64decode(res_fb["artifacts"][0]["base64"]), big_bytes)
+
+    def test_mid_infer_websocket_drop_recovers_via_http_journal_without_duplicate_logs_and_detects_real_crash(self):
+        import io
+        import json
+        import re
+        import shutil
+        import sys
+        import urllib.parse
+        from pathlib import Path
+        from unittest import mock
+
+        class _LocalFilesHttp:
+            def __init__(self, kernel_state_fn):
+                self._kernel_state_fn = kernel_state_fn
+
+            def get(self, url, headers=None, timeout=None, stream=False):
+                parsed = urllib.parse.urlparse(url)
+                path = urllib.parse.unquote(parsed.path)
+                if "/api/kernels/" in path:
+                    st = self._kernel_state_fn()
+                    if st == "gone":
+                        return type("R", (), {"status_code": 404, "content": b"", "json": lambda self: {}, "close": lambda self: None})()
+                    body = json.dumps({"execution_state": st}).encode("utf-8")
+                    return type("R", (), {"status_code": 200, "content": body, "json": lambda self: {"execution_state": st}, "close": lambda self: None})()
+                idx = path.find("/files/")
+                if idx == -1:
+                    return type("R", (), {"status_code": 404, "content": b"", "close": lambda self: None})()
+                fs_path = Path("/" + path[idx + len("/files/") :])
+                if not fs_path.is_file():
+                    return type("R", (), {"status_code": 404, "content": b"", "close": lambda self: None})()
+                data = fs_path.read_bytes()
+                rng = (headers or {}).get("Range")
+                if rng and rng.startswith("bytes="):
+                    start = int(rng[6:].split("-", 1)[0])
+                    if start >= len(data):
+                        return type("R", (), {"status_code": 416, "content": b"", "close": lambda self: None})()
+                    return type("R", (), {"status_code": 206, "content": data[start:], "close": lambda self: None})()
+                return type("R", (), {"status_code": 200, "content": data, "close": lambda self: None})()
+
+        # 1. Remote infer script keeps running in background after WS drops mid-run -> recovers cleanly with live HUD & zero duplicate logs
+        created_dirs: list[str] = []
+        bg_threads: list[threading.Thread] = []
+        bg_done = threading.Event()
+        kernel_ns: dict = {
+            "_PANEL_STATE": {
+                "runner": "custom",
+                "model": "org/video",
+                "state": {},
+                "cache_dirs": None,
+                "drive_cache_dir": None,
+            }
+        }
+        custom_infer = (
+            "import time\n"
+            "print('step-0 before drop', flush=True)\n"
+            "emit_hud(step='0/2')\n"
+            "time.sleep(0.25)\n"
+            "print('step-1 after drop', flush=True)\n"
+            "emit_hud(step='2/2')\n"
+            "RESULT = {'text': 'video ok', 'value': {'frames': 89}}\n"
+        )
+
+        def dropping_handler(rt, call):
+            code = call["code"]
+            m = re.search(r"_exec_dir = '([^']+)'", code)
+            if m:
+                created_dirs.append(m.group(1))
+            hook = call.get("output_hook")
+            ws_alive = {"ok": True}
+            first_seen = threading.Event()
+
+            class _WsBridgeOut(io.StringIO):
+                def write(self, s):
+                    if ws_alive["ok"] and hook is not None and s:
+                        hook({"output_type": "stream", "name": "stdout", "text": s})
+                        if "0/2" in s:
+                            first_seen.set()
+                    return len(s)
+
+                def flush(self):
+                    pass
+
+            def _run_remote():
+                orig_out, orig_err = sys.stdout, sys.stderr
+                sys.stdout = _WsBridgeOut()
+                sys.stderr = _WsBridgeOut()
+                try:
+                    exec(compile(code, "<remote-ws-drop>", "exec"), kernel_ns)
+                finally:
+                    sys.stdout, sys.stderr = orig_out, orig_err
+                    bg_done.set()
+
+            t = threading.Thread(target=_run_remote, daemon=True)
+            bg_threads.append(t)
+            t.start()
+            first_seen.wait(timeout=3.0)
+            ws_alive["ok"] = False
+            raise RuntimeError("Connection was lost.")
+
+        logs: list[str] = []
+        huds: list[dict] = []
+        try:
+            with mock.patch.object(kernel_step, "_HTTP_RECOVERY_POLL_SECONDS", 0.05):
+                kid, res = kernel_step.run_phase(
+                    _conn(),
+                    phase="infer",
+                    runner="custom",
+                    kernel_id="kern-h3",
+                    selection={"repo": "org/video"},
+                    payload={"prompt": "dance"},
+                    custom_infer_code=custom_infer,
+                    cancel_event=threading.Event(),
+                    on_log=logs.append,
+                    on_hud=huds.append,
+                    runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                        u, t, kernel_id=kernel_id, handler=dropping_handler
+                    ),
+                    artifact_http_session=_LocalFilesHttp(lambda: "idle" if bg_done.is_set() else "busy"),
+                    locale="en",
+                )
+            for t in bg_threads:
+                t.join(timeout=3.0)
+            self.assertEqual(kid, "kern-h3")
+            self.assertTrue(res.get("done"))
+            self.assertEqual(logs.count("step-0 before drop"), 1, f"must not duplicate pre-drop logs: {logs}")
+            self.assertIn("step-1 after drop", logs)
+            self.assertTrue(any("tracking progress over HTTP" in l for l in logs), logs)
+            self.assertTrue(any("recovered cleanly over HTTP" in l for l in logs), logs)
+            self.assertTrue(any(h.get("step") == "2/2" for h in huds), huds)
+
+            # 2. If kernel actually crashes (idle with no done.json), surfaces kernel_crashed instead of kernel_transport_error
+            def crash_handler(rt, call):
+                m = re.search(r"_exec_dir = '([^']+)'", call["code"])
+                if m:
+                    edir = Path(m.group(1))
+                    edir.mkdir(parents=True, exist_ok=True)
+                    (edir / "started.flag").write_text("99999")
+                    created_dirs.append(str(edir))
+                hook = call.get("output_hook")
+                if hook:
+                    hook({"output_type": "stream", "name": "stdout", "text": "starting denoise\n"})
+                raise RuntimeError("Connection was lost.")
+
+            with mock.patch.object(kernel_step, "_HTTP_RECOVERY_POLL_SECONDS", 0.02), mock.patch.object(
+                kernel_step, "_HTTP_RECOVERY_KERNEL_CHECK_EVERY", 1
+            ):
+                with self.assertRaises(colab_backend.Problem) as crash_ctx:
+                    kernel_step.run_phase(
+                        _conn(),
+                        phase="infer",
+                        runner="custom",
+                        kernel_id="kern-oom",
+                        selection={"repo": "org/video"},
+                        payload={"prompt": "dance"},
+                        custom_infer_code="RESULT = {'text': 'never'}",
+                        cancel_event=threading.Event(),
+                        runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                            u, t, kernel_id=kernel_id, handler=crash_handler
+                        ),
+                        artifact_http_session=_LocalFilesHttp(lambda: "idle"),
+                        locale="en",
+                    )
+            self.assertEqual(crash_ctx.exception.code, "kernel_crashed")
+        finally:
+            for d in created_dirs:
+                shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

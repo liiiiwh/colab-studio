@@ -50,9 +50,11 @@ _HUD_PREFIX = "COLAB_HUD "
 _HEARTBEAT_PREFIX = "COLAB_HEARTBEAT"
 _PHASE_TIMEOUTS = {
     "load": 900.0,
-    "infer": 300.0,
+    "infer": 900.0,
     "return": 300.0,
 }
+_HTTP_RECOVERY_POLL_SECONDS = 2.0
+_HTTP_RECOVERY_KERNEL_CHECK_EVERY = 3
 
 
 _WS_CONNECT_WAIT_SECONDS = 30.0
@@ -141,12 +143,14 @@ class _StreamLogForwarder:
         self._extra_secrets = extra_secrets
         self._buffers: dict[str, str] = {}
         self._skipping_result: dict[str, bool] = {}
+        self.lines_seen: int = 0
 
     def _emit_line(self, stream_name: str, raw_line: str) -> None:
         if stream_name == "stdout" and (
             raw_line.startswith(_RESULT_LINE_PREFIXES) or raw_line.strip() == _HEARTBEAT_PREFIX
         ):
             return
+        self.lines_seen += 1
         if stream_name == "stdout" and raw_line.startswith(_HUD_PREFIX):
             if self._on_hud is not None:
                 raw_json = raw_line[len(_HUD_PREFIX) :].strip()
@@ -1846,6 +1850,448 @@ def _hydrate_remote_artifacts(
                 pass
 
 
+def _wrap_recoverable_phase_script(script: str, exec_dir: str) -> str:
+    """Wrap a load/infer script so stdout/stderr/HUD and completion status are mirrored to exec_dir.
+
+    Normal WebSocket streaming is completely untouched; if the WebSocket drops mid-run while the
+    Colab GPU kernel is still computing, the local host can tail events.log and collect done.json
+    over stateless HTTP without failing or re-running the GPU task.
+    """
+    return (
+        "def _panel_exec_recoverable():\n"
+        "    import json as _j, os as _os, sys as _sys, threading as _th, traceback as _tb, time as _tm\n"
+        f"    _exec_dir = {exec_dir!r}\n"
+        f"    _inner_script = {script!r}\n"
+        "    _os.makedirs(_exec_dir, exist_ok=True)\n"
+        "    try:\n"
+        "        with open(_os.path.join(_exec_dir, 'started.flag'), 'w', encoding='utf-8') as _sf:\n"
+        "            _sf.write(str(_os.getpid()))\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    # Best-effort cleanup of stale exec journals (>1h old)\n"
+        "    try:\n"
+        "        _now = _tm.time()\n"
+        "        for _en in _os.listdir('/tmp'):\n"
+        "            if _en.startswith('panel-exec-') and _os.path.join('/tmp', _en) != _exec_dir:\n"
+        "                _ep = _os.path.join('/tmp', _en)\n"
+        "                try:\n"
+        "                    if _now - _os.path.getmtime(_ep) > 3600:\n"
+        "                        import shutil as _sh\n"
+        "                        _sh.rmtree(_ep, ignore_errors=True)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    _events_path = _os.path.join(_exec_dir, 'events.log')\n"
+        "    _done_path = _os.path.join(_exec_dir, 'done.json')\n"
+        "    _lock = _th.Lock()\n"
+        "    _ef = open(_events_path, 'a', encoding='utf-8')\n"
+        "    _result_state = {'result': None, 'chunks': {}}\n"
+        "    _res_prefixes = ('COLAB_RESULT ', 'COLAB_RESULT_BEGIN ', 'COLAB_RESULT_CHUNK ', 'COLAB_RESULT_END ')\n"
+        "\n"
+        "    def _capture_line(_sname, _line):\n"
+        "        if _sname == 'stdout':\n"
+        "            if _line.strip() == 'COLAB_HEARTBEAT':\n"
+        "                return\n"
+        "            if _line.startswith('COLAB_RESULT '):\n"
+        "                try:\n"
+        "                    _result_state['result'] = _j.loads(_line[13:].strip())\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "                return\n"
+        "            if _line.startswith('COLAB_RESULT_BEGIN '):\n"
+        "                _p = _line.split()\n"
+        "                if len(_p) >= 3:\n"
+        "                    _result_state['chunks'][_p[1]] = {'total': int(_p[2]), 'parts': {}}\n"
+        "                return\n"
+        "            if _line.startswith('COLAB_RESULT_CHUNK '):\n"
+        "                _p = _line.split(' ', 3)\n"
+        "                if len(_p) == 4 and _p[1] in _result_state['chunks']:\n"
+        "                    _result_state['chunks'][_p[1]]['parts'][int(_p[2])] = _p[3]\n"
+        "                return\n"
+        "            if _line.startswith('COLAB_RESULT_END '):\n"
+        "                _p = _line.split()\n"
+        "                if len(_p) >= 2 and _p[1] in _result_state['chunks']:\n"
+        "                    _ent = _result_state['chunks'][_p[1]]\n"
+        "                    try:\n"
+        "                        _joined = ''.join(_ent['parts'][_i] for _i in range(_ent['total']))\n"
+        "                        _result_state['result'] = _j.loads(_joined)\n"
+        "                    except Exception:\n"
+        "                        pass\n"
+        "                return\n"
+        "            if _line.startswith(_res_prefixes):\n"
+        "                return\n"
+        "        try:\n"
+        "            _ef.write(_j.dumps({'s': _sname, 't': _line}, ensure_ascii=False) + '\\n')\n"
+        "            _ef.flush()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "\n"
+        "    class _PanelTee:\n"
+        "        def __init__(self, orig, sname):\n"
+        "            self._orig = orig\n"
+        "            self._sname = sname\n"
+        "            self._buf = ''\n"
+        "        def write(self, data):\n"
+        "            _ret = self._orig.write(data)\n"
+        "            if isinstance(data, str) and data:\n"
+        "                with _lock:\n"
+        "                    self._buf += data.replace('\\r\\n', '\\n')\n"
+        "                    while '\\n' in self._buf:\n"
+        "                        _ln, self._buf = self._buf.split('\\n', 1)\n"
+        "                        _capture_line(self._sname, _ln)\n"
+        "            return _ret\n"
+        "        def flush(self):\n"
+        "            return self._orig.flush()\n"
+        "        def flush_journal(self):\n"
+        "            with _lock:\n"
+        "                if self._buf:\n"
+        "                    _capture_line(self._sname, self._buf)\n"
+        "                    self._buf = ''\n"
+        "        def __getattr__(self, name):\n"
+        "            return getattr(self._orig, name)\n"
+        "\n"
+        "    def _write_done(_payload):\n"
+        "        _tmp = _done_path + '.tmp'\n"
+        "        try:\n"
+        "            with open(_tmp, 'w', encoding='utf-8') as _df:\n"
+        "                _j.dump(_payload, _df, ensure_ascii=False)\n"
+        "            _os.replace(_tmp, _done_path)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "\n"
+        "    _orig_out, _orig_err = _sys.stdout, _sys.stderr\n"
+        "    _tee_out = _PanelTee(_orig_out, 'stdout')\n"
+        "    _tee_err = _PanelTee(_orig_err, 'stderr')\n"
+        "    _sys.stdout, _sys.stderr = _tee_out, _tee_err\n"
+        "    try:\n"
+        "        exec(compile(_inner_script, '<panel-phase>', 'exec'), globals())\n"
+        "    except BaseException as _exc:\n"
+        "        _tee_out.flush_journal()\n"
+        "        _tee_err.flush_journal()\n"
+        "        _write_done({\n"
+        "            'ok': False,\n"
+        "            'ename': type(_exc).__name__,\n"
+        "            'evalue': str(_exc),\n"
+        "            'traceback': _tb.format_exception(type(_exc), _exc, _exc.__traceback__),\n"
+        "        })\n"
+        "        raise\n"
+        "    else:\n"
+        "        _tee_out.flush_journal()\n"
+        "        _tee_err.flush_journal()\n"
+        "        _write_done({'ok': True, 'result': _result_state['result']})\n"
+        "    finally:\n"
+        "        _sys.stdout, _sys.stderr = _orig_out, _orig_err\n"
+        "        try:\n"
+        "            _ef.close()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "\n"
+        "_panel_exec_recoverable()\n"
+        "del _panel_exec_recoverable\n"
+    )
+
+
+def _http_file_exists(
+    connection: dict,
+    remote_path: str,
+    *,
+    http_session=None,
+    timeout: tuple[float, float] = (6.0, 10.0),
+) -> bool | None:
+    base = str(connection.get("url") or "").rstrip("/")
+    token = str(connection.get("token") or "")
+    if not base or not token:
+        return None
+    rel_path = remote_path.lstrip("/")
+    url = f"{base}/files/{urllib.parse.quote(rel_path, safe='/')}"
+    headers = {"X-Colab-Runtime-Proxy-Token": token}
+    own_session = http_session is None
+    sess = requests.Session() if own_session else http_session
+    try:
+        resp = sess.get(url, headers=headers, timeout=timeout)
+        status = int(getattr(resp, "status_code", 0) or 0)
+        try:
+            resp.close()
+        except Exception:
+            pass
+        if status == 200:
+            return True
+        if status == 404:
+            return False
+        return None
+    except requests.RequestException:
+        return None
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
+def _recover_detached_phase_via_http(
+    connection: dict,
+    *,
+    kernel_id: str | None,
+    exec_dir: str,
+    phase: str,
+    forwarder: _StreamLogForwarder,
+    deadline: float,
+    cancel_event=None,
+    on_log=None,
+    extra_secrets: tuple[str, ...] = (),
+    locale: str = "en",
+    http_session=None,
+    allow_http_interrupt: bool = True,
+    poll_interval: float = _HTTP_RECOVERY_POLL_SECONDS,
+    kernel_check_every: int = _HTTP_RECOVERY_KERNEL_CHECK_EVERY,
+) -> dict:
+    """Track a running load/infer cell over stateless HTTP after its WebSocket dropped."""
+    base = str(connection.get("url") or "").rstrip("/")
+    token = str(connection.get("token") or "")
+    if not base or not token:
+        raise _ArtifactHttpUnavailable("Missing Colab runtime URL or token for HTTP recovery.")
+
+    rel_dir = exec_dir.lstrip("/")
+    events_url = f"{base}/files/{urllib.parse.quote(f'{rel_dir}/events.log', safe='/')}"
+    done_url = f"{base}/files/{urllib.parse.quote(f'{rel_dir}/done.json', safe='/')}"
+    kernel_url = f"{base}/api/kernels/{urllib.parse.quote(str(kernel_id), safe='')}" if kernel_id else None
+    headers = {"X-Colab-Runtime-Proxy-Token": token}
+
+    own_session = http_session is None
+    sess = requests.Session() if own_session else http_session
+    skip_lines = forwarder.lines_seen
+    seen_event_lines = 0
+    byte_offset = 0
+    partial_bytes = b""
+    idle_strikes = 0
+    tick = 0
+
+    def _read_resp_bytes(resp) -> bytes:
+        raw = getattr(resp, "content", None)
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
+        if hasattr(resp, "iter_content"):
+            return b"".join(c for c in resp.iter_content(chunk_size=65536) if c)
+        return b""
+
+    def _tail_events() -> None:
+        nonlocal byte_offset, partial_bytes, seen_event_lines
+        req_headers = dict(headers)
+        if byte_offset > 0:
+            req_headers["Range"] = f"bytes={byte_offset}-"
+        try:
+            resp = sess.get(events_url, headers=req_headers, timeout=(8.0, 15.0))
+        except requests.RequestException:
+            return
+        try:
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status in (404, 416):
+                return
+            if status not in (200, 206):
+                return
+            data = _read_resp_bytes(resp)
+            if status == 200:
+                if len(data) <= byte_offset:
+                    return
+                chunk = data[byte_offset:]
+                byte_offset = len(data)
+            else:
+                if not data:
+                    return
+                chunk = data
+                byte_offset += len(data)
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        buf = partial_bytes + chunk
+        lines = buf.split(b"\n")
+        partial_bytes = lines[-1]
+        for raw_ln in lines[:-1]:
+            if not raw_ln:
+                continue
+            try:
+                rec = json.loads(raw_ln.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            seen_event_lines += 1
+            if seen_event_lines <= skip_lines:
+                continue
+            sname = rec.get("s") if rec.get("s") in ("stdout", "stderr") else "stdout"
+            txt = rec.get("t")
+            if isinstance(txt, str):
+                forwarder.feed({"output_type": "stream", "name": sname, "text": txt + "\n"})
+
+    def _check_done() -> dict | None:
+        try:
+            resp = sess.get(done_url, headers=headers, timeout=(8.0, 15.0))
+        except requests.RequestException:
+            return None
+        try:
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 404:
+                return None
+            if status == 403:
+                raise _ArtifactHttpUnavailable("HTTP 403 accessing done.json")
+            if status != 200:
+                return None
+            raw = _read_resp_bytes(resp)
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def _check_kernel_state() -> str:
+        if not kernel_url:
+            return "unknown"
+        try:
+            resp = sess.get(kernel_url, headers=headers, timeout=(6.0, 10.0))
+        except requests.RequestException:
+            return "unknown"
+        try:
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 404:
+                return "gone"
+            if status != 200:
+                return "unknown"
+            payload = resp.json() if hasattr(resp, "json") else json.loads(_read_resp_bytes(resp).decode("utf-8"))
+            if isinstance(payload, dict):
+                return str(payload.get("execution_state") or "unknown").lower()
+            return "unknown"
+        except Exception:
+            return "unknown"
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    try:
+        while True:
+            if _is_cancelled(cancel_event):
+                interrupt_kernel(
+                    connection,
+                    kernel_id,
+                    allow_http=allow_http_interrupt,
+                    timeout=8.0,
+                    extra_secrets=extra_secrets,
+                )
+                raise Cancelled()
+
+            _tail_events()
+            done = _check_done()
+            if done is not None:
+                _tail_events()
+                forwarder.flush()
+                if done.get("ok"):
+                    res = done.get("result")
+                    if not isinstance(res, dict):
+                        raise colab_backend.Problem(
+                            502,
+                            f"Colab {phase} 阶段未返回 COLAB_RESULT 结果。",
+                            code="missing_kernel_result",
+                            detail="Detached HTTP recovery completed without COLAB_RESULT JSON.",
+                        )
+                    if callable(on_log):
+                        on_log(
+                            _loc(
+                                locale,
+                                f"Colab {phase} completed and recovered cleanly over HTTP.",
+                                f"Colab {phase} 阶段已通过 HTTP 接续完成并成功取回结果。",
+                            )
+                        )
+                    return res
+                raise _extract_error_problem(
+                    {
+                        "ename": done.get("ename") or "RuntimeError",
+                        "evalue": done.get("evalue") or "",
+                        "traceback": done.get("traceback") if isinstance(done.get("traceback"), list) else [],
+                    },
+                    phase,
+                    extra_secrets=extra_secrets,
+                )
+
+            if tick == 0 or (tick % max(1, int(kernel_check_every)) == 0):
+                kstate = _check_kernel_state()
+                if kstate == "gone":
+                    _tail_events()
+                    forwarder.flush()
+                    raise colab_backend.Problem(
+                        502,
+                        _loc(
+                            locale,
+                            f"Colab {phase} kernel terminated unexpectedly (likely host RAM or VRAM OOM).",
+                            f"Colab {phase} 内核异常终止（可能因主机内存或显存不足 OOM 导致）。",
+                        ),
+                        code="kernel_crashed",
+                        detail="Jupyter kernel vanished while recovering from mid-run WebSocket drop.",
+                    )
+                if kstate == "idle":
+                    # Re-check done.json immediately in case the cell finished just before the kernel check.
+                    done_recheck = _check_done()
+                    if done_recheck is not None:
+                        continue
+                    idle_strikes += 1
+                    if idle_strikes >= 2:
+                        _tail_events()
+                        forwarder.flush()
+                        raise colab_backend.Problem(
+                            502,
+                            _loc(
+                                locale,
+                                f"Colab {phase} kernel crashed or restarted mid-run (likely host RAM or VRAM OOM).",
+                                f"Colab {phase} 内核在执行中途崩溃重启（可能因主机内存或显存不足 OOM 导致）。",
+                            ),
+                            code="kernel_crashed",
+                            detail="Kernel returned to idle without writing completion marker after WebSocket drop.",
+                        )
+                elif kstate in ("busy", "starting"):
+                    idle_strikes = 0
+
+            if time.monotonic() >= deadline:
+                interrupt_kernel(
+                    connection,
+                    kernel_id,
+                    allow_http=allow_http_interrupt,
+                    timeout=8.0,
+                    extra_secrets=extra_secrets,
+                )
+                raise colab_backend.Problem(
+                    504,
+                    f"Colab {phase} 阶段执行超时。",
+                    code="phase_timeout",
+                    detail="Timed out waiting for remote GPU task to complete over HTTP after WebSocket drop.",
+                )
+
+            tick += 1
+            sleep_for = min(float(poll_interval), max(0.05, deadline - time.monotonic()))
+            if _sleep_cancelable(sleep_for, cancel_event):
+                interrupt_kernel(
+                    connection,
+                    kernel_id,
+                    allow_http=allow_http_interrupt,
+                    timeout=8.0,
+                    extra_secrets=extra_secrets,
+                )
+                raise Cancelled()
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
 def run_phase(
     connection,
     *,
@@ -1878,11 +2324,11 @@ def run_phase(
         raise Cancelled()
     effective_timeout = _PHASE_TIMEOUTS[phase] if timeout is None else timeout
     payload_dict = payload if isinstance(payload, dict) else {}
-    use_http_artifacts = (
-        phase == "return"
-        and bool(connection.get("url") and connection.get("token"))
-        and (runtime_factory is _REAL_COLAB_RUNTIME or artifact_http_session is not None)
+    has_http_proxy = bool(connection.get("url") and connection.get("token")) and (
+        runtime_factory is _REAL_COLAB_RUNTIME or artifact_http_session is not None
     )
+    use_http_artifacts = phase == "return" and has_http_proxy
+    use_http_recovery = phase in ("load", "infer") and has_http_proxy
     effective_save_outputs = (
         bool(use_drive_cache) if save_outputs_to_drive is None else bool(save_outputs_to_drive)
     )
@@ -1939,9 +2385,13 @@ def run_phase(
             locale=locale,
         )
     max_connect_attempts = 3
+    phase_deadline = time.monotonic() + float(effective_timeout)
+    detached_recovery: dict | None = None
     for attempt in range(max_connect_attempts):
         forwarder = _StreamLogForwarder(on_log, extra_secrets, on_hud=on_hud)
         received_any_output = False
+        exec_dir = f"/tmp/panel-exec-{uuid4().hex[:12]}" if use_http_recovery else None
+        run_script = _wrap_recoverable_phase_script(script, exec_dir) if exec_dir else script
 
         def _feed_output(item):
             nonlocal received_any_output
@@ -2009,7 +2459,7 @@ def run_phase(
                         code="drive_auth_inject_failed",
                         extra_secrets=extra_secrets,
                     )
-                outputs = rt.execute_code(script, output_hook=_feed_output, timeout=effective_timeout)
+                outputs = rt.execute_code(run_script, output_hook=_feed_output, timeout=effective_timeout)
             except Cancelled:
                 raise
             except colab_backend.Problem:
@@ -2036,16 +2486,32 @@ def run_phase(
                 forwarder.flush()
                 if _is_cancelled(cancel_event):
                     raise Cancelled() from exc
+                active_kid = getattr(rt, "kernel_id", None) or kernel_id
+                is_ws_drop = _is_retryable_ws_connect_error(exc)
+                # If load/infer already started on the GPU kernel and WebSocket dropped,
+                # switch cleanly to stateless HTTP recovery instead of failing or duplicating work!
+                if is_ws_drop and exec_dir:
+                    started_remotely = received_any_output or bool(
+                        _http_file_exists(
+                            connection,
+                            f"{exec_dir}/started.flag",
+                            http_session=artifact_http_session,
+                        )
+                    )
+                    if started_remotely:
+                        detached_recovery = {
+                            "kernel_id": active_kid,
+                            "exec_dir": exec_dir,
+                            "forwarder": forwarder,
+                            "exc": exc,
+                        }
+                        break
                 can_retry_phase = (not received_any_output) or (phase == "return")
-                if (
-                    can_retry_phase
-                    and attempt + 1 < max_connect_attempts
-                    and _is_retryable_ws_connect_error(exc)
-                ):
+                if can_retry_phase and attempt + 1 < max_connect_attempts and is_ws_drop:
                     if phase == "return" and received_any_output:
                         interrupt_kernel(
                             connection,
-                            getattr(rt, "kernel_id", None) or kernel_id,
+                            active_kid,
                             rt=rt,
                             allow_http=(runtime_factory is ColabRuntime),
                             timeout=6.0,
@@ -2076,6 +2542,40 @@ def run_phase(
             result = _parse_colab_result(outputs, phase, extra_secrets)
             final_kernel_id = rt.kernel_id
             break
+
+    if detached_recovery is not None:
+        final_kernel_id = detached_recovery["kernel_id"]
+        drop_exc = detached_recovery["exc"]
+        if callable(on_log):
+            on_log(
+                _loc(
+                    locale,
+                    f"Colab {phase} WebSocket dropped mid-run ({type(drop_exc).__name__}); remote GPU task is still running — tracking progress over HTTP…",
+                    f"Colab {phase} 阶段 WebSocket 中途断开（{type(drop_exc).__name__}），远端 GPU 任务仍在执行，已自动切换为 HTTP 接续追踪…",
+                )
+            )
+        try:
+            result = _recover_detached_phase_via_http(
+                connection,
+                kernel_id=final_kernel_id,
+                exec_dir=detached_recovery["exec_dir"],
+                phase=phase,
+                forwarder=detached_recovery["forwarder"],
+                deadline=phase_deadline,
+                cancel_event=cancel_event,
+                on_log=on_log,
+                extra_secrets=extra_secrets,
+                locale=locale,
+                http_session=artifact_http_session,
+                allow_http_interrupt=(runtime_factory is ColabRuntime),
+            )
+        except _ArtifactHttpUnavailable:
+            raise colab_backend.Problem(
+                502,
+                f"Colab {phase} 远端通信失败：{type(drop_exc).__name__}",
+                code="kernel_transport_error",
+                detail=_redact(str(drop_exc), extra_secrets),
+            ) from drop_exc
 
     # Close kernel WebSocket cleanly before running parallel HTTP /files/ downloads.
     if phase == "return" and use_http_artifacts:

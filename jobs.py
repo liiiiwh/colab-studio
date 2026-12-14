@@ -1719,7 +1719,11 @@ class Jobs:
                 warm_task = None
 
             def _is_kernel_crash_error(exc):
-                if not isinstance(exc, Problem) or exc.code != "kernel_transport_error":
+                if not isinstance(exc, Problem):
+                    return False
+                if exc.code == "kernel_crashed":
+                    return True
+                if exc.code != "kernel_transport_error":
                     return False
                 blob = f"{exc} {exc.detail or ''}".lower()
                 return any(
