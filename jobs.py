@@ -825,12 +825,17 @@ class Jobs:
         used = set()
         saved = []
         for idx, item in enumerate(raw_artifacts):
-            if not isinstance(item, dict) or not isinstance(item.get("base64"), str):
+            if not isinstance(item, dict):
                 continue
-            try:
-                raw_bytes = base64.b64decode(item["base64"], validate=True)
-            except ValueError as exc:
-                raise Problem(502, f"产物 #{idx + 1} Base64 解码失败。", detail=str(exc)) from exc
+            if isinstance(item.get("bytes"), (bytes, bytearray)):
+                raw_bytes = bytes(item["bytes"])
+            elif isinstance(item.get("base64"), str):
+                try:
+                    raw_bytes = base64.b64decode(item["base64"], validate=True)
+                except ValueError as exc:
+                    raise Problem(502, f"产物 #{idx + 1} Base64 解码失败。", detail=str(exc)) from exc
+            else:
+                continue
             if len(raw_bytes) > MAX_ARTIFACT_BYTES:
                 raise Problem(502, f"产物 #{idx + 1} 超过 {MAX_ARTIFACT_BYTES // (1024 * 1024)} MiB 限制。")
             mime = str(item.get("mime") or "application/octet-stream")

@@ -1583,6 +1583,103 @@ class ErrorVisibilityTests(unittest.TestCase):
         self.assertIn("['pipe', 'vram']", res["stdout"])
         self.assertIn("['runner', 'state']", res["stdout"])
 
+    def test_return_phase_downloads_large_artifacts_via_http_files_with_inline_small_and_404_fallback(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big_path = Path(tmp) / "clip.mp4"
+            small_path = Path(tmp) / "meta.json"
+            big_bytes = b"MP4DATA" * 4000  # 28 KiB (> 16 KiB threshold)
+            small_bytes = b'{"ok":true}'  # 11 B (<= 16 KiB -> stays inline)
+            big_path.write_bytes(big_bytes)
+            small_path.write_bytes(small_bytes)
+
+            # 1. Direct HTTP /files/ streaming succeeds (with retry after one transient 503)
+            kernel_ns = {
+                "_PANEL_STATE": {"runner": "custom"},
+                "_PANEL_OUTPUT": {
+                    "text": "done",
+                    "value": {"ok": True},
+                    "tokens": None,
+                    "artifacts": [
+                        {"path": str(big_path), "name": "clip.mp4", "mime": "video/mp4", "kind": "video"},
+                        {"path": str(small_path), "name": "meta.json", "mime": "application/json", "kind": "file"},
+                    ],
+                },
+            }
+            seen_urls = []
+            attempts = {"n": 0}
+
+            class _FakeResp:
+                def __init__(self, status_code, body=b"", headers=None):
+                    self.status_code = status_code
+                    self._body = body
+                    self.headers = headers or {}
+
+                def iter_content(self, chunk_size=262144):
+                    for i in range(0, len(self._body), chunk_size):
+                        yield self._body[i : i + chunk_size]
+
+                def close(self):
+                    pass
+
+            class _FlakyHttp:
+                def get(self, url, headers=None, timeout=None, stream=True):
+                    seen_urls.append((url, dict(headers or {})))
+                    attempts["n"] += 1
+                    if attempts["n"] == 1:
+                        return _FakeResp(503)
+                    return _FakeResp(200, big_bytes, headers={"Content-Length": str(len(big_bytes))})
+
+            logs: list[str] = []
+            _, res = kernel_step.run_phase(
+                _conn(),
+                phase="return",
+                runner="custom",
+                kernel_id="kern-http",
+                selection={"repo": "org/m"},
+                payload={},
+                cancel_event=threading.Event(),
+                on_log=logs.append,
+                runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                    u, t, kernel_id=kernel_id, handler=_exec_in_namespace(kernel_ns)
+                ),
+                artifact_http_session=_FlakyHttp(),
+            )
+            self.assertEqual(len(seen_urls), 2, "must retry once on transient 503 and skip HTTP for small inline file")
+            self.assertIn("/files/", seen_urls[0][0])
+            self.assertEqual(seen_urls[0][1]["X-Colab-Runtime-Proxy-Token"], _conn()["token"])
+            arts_by_name = {a["name"]: a for a in res["artifacts"]}
+            self.assertEqual(arts_by_name["clip.mp4"]["bytes"], big_bytes)
+            self.assertNotIn("base64", arts_by_name["clip.mp4"])
+            self.assertEqual(base64.b64decode(arts_by_name["meta.json"]["base64"]), small_bytes)
+            self.assertTrue(any("[http-files] Downloaded clip.mp4" in line for line in logs), logs)
+
+            # 2. If /files/ returns 404, seamlessly falls back to inline WebSocket base64 without failing
+            class _NotFoundHttp:
+                def get(self, url, headers=None, timeout=None, stream=True):
+                    return _FakeResp(404)
+
+            fb_logs: list[str] = []
+            _, res_fb = kernel_step.run_phase(
+                _conn(),
+                phase="return",
+                runner="custom",
+                kernel_id="kern-http",
+                selection={"repo": "org/m"},
+                payload={},
+                cancel_event=threading.Event(),
+                on_log=fb_logs.append,
+                runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                    u, t, kernel_id=kernel_id, handler=_exec_in_namespace(kernel_ns)
+                ),
+                artifact_http_session=_NotFoundHttp(),
+            )
+            fb_by_name = {a["name"]: a for a in res_fb["artifacts"]}
+            self.assertEqual(base64.b64decode(fb_by_name["clip.mp4"]["base64"]), big_bytes)
+            self.assertTrue(any("falling back to inline" in line for line in fb_logs), fb_logs)
+
 
 if __name__ == "__main__":
     unittest.main()

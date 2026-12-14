@@ -9,10 +9,12 @@ import json
 import logging
 import mimetypes
 import posixpath
+from pathlib import PurePosixPath
 import re
 import textwrap
 import threading
 import time
+import urllib.parse
 from uuid import uuid4
 
 import requests
@@ -22,6 +24,9 @@ import colab_backend
 import runners
 
 logger = logging.getLogger(__name__)
+_REAL_COLAB_RUNTIME = ColabRuntime
+_DEFAULT_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+_HTTP_ARTIFACT_CHUNK_BYTES = 256 * 1024
 
 _RESULT_PREFIX = "COLAB_RESULT "
 _RESULT_BEGIN_PREFIX = "COLAB_RESULT_BEGIN "
@@ -1299,6 +1304,190 @@ def _sleep_cancelable(seconds: float, cancel_event) -> bool:
     return _is_cancelled(cancel_event)
 
 
+class _ArtifactHttpUnavailable(Exception):
+    """Raised when Colab Jupyter /files/ endpoint returns 403/404 so caller falls back to inline WebSocket."""
+
+
+def _download_remote_artifact(
+    connection: dict,
+    remote_path: str,
+    *,
+    max_bytes: int = _DEFAULT_MAX_ARTIFACT_BYTES,
+    cancel_event=None,
+    extra_secrets: tuple[str, ...] = (),
+    timeout: float = 60.0,
+    http_session=None,
+) -> bytes:
+    if not isinstance(remote_path, str) or not remote_path.startswith("/"):
+        raise _ArtifactHttpUnavailable(f"Unsupported remote artifact path: {remote_path!r}")
+    parts = PurePosixPath(remote_path).parts
+    if ".." in parts:
+        raise _ArtifactHttpUnavailable(f"Unsafe remote artifact path: {remote_path!r}")
+    base = str(connection.get("url") or "").rstrip("/")
+    token = str(connection.get("token") or "")
+    if not base or not token:
+        raise _ArtifactHttpUnavailable("Missing Colab runtime URL or token.")
+
+    rel_path = remote_path.lstrip("/")
+    url = f"{base}/files/{urllib.parse.quote(rel_path, safe='/')}"
+    headers = {"X-Colab-Runtime-Proxy-Token": token}
+    own_session = http_session is None
+    sess = requests.Session() if own_session else http_session
+    last_exc: Exception | None = None
+    try:
+        for attempt in range(3):
+            if _is_cancelled(cancel_event):
+                raise Cancelled()
+            try:
+                resp = sess.get(url, headers=headers, timeout=(10, timeout), stream=True)
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt < 2 and not _sleep_cancelable(1.0 * (attempt + 1), cancel_event):
+                    continue
+                raise colab_backend.Problem(
+                    502,
+                    f"直连下载 Colab 产物失败：{type(exc).__name__}",
+                    code="artifact_download_failed",
+                    detail=_redact(str(exc), extra_secrets),
+                ) from exc
+            try:
+                status = int(getattr(resp, "status_code", 0) or 0)
+                if status in (403, 404):
+                    raise _ArtifactHttpUnavailable(f"HTTP {status} for {remote_path}")
+                if status in (429, 502, 503, 504) and attempt < 2:
+                    last_exc = RuntimeError(f"HTTP {status}")
+                    if not _sleep_cancelable(1.0 * (attempt + 1), cancel_event):
+                        continue
+                if status != 200:
+                    raise colab_backend.Problem(
+                        502,
+                        f"直连下载 Colab 产物失败（HTTP {status}）。",
+                        code="artifact_download_failed",
+                        detail=_redact(f"GET {url} -> HTTP {status}", extra_secrets),
+                    )
+                cl_hdr = (getattr(resp, "headers", None) or {}).get("Content-Length")
+                if cl_hdr is not None:
+                    try:
+                        if int(cl_hdr) > max_bytes:
+                            raise colab_backend.Problem(
+                                502,
+                                f"产物大小超过 {max_bytes // (1024 * 1024)} MiB 限制。",
+                                code="artifact_too_large",
+                            )
+                    except ValueError:
+                        pass
+                buf = bytearray()
+                for chunk in resp.iter_content(chunk_size=_HTTP_ARTIFACT_CHUNK_BYTES):
+                    if _is_cancelled(cancel_event):
+                        raise Cancelled()
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise colab_backend.Problem(
+                            502,
+                            f"产物大小超过 {max_bytes // (1024 * 1024)} MiB 限制。",
+                            code="artifact_too_large",
+                        )
+                return bytes(buf)
+            except (_ArtifactHttpUnavailable, Cancelled, colab_backend.Problem):
+                raise
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt < 2 and not _sleep_cancelable(1.0 * (attempt + 1), cancel_event):
+                    continue
+                raise colab_backend.Problem(
+                    502,
+                    f"直连下载 Colab 产物流中断：{type(exc).__name__}",
+                    code="artifact_download_failed",
+                    detail=_redact(str(exc), extra_secrets),
+                ) from exc
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+    raise colab_backend.Problem(
+        502,
+        "直连下载 Colab 产物失败。",
+        code="artifact_download_failed",
+        detail=_redact(str(last_exc or ""), extra_secrets),
+    )
+
+
+def _hydrate_remote_artifacts(
+    connection: dict,
+    result: dict,
+    *,
+    max_bytes: int = _DEFAULT_MAX_ARTIFACT_BYTES,
+    cancel_event=None,
+    on_log=None,
+    extra_secrets: tuple[str, ...] = (),
+    locale: str = "en",
+    http_session=None,
+) -> dict:
+    artifacts = result.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        return result
+    needs_http = any(
+        isinstance(a, dict) and isinstance(a.get("remote_path"), str) and not a.get("bytes") and not a.get("base64")
+        for a in artifacts
+    )
+    if not needs_http:
+        return result
+
+    own_session = http_session is None
+    sess = requests.Session() if own_session else http_session
+    try:
+        hydrated = []
+        for item in artifacts:
+            if not isinstance(item, dict):
+                continue
+            rpath = item.get("remote_path")
+            if isinstance(rpath, str) and not item.get("bytes") and not item.get("base64"):
+                t0 = time.monotonic()
+                raw = _download_remote_artifact(
+                    connection,
+                    rpath,
+                    max_bytes=max_bytes,
+                    cancel_event=cancel_event,
+                    extra_secrets=extra_secrets,
+                    http_session=sess,
+                )
+                dt = max(0.01, time.monotonic() - t0)
+                if callable(on_log):
+                    name = item.get("name") or posixpath.basename(rpath)
+                    mb = len(raw) / (1024 * 1024)
+                    speed = mb / dt
+                    on_log(
+                        _loc(
+                            locale,
+                            f"[http-files] Downloaded {name} ({mb:.2f} MB in {dt:.1f}s, {speed:.1f} MB/s)",
+                            f"[http-files] 已直连下载 {name}（{mb:.2f} MB · {dt:.1f}s · {speed:.1f} MB/s）",
+                        )
+                    )
+                entry = {k: v for k, v in item.items() if k != "remote_path"}
+                entry["bytes"] = raw
+                hydrated.append(entry)
+            else:
+                hydrated.append(item)
+        out = dict(result)
+        out["artifacts"] = hydrated
+        return out
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
 def run_phase(
     connection,
     *,
@@ -1322,6 +1511,7 @@ def run_phase(
     runtime_factory=None,
     timeout=None,
     locale="en",
+    artifact_http_session=None,
 ) -> tuple[str | None, dict]:
     runtime_factory = ColabRuntime if runtime_factory is None else runtime_factory
     if phase not in _PHASE_TIMEOUTS:
@@ -1330,6 +1520,14 @@ def run_phase(
         raise Cancelled()
     effective_timeout = _PHASE_TIMEOUTS[phase] if timeout is None else timeout
     payload_dict = payload if isinstance(payload, dict) else {}
+    use_http_artifacts = (
+        phase == "return"
+        and bool(connection.get("url") and connection.get("token"))
+        and (runtime_factory is _REAL_COLAB_RUNTIME or artifact_http_session is not None)
+    )
+    effective_save_outputs = (
+        bool(use_drive_cache) if save_outputs_to_drive is None else bool(save_outputs_to_drive)
+    )
 
     try:
         if phase == "load":
@@ -1348,13 +1546,11 @@ def run_phase(
         elif phase == "infer":
             script = _prepare_infer_script(runner, payload_dict, custom_infer_code)
         else:
-            effective_save_outputs = (
-                bool(use_drive_cache) if save_outputs_to_drive is None else bool(save_outputs_to_drive)
-            )
             script = runners.build_return_script(
                 locale=locale,
                 save_outputs_to_drive=effective_save_outputs,
                 drive_cache_dir=drive_cache_dir,
+                inline_artifacts=not use_http_artifacts,
             )
     except ValueError as exc:
         raise colab_backend.Problem(400, str(exc), code="invalid_phase_input") from exc
@@ -1520,7 +1716,48 @@ def run_phase(
                 raise Cancelled()
             _raise_if_remote_error(outputs, phase, extra_secrets=extra_secrets)
             result = _parse_colab_result(outputs, phase, extra_secrets)
-            return rt.kernel_id, result
+            final_kernel_id = rt.kernel_id
+            if phase == "return" and use_http_artifacts:
+                try:
+                    result = _hydrate_remote_artifacts(
+                        connection,
+                        result,
+                        max_bytes=_DEFAULT_MAX_ARTIFACT_BYTES,
+                        cancel_event=cancel_event,
+                        on_log=on_log,
+                        extra_secrets=extra_secrets,
+                        locale=locale,
+                        http_session=artifact_http_session,
+                    )
+                except _ArtifactHttpUnavailable:
+                    if callable(on_log):
+                        on_log(
+                            _loc(
+                                locale,
+                                "[http-files] Direct HTTP file download unavailable; falling back to inline kernel return…",
+                                "[http-files] 直连 HTTP 文件下载不可用，自动回退为内核内联回传…",
+                            )
+                        )
+                    fallback_script = runners.build_return_script(
+                        locale=locale,
+                        save_outputs_to_drive=effective_save_outputs,
+                        drive_cache_dir=drive_cache_dir,
+                        inline_artifacts=True,
+                    )
+                    with _managed_runtime(
+                        connection,
+                        kernel_id=final_kernel_id,
+                        runtime_factory=runtime_factory,
+                        cancel_event=cancel_event,
+                        extra_secrets=extra_secrets,
+                    ) as (fb_rt, _fb_stop):
+                        fb_outputs = fb_rt.execute_code(fallback_script, timeout=effective_timeout)
+                        if _is_cancelled(cancel_event):
+                            raise Cancelled()
+                        _raise_if_remote_error(fb_outputs, phase, extra_secrets=extra_secrets)
+                        result = _parse_colab_result(fb_outputs, phase, extra_secrets)
+                        final_kernel_id = fb_rt.kernel_id
+            return final_kernel_id, result
 
 
 def probe_kernel(

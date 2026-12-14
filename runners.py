@@ -3100,6 +3100,8 @@ def build_return_script(
     locale: str = "en",
     save_outputs_to_drive: bool | None = None,
     drive_cache_dir: str = DEFAULT_DRIVE_CACHE_DIR,
+    inline_artifacts: bool = True,
+    inline_threshold_bytes: int = 16384,
 ) -> str:
     """Build a self-contained remote script to serialize _PANEL_OUTPUT and artifacts."""
     if isinstance(max_json_bytes, bool) or not isinstance(max_json_bytes, int) or max_json_bytes <= 0:
@@ -3113,6 +3115,8 @@ def build_return_script(
     _save_outputs_flag = None if save_outputs_to_drive is None else bool(save_outputs_to_drive)
     _drive_display_root_fallback = validate_drive_cache_dir(drive_cache_dir) if drive_cache_dir else DEFAULT_DRIVE_CACHE_DIR
     _drive_segments_fallback = drive_folder_segments(_drive_display_root_fallback)
+    _inline_artifacts = bool(inline_artifacts)
+    _inline_threshold = max(0, int(inline_threshold_bytes))
 
     return f"""\
 def _panel_run_return():
@@ -3187,6 +3191,8 @@ def _panel_run_return():
             raise ValueError(f"Result text exceeds {{max_json_bytes}} byte limit.")
 
         tokens = out.get("tokens")
+        _inline_artifacts = {_inline_artifacts!r}
+        _inline_threshold = {_inline_threshold!r}
         encoded_artifacts = []
         for item in out.get("artifacts") or []:
             if not isinstance(item, dict) or not item.get("path"):
@@ -3200,20 +3206,31 @@ def _panel_run_return():
                 raise ValueError(
                     f"Artifact {{name!r}} ({{file_size}} bytes) exceeds {{max_artifact_bytes}} byte limit."
                 )
-            with open(art_path, "rb") as rf:
-                data = rf.read(max_artifact_bytes + 1)
-            if len(data) > max_artifact_bytes:
-                raise ValueError(f"Artifact {{name!r}} exceeds {{max_artifact_bytes}} byte limit.")
             mime = item.get("mime") or mimetypes.guess_type(name)[0] or "application/octet-stream"
             kind = item.get("kind") or _guess_kind(mime)
-            encoded_artifacts.append(
-                {{
-                    "name": name,
-                    "mime": mime,
-                    "kind": kind,
-                    "base64": base64.b64encode(data).decode("ascii"),
-                }}
-            )
+            if _inline_artifacts or file_size <= _inline_threshold:
+                with open(art_path, "rb") as rf:
+                    data = rf.read(max_artifact_bytes + 1)
+                if len(data) > max_artifact_bytes:
+                    raise ValueError(f"Artifact {{name!r}} exceeds {{max_artifact_bytes}} byte limit.")
+                encoded_artifacts.append(
+                    {{
+                        "name": name,
+                        "mime": mime,
+                        "kind": kind,
+                        "base64": base64.b64encode(data).decode("ascii"),
+                    }}
+                )
+            else:
+                encoded_artifacts.append(
+                    {{
+                        "name": name,
+                        "mime": mime,
+                        "kind": kind,
+                        "remote_path": os.path.realpath(art_path),
+                        "size": file_size,
+                    }}
+                )
 
         payload_result = {{
             "text": text,
