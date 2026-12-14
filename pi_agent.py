@@ -215,11 +215,17 @@ _MAX_ACTIVITY_EVENTS = 80
 _MAX_PARTIAL_CHARS = 8000
 
 
-def _run_embedded_bridge(payload: dict, timeout: float | None = _CONTROL_TIMEOUT, *, on_event=None) -> dict:
+def _run_embedded_bridge(
+    payload: dict,
+    timeout: float | None = _CONTROL_TIMEOUT,
+    *,
+    on_event=None,
+    control_hook=None,
+) -> dict:
     node_bin, env = find_node_binary()
     stdin_data = json.dumps(payload, ensure_ascii=False)
     wait_timeout = None if (timeout is None or float(timeout) <= 0) else float(timeout)
-    if on_event is None:
+    if on_event is None and control_hook is None:
         try:
             proc = subprocess.run(
                 [node_bin, str(BRIDGE_PATH)],
@@ -269,7 +275,7 @@ def _run_embedded_bridge(payload: dict, timeout: float | None = _CONTROL_TIMEOUT
                                 ev = json.loads(line[len(_PI_EVENT_PREFIX) :])
                             except ValueError:
                                 continue
-                            if isinstance(ev, dict):
+                            if isinstance(ev, dict) and on_event is not None:
                                 try:
                                     on_event(ev)
                                 except Exception:
@@ -287,29 +293,70 @@ def _run_embedded_bridge(payload: dict, timeout: float | None = _CONTROL_TIMEOUT
                 t_err.start()
                 t_out.start()
 
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.write(stdin_data)
-                        proc.stdin.close()
-                except OSError:
-                    pass
+                stdin_lock = threading.Lock()
+                stdin_closed = {"val": False}
+
+                def _send_control(ctrl_obj: dict) -> bool:
+                    with stdin_lock:
+                        if stdin_closed["val"] or proc.stdin is None:
+                            return False
+                        try:
+                            proc.stdin.write(json.dumps(ctrl_obj, ensure_ascii=False) + "\n")
+                            proc.stdin.flush()
+                            return True
+                        except (OSError, ValueError):
+                            stdin_closed["val"] = True
+                            return False
+
+                def _close_stdin():
+                    with stdin_lock:
+                        if stdin_closed["val"] or proc.stdin is None:
+                            return
+                        stdin_closed["val"] = True
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
 
                 try:
-                    returncode = proc.wait(timeout=wait_timeout)
-                except subprocess.TimeoutExpired as exc:
+                    if proc.stdin is not None:
+                        proc.stdin.write(stdin_data + "\n")
+                        proc.stdin.flush()
+                        if control_hook is None:
+                            _close_stdin()
+                except OSError:
+                    _close_stdin()
+
+                if control_hook is not None:
                     try:
-                        proc.kill()
-                        proc.wait(timeout=3)
+                        control_hook(_send_control)
                     except Exception:
                         pass
-                    t_err.join(timeout=1.0)
-                    t_out.join(timeout=1.0)
-                    raise Problem(
-                        504,
-                        _timeout_message(payload.get("locale"), wait_timeout),
-                        code="pi_timeout",
-                        detail=_redact(f"timeout={wait_timeout}s: {exc}"),
-                    ) from exc
+
+                try:
+                    try:
+                        returncode = proc.wait(timeout=wait_timeout)
+                    except subprocess.TimeoutExpired as exc:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            pass
+                        t_err.join(timeout=1.0)
+                        t_out.join(timeout=1.0)
+                        raise Problem(
+                            504,
+                            _timeout_message(payload.get("locale"), wait_timeout),
+                            code="pi_timeout",
+                            detail=_redact(f"timeout={wait_timeout}s: {exc}"),
+                        ) from exc
+                finally:
+                    if control_hook is not None:
+                        try:
+                            control_hook(None)
+                        except Exception:
+                            pass
+                    _close_stdin()
 
                 t_err.join(timeout=2.0)
                 t_out.join(timeout=2.0)
@@ -727,6 +774,9 @@ class PiAssistant:
         self._explicit_timeout: bool = timeout is not _UNSET
         self.timeout: float | None = _resolve_chat_timeout(timeout)
         self._activity_lock = threading.Lock()
+        self._control_lock = threading.Lock()
+        self._active_control: dict | None = None
+        self._injected_messages: list[str] = []
         self._activity_locale: str = "en"
         self._activity: dict = {
             "running": False,
@@ -740,10 +790,14 @@ class PiAssistant:
         }
 
     def get_activity(self) -> dict:
+        with self._control_lock:
+            can_steer = self._active_control is not None
         with self._activity_lock:
             return {
                 "running": bool(self._activity["running"]),
+                "can_steer": can_steer,
                 "target_id": self._activity["target_id"],
+                "notebook_id": self._activity["target_id"],
                 "label": self._activity["label"],
                 "started_at": self._activity["started_at"],
                 "finished_at": self._activity["finished_at"],
@@ -863,32 +917,136 @@ class PiAssistant:
             return min(self.timeout, _CONTROL_TIMEOUT)
         return _CONTROL_TIMEOUT
 
-    def _call_bridge(self, payload: dict, *, timeout: float | None = _UNSET, on_event=None) -> dict:
+    def _call_bridge(
+        self,
+        payload: dict,
+        *,
+        timeout: float | None = _UNSET,
+        on_event=None,
+        control_hook=None,
+    ) -> dict:
         if timeout is _UNSET:
             effective_timeout = self._effective_chat_timeout()
         elif timeout is None or float(timeout) <= 0:
             effective_timeout = None
         else:
             effective_timeout = float(timeout)
-        if on_event is not None:
+        kwargs: dict = {"timeout": effective_timeout}
+        if on_event is not None or control_hook is not None:
             try:
                 sig = inspect.signature(self.bridge_runner)
-                supports_ev = "on_event" in sig.parameters or any(
+                has_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                 )
+                if on_event is not None and ("on_event" in sig.parameters or has_var_kw):
+                    kwargs["on_event"] = on_event
+                if control_hook is not None and ("control_hook" in sig.parameters or has_var_kw):
+                    kwargs["control_hook"] = control_hook
             except (TypeError, ValueError):
-                supports_ev = False
-            if supports_ev:
-                res = self.bridge_runner(payload, timeout=effective_timeout, on_event=on_event)
-            else:
-                res = self.bridge_runner(payload, timeout=effective_timeout)
-        else:
-            res = self.bridge_runner(payload, timeout=effective_timeout)
+                pass
+        res = self.bridge_runner(payload, **kwargs)
         if not isinstance(res, dict):
             raise Problem(502, "内置 Pi 返回格式异常。", code="pi_failed")
         if not res.get("ok"):
             _raise_bridge_error(res)
         return res
+
+    def _set_active_control(self, session_id: str, target_id: str | None, send_fn) -> None:
+        with self._control_lock:
+            if send_fn is None:
+                self._active_control = None
+            else:
+                self._active_control = {
+                    "session_id": session_id,
+                    "target_id": target_id,
+                    "send": send_fn,
+                }
+
+    def steer(
+        self,
+        message: str,
+        *,
+        mode: str = "steer",
+        notebook_id: str | None = None,
+        attachments: list[dict] | None = None,
+        locale: str | None = None,
+    ) -> dict:
+        lang = normalize_locale(locale or self._activity_locale)
+        images, attachment_blocks, attachment_names = _prepare_attachments(attachments)
+        cleaned = message.strip() if isinstance(message, str) else ""
+        if not cleaned:
+            if not attachment_names:
+                raise Problem(400, "请输入要插入的对话内容。", code="empty_message")
+            cleaned = (
+                "请分析附带的图片或文件内容。" if lang == "zh" else "Analyze the attached file(s)/image(s)."
+            )
+        if len(cleaned.encode("utf-8")) > _MAX_MESSAGE_BYTES:
+            raise Problem(400, "对话内容不能超过 32 KiB。", code="message_too_large")
+
+        norm_mode = "follow_up" if str(mode or "").strip().lower() in ("follow_up", "followup", "queue") else "steer"
+        with self._control_lock:
+            ctrl = self._active_control
+            if ctrl is None:
+                raise Problem(
+                    409,
+                    "当前没有正在执行的 Pi Agent 会话。" if lang == "zh" else "No active Pi Agent run to steer.",
+                    code="pi_not_running",
+                )
+            active_target = ctrl.get("target_id")
+            if notebook_id and active_target and notebook_id != active_target:
+                raise Problem(
+                    409,
+                    "当前运行中的 Pi 会话属于另一个 Notebook。"
+                    if lang == "zh"
+                    else "The active Pi run belongs to a different Notebook.",
+                    code="pi_session_mismatch",
+                )
+            send_fn = ctrl["send"]
+
+        full_text = (
+            f"User Attached Files:\n{chr(10).join(attachment_blocks)}\n\nUser Message:\n{cleaned}"
+            if attachment_blocks
+            else cleaned
+        )
+        ok = send_fn({"cmd": norm_mode, "message": full_text, "images": images or []})
+        if not ok:
+            raise Problem(
+                409,
+                "当前 Pi 会话即将结束，无法插入消息，请稍后直接发送。"
+                if lang == "zh"
+                else "Active Pi run is already finishing; send as a new message instead.",
+                code="pi_not_running",
+            )
+        history_entry = (
+            f"[Attachments: {', '.join(attachment_names)}]\n{cleaned}" if attachment_names else cleaned
+        )
+        with self._control_lock:
+            self._injected_messages.append(history_entry)
+        return {
+            "ok": True,
+            "queued": True,
+            "mode": norm_mode,
+            "notebook_id": active_target,
+        }
+
+    def abort(self, *, notebook_id: str | None = None, locale: str | None = None) -> dict:
+        lang = normalize_locale(locale or self._activity_locale)
+        with self._control_lock:
+            ctrl = self._active_control
+            if ctrl is None:
+                return {"ok": True, "aborted": False, "running": False}
+            active_target = ctrl.get("target_id")
+            if notebook_id and active_target and notebook_id != active_target:
+                raise Problem(
+                    409,
+                    "当前运行中的 Pi 会话属于另一个 Notebook。"
+                    if lang == "zh"
+                    else "The active Pi run belongs to a different Notebook.",
+                    code="pi_session_mismatch",
+                )
+            send_fn = ctrl["send"]
+        sent = send_fn({"cmd": "abort"})
+        return {"ok": True, "aborted": bool(sent), "notebook_id": active_target}
 
     def status(self) -> dict:
         return pi_status(
@@ -972,7 +1130,13 @@ class PiAssistant:
                 "token": str(studio_api["token"]),
             }
 
-        res = self._call_bridge(payload, timeout=self.timeout, on_event=self._handle_bridge_event)
+        target_id = None if session_id == "studio-global" else session_id
+        res = self._call_bridge(
+            payload,
+            timeout=_UNSET,
+            on_event=self._handle_bridge_event,
+            control_hook=lambda fn: self._set_active_control(session_id, target_id, fn),
+        )
         text = str(res.get("text") or "").strip()
         if not text:
             raise Problem(502, "Pi Agent 未返回有效内容。", code="pi_empty_response")
@@ -1011,6 +1175,8 @@ class PiAssistant:
         parts.append("User Message:\n" + cleaned_message)
         user_prompt = "\n\n".join(parts)
 
+        with self._control_lock:
+            self._injected_messages = []
         self._begin_activity(
             None,
             f"Handling: {cleaned_message[:60]}" if lang == "en" else f"处理请求：{cleaned_message[:60]}",
@@ -1085,6 +1251,8 @@ class PiAssistant:
         if len(cleaned_message.encode("utf-8")) > _MAX_MESSAGE_BYTES:
             raise Problem(400, "对话内容不能超过 32 KiB。", code="message_too_large")
 
+        with self._control_lock:
+            self._injected_messages = []
         nb = self.store.get(nb_id)
         self._begin_activity(
             nb_id,
@@ -1211,12 +1379,19 @@ class PiAssistant:
                         else cleaned_message
                     )
                     self.store.append_chat(effective_nb_id, "user", history_user_text)
+                    with self._control_lock:
+                        injected_copy = list(self._injected_messages)
+                        self._injected_messages = []
+                    for extra_user_msg in injected_copy:
+                        self.store.append_chat(effective_nb_id, "user", extra_user_msg)
                     latest_nb = self.store.append_chat(
                         effective_nb_id, "assistant", assistant_msg, updated_notebook=updated
                     )
                 except Problem:
                     latest_nb = None
             else:
+                with self._control_lock:
+                    self._injected_messages = []
                 latest_nb = None
 
             self._end_activity()

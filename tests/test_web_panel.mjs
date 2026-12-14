@@ -4100,6 +4100,98 @@ test("Auto GPU Test toggle, Run Test auto-diagnosis + reminder banner, and rando
   h.app.destroy();
 });
 
+test("Pi Agent supports mid-run message steering and stop button while executing", async () => {
+  const steerCalls = [];
+  const abortCalls = [];
+  let resolveChat;
+  const chatDone = new Promise((res) => {
+    resolveChat = res;
+  });
+
+  const nb = {
+    id: "nb-steer",
+    title: "Steer Demo",
+    kind: "inference",
+    runner: "custom",
+    model: "org/m",
+    ui_schema: { inputs: [{ name: "prompt", label: "Prompt", type: "textarea" }], hud: [], output_type: "text" },
+    chat_history: [],
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "POST /api/notebooks/nb-steer/chat": async () => {
+        await chatDone;
+        return {
+          status: 200,
+          data: {
+            updated: false,
+            assistant_message: "Adjusted and stopped.",
+            notebook: {
+              ...nb,
+              chat_history: [
+                { role: "user", content: "Long task" },
+                { role: "user", content: "Switch to 576p" },
+                { role: "assistant", content: "Adjusted and stopped." },
+              ],
+            },
+            chat_history: [
+              { role: "user", content: "Long task" },
+              { role: "user", content: "Switch to 576p" },
+              { role: "assistant", content: "Adjusted and stopped." },
+            ],
+          },
+        };
+      },
+      "POST /api/pi/steer": (req) => {
+        steerCalls.push(req.body);
+        return { status: 200, data: { ok: true, queued: true, mode: req.body.mode || "steer" } };
+      },
+      "POST /api/pi/abort": (req) => {
+        abortCalls.push(req.body);
+        return { status: 200, data: { ok: true, aborted: true } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  // Start initial long-running chat
+  h.$("chat-input").value = "Long task";
+  const initialPromise = h.$("chat-form").dispatchEvent({ type: "submit" });
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+
+  // While running, composer stays usable in Steer mode with Stop visible
+  assert.equal(h.$("btn-chat-send").disabled, false);
+  assert.equal(h.$("btn-chat-send").textContent, "Steer");
+  assert.equal(h.$("btn-chat-stop").hidden, false);
+
+  // Send a mid-run steering message
+  h.$("chat-input").value = "Switch to 576p";
+  await h.$("chat-form").dispatchEvent({ type: "submit" });
+  assert.equal(steerCalls.length, 1);
+  assert.equal(steerCalls[0].message, "Switch to 576p");
+  assert.equal(steerCalls[0].notebook_id, "nb-steer");
+  assert.equal(steerCalls[0].mode, "steer");
+  assert.match(h.$("chat-thread").textContent, /Switch to 576p/);
+  assert.match(h.$("chat-thread").textContent, /Steered/);
+
+  // Click Stop -> sends POST /api/pi/abort
+  await h.$("btn-chat-stop").click();
+  assert.equal(abortCalls.length, 1);
+  assert.equal(abortCalls[0].notebook_id, "nb-steer");
+
+  // Finish initial chat -> composer resets cleanly
+  resolveChat();
+  await initialPromise;
+  assert.equal(h.$("btn-chat-send").textContent, "Send");
+  assert.equal(h.$("btn-chat-stop").hidden, true);
+  assert.match(h.$("chat-thread").textContent, /Adjusted and stopped/);
+
+  h.app.destroy();
+});
+
 
 
 

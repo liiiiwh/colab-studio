@@ -995,6 +995,36 @@ class AppHttpIntegrationTests(unittest.TestCase):
         finally:
             self.server.pi.chat = orig_chat
 
+        # Verify POST /api/pi/steer and POST /api/pi/abort routes
+        steer_seen = []
+        abort_seen = []
+        orig_steer = self.server.pi.steer
+        orig_abort = self.server.pi.abort
+        self.server.pi.steer = lambda msg, **kw: (steer_seen.append((msg, kw)), {"ok": True, "queued": True, "mode": kw.get("mode", "steer")})[1]
+        self.server.pi.abort = lambda **kw: (abort_seen.append(kw), {"ok": True, "aborted": True})[1]
+        try:
+            st_st, _, st_raw = self._req(
+                "/api/pi/steer",
+                method="POST",
+                headers=auth,
+                body={"message": "use 480p", "notebook_id": nb_c, "mode": "steer"},
+            )
+            self.assertEqual(st_st, 200, st_raw.decode())
+            self.assertEqual(steer_seen[0][0], "use 480p")
+            self.assertEqual(steer_seen[0][1]["notebook_id"], nb_c)
+
+            st_ab, _, ab_raw = self._req(
+                "/api/pi/abort",
+                method="POST",
+                headers=auth,
+                body={"notebook_id": nb_c},
+            )
+            self.assertEqual(st_ab, 200, ab_raw.decode())
+            self.assertEqual(abort_seen[0]["notebook_id"], nb_c)
+        finally:
+            self.server.pi.steer = orig_steer
+            self.server.pi.abort = orig_abort
+
 
 if __name__ == "__main__":
     unittest.main()

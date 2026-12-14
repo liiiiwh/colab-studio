@@ -1255,6 +1255,9 @@
       if (typeof syncPiAutoGpuTestTooltip === "function") {
         syncPiAutoGpuTestTooltip();
       }
+      if (typeof syncChatComposerState === "function") {
+        syncChatComposerState();
+      }
     }
 
     function applyLocale(nextRaw, { persistLocal = true, persistRemote = false, rerender = true } = {}) {
@@ -1325,6 +1328,9 @@
     let piActivityTimer = null;
     let pendingChatPrompt = "";
     let pendingChatKey = null;
+    let pendingSteeredMessages = [];
+    let piAborting = false;
+    let piSteering = false;
     const chatErrorsByNb = new Map();
     let chatAttachments = [];
     let quickAttachments = [];
@@ -4135,6 +4141,9 @@
       activePiActivityKey = key;
       pendingChatKey = key;
       pendingChatPrompt = String(promptLabel || "").trim();
+      pendingSteeredMessages = [];
+      piAborting = false;
+      piSteering = false;
       piActivityByNb.set(key, {
         running: true,
         notebook_id: key === "__global__" ? null : key,
@@ -4153,6 +4162,9 @@
       const targetKey = finalKey || prevKey;
       pendingChatPrompt = "";
       pendingChatKey = null;
+      pendingSteeredMessages = [];
+      piAborting = false;
+      piSteering = false;
       try {
         const finalAct = await api("pi/activity");
         if (finalAct && typeof finalAct === "object" && Array.isArray(finalAct.events) && finalAct.events.length > 0) {
@@ -4304,6 +4316,12 @@
           userPending.append(makeEl("div", pendingChatPrompt));
           nodes.push(userPending);
         }
+        for (const steeredText of pendingSteeredMessages) {
+          const steeredBubble = makeEl("div", "", "chat-msg chat-msg-user");
+          steeredBubble.append(makeEl("div", steeredText));
+          steeredBubble.append(makeEl("span", L("Steered", "已插话"), "chat-steered-tag"));
+          nodes.push(steeredBubble);
+        }
       }
 
       if (showActivity) {
@@ -4332,13 +4350,100 @@
       thread.scrollTop = thread.scrollHeight;
     }
 
+    function canSteerCurrentSession() {
+      if (!chatBusy || pendingAdaptSession) return false;
+      const curKey = activeNotebook?.id || "__global__";
+      return Boolean(activePiActivityKey && activePiActivityKey === curKey);
+    }
+
+    function syncChatComposerState() {
+      const sendBtn = $("btn-chat-send");
+      const stopBtn = $("btn-chat-stop");
+      const inputEl = $("chat-input");
+      const loadingEl = $("chat-loading");
+      const canSteer = canSteerCurrentSession();
+      if (loadingEl) {
+        loadingEl.hidden = !chatBusy;
+        loadingEl.textContent = piAborting
+          ? L("Stopping Pi Agent…", "正在停止 Pi Agent…")
+          : L("Pi is working…", "Pi 处理中…");
+      }
+      if (sendBtn) {
+        if (chatBusy && canSteer) {
+          sendBtn.textContent = L("Steer", "插话");
+          sendBtn.disabled = piSteering || piAborting;
+          sendBtn.title = L(
+            "Inject message mid-run to steer Pi Agent",
+            "在当前执行中立即插入消息，引导 Pi Agent 调整方向"
+          );
+        } else {
+          sendBtn.textContent = L("Send", "发送");
+          sendBtn.disabled = chatBusy;
+          sendBtn.title = "";
+        }
+      }
+      if (stopBtn) {
+        stopBtn.hidden = !chatBusy;
+        stopBtn.disabled = !chatBusy || piAborting;
+      }
+      if (inputEl) {
+        inputEl.placeholder =
+          chatBusy && canSteer
+            ? L("Send a mid-run message to steer Pi…", "执行中可直接输入消息插话引导 Pi…")
+            : L("Ask Pi, or paste text/image/file…", "输入消息，或粘贴图片/文件…");
+      }
+      if ($("btn-chat-reset")) {
+        $("btn-chat-reset").disabled = chatBusy;
+      }
+      if ($("chat-chips")) {
+        for (const chip of $("chat-chips").querySelectorAll("button")) {
+          chip.disabled = chatBusy;
+        }
+      }
+    }
+
     function setChatBusy(busy) {
       chatBusy = Boolean(busy);
-      $("chat-loading").hidden = !chatBusy;
-      $("btn-chat-send").disabled = chatBusy;
-      $("btn-chat-reset").disabled = chatBusy;
-      for (const chip of $("chat-chips").querySelectorAll("button")) {
-        chip.disabled = chatBusy;
+      syncChatComposerState();
+    }
+
+    async function steerChatMessage(rawMessage, { attachments = [], mode = "steer" } = {}) {
+      const message = String(rawMessage || "").trim();
+      const attList = Array.isArray(attachments) ? attachments : [];
+      if ((!message && attList.length === 0) || !chatBusy || piSteering) return false;
+      const attNames = attList.map((a) => a.name).filter(Boolean);
+      const displayMsg = attNames.length > 0
+        ? (message ? `${message}\n[Attachments: ${attNames.join(", ")}]` : `[Attachments: ${attNames.join(", ")}]`)
+        : message;
+      piSteering = true;
+      syncChatComposerState();
+      try {
+        const body = {
+          message,
+          mode,
+          locale: getLocale(),
+          notebook_id: activeNotebook?.id || null,
+        };
+        if (attList.length > 0) {
+          body.attachments = attList.map(({ name, mime, base64 }) => ({ name, mime, base64 }));
+        }
+        await api("pi/steer", "POST", body);
+        pendingSteeredMessages.push(displayMsg);
+        renderChatThread();
+        notice(L("Injected message into active Pi run", "已向正在执行的 Pi 插入消息"));
+        return true;
+      } catch (err) {
+        if (err && err.code === "pi_not_running" && !chatBusy) {
+          piSteering = false;
+          syncChatComposerState();
+          await sendChatMessage(message, { attachments: attList });
+          return true;
+        }
+        notice(L(`Failed to steer Pi: ${formatError(err)}`, `中途插话失败：${formatError(err)}`), true);
+        return false;
+      } finally {
+        piSteering = false;
+        syncChatComposerState();
       }
     }
 
@@ -4572,6 +4677,7 @@
         applyNotebookSpecOptions(found);
       }
       renderActiveWorkbench({ preserveValues: !changed });
+      syncChatComposerState();
       if (changed && found?.id) {
         const activeJobForFound = jobsList.find(
           (j) => j.notebook_id === found.id && ["queued", "running", "cancelling"].includes(j.status)
@@ -5915,10 +6021,38 @@
       const text = $("chat-input").value.trim();
       const attList = [...chatAttachments];
       if (!text && attList.length === 0) return;
+      if (chatBusy) {
+        if (!canSteerCurrentSession()) return;
+        $("chat-input").value = "";
+        chatAttachments = [];
+        renderChatAttachments();
+        await steerChatMessage(text, { attachments: attList });
+        return;
+      }
       $("chat-input").value = "";
       chatAttachments = [];
       renderChatAttachments();
       await sendChatMessage(text, { attachments: attList });
+    }
+
+    if ($("btn-chat-stop")) {
+      $("btn-chat-stop").addEventListener("click", async () => {
+        if (!chatBusy || piAborting) return;
+        piAborting = true;
+        syncChatComposerState();
+        try {
+          const nbId =
+            activePiActivityKey && activePiActivityKey !== "__global__" && activePiActivityKey !== "__auto_adapt__"
+              ? activePiActivityKey
+              : null;
+          await api("pi/abort", "POST", { notebook_id: nbId, locale: getLocale() });
+          notice(L("Stopping Pi Agent…", "正在停止 Pi Agent…"));
+        } catch (err) {
+          piAborting = false;
+          syncChatComposerState();
+          notice(L(`Failed to stop Pi: ${formatError(err)}`, `停止 Pi 失败：${formatError(err)}`), true);
+        }
+      });
     }
 
     $("chat-form").addEventListener("submit", async (e) => {

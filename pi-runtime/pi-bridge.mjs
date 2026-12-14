@@ -937,7 +937,131 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
   ];
 }
 
-async function handleChat(req) {
+function normalizeBridgeImages(rawImages) {
+  if (!Array.isArray(rawImages)) return [];
+  return rawImages
+    .filter(
+      (img) =>
+        img &&
+        typeof img === "object" &&
+        typeof img.data === "string" &&
+        img.data.length > 0 &&
+        typeof img.mimeType === "string" &&
+        img.mimeType.startsWith("image/")
+    )
+    .map((img) => ({ type: "image", data: img.data, mimeType: img.mimeType }));
+}
+
+function createStdinControlChannel() {
+  let buf = "";
+  let firstResolved = false;
+  let resolveFirst;
+  let rejectFirst;
+  const firstPromise = new Promise((res, rej) => {
+    resolveFirst = res;
+    rejectFirst = rej;
+  });
+  const pendingControls = [];
+  let controlHandler = null;
+
+  const dispatchControl = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    if (controlHandler) {
+      Promise.resolve(controlHandler(obj)).catch(() => {});
+    } else {
+      pendingControls.push(obj);
+    }
+  };
+
+  const tryConsumeLines = () => {
+    while (true) {
+      const nl = buf.indexOf("\n");
+      if (nl === -1) break;
+      if (!firstResolved) {
+        const candidate = buf.slice(0, nl).trim();
+        if (!candidate) {
+          buf = buf.slice(nl + 1);
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(candidate);
+          buf = buf.slice(nl + 1);
+          firstResolved = true;
+          resolveFirst(parsed);
+        } catch {
+          // Might be multi-line pretty JSON; wait for more data or EOF
+          break;
+        }
+      } else {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          dispatchControl(JSON.parse(line));
+        } catch {
+          // Ignore malformed mid-run control line
+        }
+      }
+    }
+  };
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buf += chunk;
+    tryConsumeLines();
+  });
+  process.stdin.on("end", () => {
+    tryConsumeLines();
+    const rest = buf.trim();
+    buf = "";
+    if (!firstResolved) {
+      firstResolved = true;
+      if (!rest) {
+        resolveFirst(null);
+      } else {
+        try {
+          resolveFirst(JSON.parse(rest));
+        } catch (err) {
+          rejectFirst(err);
+        }
+      }
+    } else if (rest) {
+      try {
+        dispatchControl(JSON.parse(rest));
+      } catch {
+        // Ignore trailing fragment
+      }
+    }
+  });
+  process.stdin.on("error", (err) => {
+    if (!firstResolved) {
+      firstResolved = true;
+      rejectFirst(err);
+    }
+  });
+
+  return {
+    firstRequest: () => firstPromise,
+    onControl: (fn) => {
+      controlHandler = fn;
+      while (pendingControls.length > 0) {
+        const next = pendingControls.shift();
+        Promise.resolve(fn(next)).catch(() => {});
+      }
+    },
+    close: () => {
+      controlHandler = null;
+      try {
+        process.stdin.pause();
+        if (typeof process.stdin.unref === "function") process.stdin.unref();
+      } catch {
+        // Ignore teardown errors
+      }
+    },
+  };
+}
+
+async function handleChat(req, controlChannel = null) {
   const isZh = String(req.locale || "en").trim().toLowerCase().startsWith("zh");
   const agentDir = ensureAgentDir(req.agent_dir);
   const authPath = path.join(agentDir, "auth.json");
@@ -1082,24 +1206,101 @@ async function handleChat(req) {
     }
   });
 
+  let abortedByUser = false;
+  let promptStarted = false;
+  const queuedBeforePrompt = [];
+
+  const applyControl = async (ctrl) => {
+    if (!ctrl || typeof ctrl !== "object") return;
+    const c = String(ctrl.cmd || "").trim();
+    if (c === "abort") {
+      abortedByUser = true;
+      emitEvent({
+        type: "status",
+        code: "aborted",
+        text: isZh ? "收到停止指令，正在中止当前任务…" : "Stop requested; aborting current run…",
+      });
+      try {
+        await session.abort();
+      } catch {
+        // Ignore abort race if already idle
+      }
+      return;
+    }
+    if (c === "steer" || c === "follow_up") {
+      const steerText = typeof ctrl.message === "string" ? ctrl.message.trim() : "";
+      const steerImages = normalizeBridgeImages(ctrl.images);
+      if (!steerText && steerImages.length === 0) return;
+      if (!promptStarted) {
+        queuedBeforePrompt.push({ cmd: c, text: steerText, images: steerImages });
+        return;
+      }
+      const imgArg = steerImages.length > 0 ? steerImages : undefined;
+      try {
+        if (c === "follow_up") {
+          await session.followUp(steerText || "Analyze the attached image(s).", imgArg);
+          emitEvent({
+            type: "status",
+            code: "follow_up",
+            text: isZh
+              ? `已排队后续消息：${steerText.slice(0, 80) || "[附件]"}`
+              : `Queued follow-up: ${steerText.slice(0, 80) || "[attachment]"}`,
+          });
+        } else {
+          await session.steer(steerText || "Analyze the attached image(s).", imgArg);
+          emitEvent({
+            type: "status",
+            code: "steered",
+            text: isZh
+              ? `已中途插话：${steerText.slice(0, 80) || "[附件]"}`
+              : `Injected mid-run message: ${steerText.slice(0, 80) || "[attachment]"}`,
+          });
+        }
+      } catch (err) {
+        emitEvent({
+          type: "status",
+          text: isZh
+            ? `插话失败：${String(err?.message || err).slice(0, 120)}`
+            : `Failed to inject message: ${String(err?.message || err).slice(0, 120)}`,
+        });
+      }
+    }
+  };
+
+  if (controlChannel && typeof controlChannel.onControl === "function") {
+    controlChannel.onControl(applyControl);
+  }
+
   try {
-    const validImages = Array.isArray(req.images)
-      ? req.images
-          .filter(
-            (img) =>
-              img &&
-              typeof img === "object" &&
-              typeof img.data === "string" &&
-              img.data.length > 0 &&
-              typeof img.mimeType === "string" &&
-              img.mimeType.startsWith("image/")
-          )
-          .map((img) => ({ type: "image", data: img.data, mimeType: img.mimeType }))
-      : [];
-    await session.prompt(message, validImages.length > 0 ? { images: validImages } : undefined);
+    if (abortedByUser) {
+      return {
+        ok: true,
+        aborted: true,
+        text: isZh ? "已停止当前执行。" : "Stopped current run.",
+        provider: resolvedModel.provider,
+        model: resolvedModel.id,
+        session_file: sessionFile,
+        tool_calls: tracker.tool_calls,
+        created_notebook_ids: tracker.created_notebook_ids,
+        updated_notebook_ids: tracker.updated_notebook_ids,
+        deleted_notebook_ids: tracker.deleted_notebook_ids,
+      };
+    }
+    const validImages = normalizeBridgeImages(req.images);
+    promptStarted = true;
+    const promptPromise = session.prompt(
+      message,
+      validImages.length > 0 ? { images: validImages } : undefined
+    );
+    while (queuedBeforePrompt.length > 0) {
+      const next = queuedBeforePrompt.shift();
+      await applyControl({ cmd: next.cmd, message: next.text, images: next.images });
+    }
+    await promptPromise;
     const msgs = session.messages || [];
     const lastAssistant = [...msgs].reverse().find((m) => m && m.role === "assistant");
-    if (lastAssistant && lastAssistant.stopReason === "error") {
+    const wasAborted = abortedByUser || (lastAssistant && lastAssistant.stopReason === "aborted");
+    if (!wasAborted && lastAssistant && lastAssistant.stopReason === "error") {
       return {
         ok: false,
         code: "pi_failed",
@@ -1108,6 +1309,20 @@ async function handleChat(req) {
     }
     const text = (session.getLastAssistantText() || "").trim();
     if (!text) {
+      if (wasAborted) {
+        return {
+          ok: true,
+          aborted: true,
+          text: isZh ? "已停止当前执行。" : "Stopped current run.",
+          provider: resolvedModel.provider,
+          model: resolvedModel.id,
+          session_file: sessionFile,
+          tool_calls: tracker.tool_calls,
+          created_notebook_ids: tracker.created_notebook_ids,
+          updated_notebook_ids: tracker.updated_notebook_ids,
+          deleted_notebook_ids: tracker.deleted_notebook_ids,
+        };
+      }
       return {
         ok: false,
         code: "pi_empty_response",
@@ -1116,6 +1331,7 @@ async function handleChat(req) {
     }
     return {
       ok: true,
+      aborted: Boolean(wasAborted),
       text,
       provider: resolvedModel.provider,
       model: resolvedModel.id,
@@ -1126,6 +1342,9 @@ async function handleChat(req) {
       deleted_notebook_ids: tracker.deleted_notebook_ids,
     };
   } finally {
+    if (controlChannel && typeof controlChannel.close === "function") {
+      controlChannel.close();
+    }
     try {
       unsubscribe();
     } catch {
@@ -1149,35 +1368,39 @@ async function handleResetSession(req) {
 }
 
 async function main() {
-  let raw = "";
-  for await (const chunk of process.stdin) {
-    raw += chunk.toString("utf8");
-  }
-  if (!raw.trim()) {
+  const channel = createStdinControlChannel();
+  const req = await channel.firstRequest();
+  if (!req || typeof req !== "object") {
+    channel.close();
     process.stdout.write(JSON.stringify({ ok: false, code: "empty_request", error: "Missing JSON input." }) + "\n");
     return;
   }
-  const req = JSON.parse(raw);
   let out;
   switch (req.cmd) {
     case "status":
+      channel.close();
       out = await handleStatus(req);
       break;
     case "catalog":
+      channel.close();
       out = await buildCatalog(ensureAgentDir(req.agent_dir));
       break;
     case "configure":
+      channel.close();
       out = await handleConfigure(req);
       break;
     case "chat":
-      out = await handleChat(req);
+      out = await handleChat(req, channel);
       break;
     case "reset-session":
+      channel.close();
       out = await handleResetSession(req);
       break;
     default:
+      channel.close();
       out = { ok: false, code: "unknown_cmd", error: `Unknown command: ${req.cmd}` };
   }
+  channel.close();
   process.stdout.write(JSON.stringify(out) + "\n");
 }
 

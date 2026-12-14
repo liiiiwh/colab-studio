@@ -560,6 +560,31 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, pi.status())
         if path == "/api/pi/activity" and method == "GET":
             return self.send(200, pi.get_activity())
+        if path == "/api/pi/steer" and method == "POST":
+            body = self.body(MAX_INFER_BODY)
+            studio_cfg = drive_mgr.get_settings()
+            ui_locale = pi_agent.normalize_locale(body.get("locale") or studio_cfg.get("ui_locale"))
+            return self.send(
+                200,
+                pi.steer(
+                    body.get("message"),
+                    mode=body.get("mode") or "steer",
+                    notebook_id=body.get("notebook_id"),
+                    attachments=body.get("attachments"),
+                    locale=ui_locale,
+                ),
+            )
+        if path == "/api/pi/abort" and method == "POST":
+            body = self.body(4096)
+            studio_cfg = drive_mgr.get_settings()
+            ui_locale = pi_agent.normalize_locale(body.get("locale") or studio_cfg.get("ui_locale"))
+            return self.send(
+                200,
+                pi.abort(
+                    notebook_id=body.get("notebook_id"),
+                    locale=ui_locale,
+                ),
+            )
         if path == "/api/pi/catalog" and method == "GET":
             return self.send(200, pi.get_catalog())
         if path == "/api/pi/config" and method == "PUT":

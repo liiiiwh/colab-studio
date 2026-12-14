@@ -1067,6 +1067,16 @@ summary {
   color: var(--ok-text);
 }
 
+.chat-steered-tag {
+  width: fit-content;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.06rem 0.4rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
 .chat-loading {
   flex-shrink: 0;
   padding: 0.4rem 0.75rem;
@@ -1101,6 +1111,13 @@ summary {
   gap: 0.55rem;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.chat-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
 }
 
 .chat-composer textarea {

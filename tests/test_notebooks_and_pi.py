@@ -1605,6 +1605,79 @@ class TestPiParsingAndAssistant(unittest.TestCase):
         run_locked = self.store.build_run_payload(nb, {"values": {"prompt": "cat", "seed": 777}})
         self.assertEqual(run_locked["parameters"]["seed"], 777)
 
+    def test_mid_run_steer_follow_up_and_abort_control_channel(self):
+        import threading
+
+        nb_a = self.store.create({"title": "Steer NB A"})
+        nb_b = self.store.create({"title": "Steer NB B"})
+        started = threading.Event()
+        release = threading.Event()
+        received_controls: list[dict] = []
+
+        def streaming_bridge(payload, timeout=None, on_event=None, control_hook=None):
+            def _send(obj):
+                received_controls.append(obj)
+                if obj.get("cmd") == "abort":
+                    release.set()
+                return True
+
+            if control_hook is not None:
+                control_hook(_send)
+            started.set()
+            try:
+                release.wait(timeout=5.0)
+                return {"ok": True, "text": "Adjusted per steered instructions.", "aborted": True, "tool_calls": []}
+            finally:
+                if control_hook is not None:
+                    control_hook(None)
+
+        pi = pi_agent.PiAssistant(
+            self.store,
+            Path(self._tmp.name) / "pi-steer",
+            bridge_runner=streaming_bridge,
+        )
+
+        # Idle steer must fail cleanly with 409 pi_not_running
+        with self.assertRaises(Problem) as ctx_idle:
+            pi.steer("too early")
+        self.assertEqual(ctx_idle.exception.code, "pi_not_running")
+        self.assertEqual(pi.abort()["aborted"], False)
+
+        chat_result: dict = {}
+
+        def _run_chat():
+            chat_result["res"] = pi.chat(nb_a["id"], "Initial long task")
+
+        t = threading.Thread(target=_run_chat, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        self.assertTrue(pi.get_activity()["can_steer"])
+
+        # Mismatched notebook is rejected with 409 pi_session_mismatch
+        with self.assertRaises(Problem) as ctx_mis:
+            pi.steer("wrong nb", notebook_id=nb_b["id"])
+        self.assertEqual(ctx_mis.exception.code, "pi_session_mismatch")
+
+        # Steer & follow_up deliver over control channel
+        r1 = pi.steer("Switch to 576p instead", notebook_id=nb_a["id"])
+        self.assertTrue(r1["queued"])
+        self.assertEqual(r1["mode"], "steer")
+        r2 = pi.steer("Then export summary", mode="follow_up", notebook_id=nb_a["id"])
+        self.assertEqual(r2["mode"], "follow_up")
+
+        # Abort delivers abort command and lets chat complete cleanly
+        r_ab = pi.abort(notebook_id=nb_a["id"])
+        self.assertTrue(r_ab["aborted"])
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(pi.get_activity()["can_steer"])
+
+        self.assertEqual([c["cmd"] for c in received_controls], ["steer", "follow_up", "abort"])
+        self.assertEqual(received_controls[0]["message"], "Switch to 576p instead")
+        hist = chat_result["res"]["chat_history"]
+        user_msgs = [m["content"] for m in hist if m["role"] == "user"]
+        self.assertEqual(user_msgs, ["Initial long task", "Switch to 576p instead", "Then export summary"])
+
     def test_preflight_static_and_network_self_check_catches_real_bugs(self):
         # 1. Embedded module with meta->to_empty fp32 OOM + HF cache mutation + STATE mismatch + undefined global
         buggy_load = '''
