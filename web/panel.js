@@ -1243,7 +1243,8 @@
       } else if (msg.type === "colab-preview:height") {
         const h = Number(msg.height || 0);
         if (Number.isFinite(h) && h > 0 && !entry.expanded) {
-          const clamped = Math.max(260, Math.min(720, Math.ceil(h + 12)));
+          const minH = Math.max(260, Number(entry.defaultHeight || 440));
+          const clamped = Math.max(minH, Math.min(720, Math.ceil(h + 12)));
           entry.iframe.style.height = `${clamped}px`;
         }
       }
@@ -2857,7 +2858,7 @@
       iframe.src = `/preview-sandbox#${frameId}`;
       if (iframe.style) iframe.style.height = `${defaultHeight}px`;
 
-      const entry = { iframe, ready: false, pendingMessage: null, expanded: false };
+      const entry = { iframe, ready: false, pendingMessage: null, expanded: false, defaultHeight };
       previewFrames.set(frameId, entry);
 
       expandBtn.addEventListener("click", () => {
