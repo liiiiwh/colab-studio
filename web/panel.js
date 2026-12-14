@@ -335,8 +335,12 @@
     "shape.standard": ["Standard RAM", "标准内存"],
     "shape.highmem": ["High RAM", "高内存"],
     "settings.defaultKeepAlive": ["Default Keep-Alive", "默认保活"],
-    "settings.driveWeightCache": ["Drive Weight Cache", "Drive 权重缓存"],
-    "settings.saveOutputsDrive": ["Save Outputs to Drive", "产物存至 Drive"],
+    "settings.driveStorageGroup": [
+      "Google Drive Storage (Settings & Notebooks always sync)",
+      "Google Drive 存储（设置与 Notebooks 始终自动同步）",
+    ],
+    "settings.driveWeightCache": ["Drive Weight Cache", "Drive 模型权重缓存"],
+    "settings.saveOutputsDrive": ["Sync Run History Outputs", "运行记录产物同步到 Drive"],
     "runtime.driveWeightCache": ["Drive Weight Cache", "Drive 权重缓存"],
     "settings.driveRoot": ["Drive Cache Root", "Drive 根目录"],
     "settings.hfToken": ["HF Token", "HF 令牌"],
@@ -1685,6 +1689,9 @@
       try {
         localStore.setItem("panelKeepAlive", $("keep-alive").value);
         localStore.setItem("panelDriveCache", $("use-drive-cache").checked ? "1" : "0");
+        if ($("setting-save-outputs-to-drive")) {
+          localStore.setItem("panelSaveOutputsDrive", $("setting-save-outputs-to-drive").checked ? "1" : "0");
+        }
         const dir = $("drive-cache-dir").value.trim() || DEFAULT_DRIVE_CACHE_DIR;
         localStore.setItem("panelDriveCacheDir", dir);
         if ($("pi-auto-gpu-test")) {
@@ -1708,6 +1715,10 @@
         const savedDrive = localStore.getItem("panelDriveCache");
         if (savedDrive === "0" || savedDrive === "1") {
           $("use-drive-cache").checked = savedDrive === "1";
+        }
+        const savedOutDrive = localStore.getItem("panelSaveOutputsDrive");
+        if ((savedOutDrive === "0" || savedOutDrive === "1") && $("setting-save-outputs-to-drive")) {
+          $("setting-save-outputs-to-drive").checked = savedOutDrive === "1";
         }
         const savedDir = localStore.getItem("panelDriveCacheDir");
         if (savedDir && savedDir.trim()) {
@@ -1838,7 +1849,7 @@
       }
       currentCandidateSpecs = orderedForAuto.map((s) => s.key);
 
-      // Keep Settings default GPU and Script recommended GPU dropdowns synced with live Colab GPUs
+      // Keep Script recommended GPU dropdown synced with live Colab GPUs
       const byAcc = new Map();
       for (const s of sourceList) {
         const acc = String(s?.key?.accelerator || "").trim().toUpperCase();
@@ -1849,7 +1860,6 @@
         byAcc.set(acc, list);
       }
       for (const [selId, includeAuto] of [
-        ["setting-default-gpu", false],
         ["edit-recommended-gpu", true],
       ]) {
         const sel = $(selId);
@@ -2071,12 +2081,6 @@
         Boolean(settings.drive_sync?.ok) ||
         (settings.drive_cache_dir && settings.drive_cache_dir !== DEFAULT_DRIVE_CACHE_DIR);
 
-      if (settings.default_gpu) {
-        $("setting-default-gpu").value = settings.default_gpu;
-      }
-      if (settings.default_shape) {
-        $("setting-default-shape").value = settings.default_shape;
-      }
       if (settings.keep_alive_seconds != null) {
         const kaStr = String(settings.keep_alive_seconds);
         if (["-1", "1800", "600", "7200", "0"].includes(kaStr)) {
@@ -5190,8 +5194,6 @@
       $("btn-save-settings").disabled = true;
       const dir = $("drive-cache-dir").value.trim() || DEFAULT_DRIVE_CACHE_DIR;
       const body = {
-        default_gpu: $("setting-default-gpu").value || "L4",
-        default_shape: $("setting-default-shape").value || "SHAPE_STANDARD",
         keep_alive_seconds: Number($("setting-keep-alive").value),
         use_drive_cache: $("setting-use-drive-cache").checked,
         save_outputs_to_drive: $("setting-save-outputs-to-drive") ? $("setting-save-outputs-to-drive").checked : true,
@@ -5300,6 +5302,22 @@
       $("setting-use-drive-cache").checked = checked;
       persistStudioSettingsQuiet({ use_drive_cache: checked });
     });
+    if ($("setting-use-drive-cache")) {
+      $("setting-use-drive-cache").addEventListener("change", () => {
+        const checked = $("setting-use-drive-cache").checked;
+        $("use-drive-cache").checked = checked;
+        savePrefs();
+        updateApiDrawer();
+        persistStudioSettingsQuiet({ use_drive_cache: checked });
+      });
+    }
+    if ($("setting-save-outputs-to-drive")) {
+      $("setting-save-outputs-to-drive").addEventListener("change", () => {
+        const checked = $("setting-save-outputs-to-drive").checked;
+        savePrefs();
+        persistStudioSettingsQuiet({ save_outputs_to_drive: checked });
+      });
+    }
     $("spec").addEventListener("change", async () => {
       updateApiDrawer();
       renderServiceStatus();

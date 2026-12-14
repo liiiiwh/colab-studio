@@ -84,40 +84,21 @@
       <form id="settings-form" class="settings-form">
         <div class="settings-grid">
           <div class="settings-item">
-            <label for="setting-default-gpu" data-i18n="settings.defaultGpu">Default GPU</label>
-            <div class="inline-bar">
-              <select id="setting-default-gpu">
-                <option value="T4">T4 · 16GB</option>
-                <option value="L4" selected>L4 · 24GB</option>
-                <option value="A100">A100 · 40/80GB</option>
-                <option value="H100">H100 · 80GB</option>
-                <option value="G4">G4 · 96GB</option>
-              </select>
-              <select id="setting-default-shape" aria-label="Memory Shape" data-i18n-aria-label="settings.shapeAria">
-                <option value="SHAPE_STANDARD" selected data-i18n="shape.standard">Standard RAM</option>
-                <option value="SHAPE_HIGHMEM" data-i18n="shape.highmem">High RAM</option>
-              </select>
-            </div>
+            <label for="setting-keep-alive" data-i18n="settings.defaultKeepAlive">Default Keep-Alive</label>
+            <select id="setting-keep-alive">
+              <option value="-1" selected data-i18n="ka.forever">Always On</option>
+              <option value="1800" data-i18n="ka.30m">30 min</option>
+              <option value="600" data-i18n="ka.10m">10 min</option>
+              <option value="7200" data-i18n="ka.2h">2 hours</option>
+              <option value="0" data-i18n="ka.release">Release after run</option>
+            </select>
           </div>
 
           <div class="settings-item">
-            <label for="setting-keep-alive" data-i18n="settings.defaultKeepAlive">Default Keep-Alive</label>
+            <label for="hf-key" data-i18n="settings.hfToken">HF Token</label>
             <div class="inline-bar">
-              <select id="setting-keep-alive">
-                <option value="-1" selected data-i18n="ka.forever">Always On</option>
-                <option value="1800" data-i18n="ka.30m">30 min</option>
-                <option value="600" data-i18n="ka.10m">10 min</option>
-                <option value="7200" data-i18n="ka.2h">2 hours</option>
-                <option value="0" data-i18n="ka.release">Release after run</option>
-              </select>
-              <label class="check-inline">
-                <input id="setting-use-drive-cache" type="checkbox">
-                <span data-i18n="settings.driveWeightCache">Drive Weight Cache</span>
-              </label>
-              <label class="check-inline">
-                <input id="setting-save-outputs-to-drive" type="checkbox" checked>
-                <span data-i18n="settings.saveOutputsDrive">Save Outputs to Drive</span>
-              </label>
+              <input id="hf-key" type="password" autocomplete="off" placeholder="hf_...">
+              <button id="save-hf" type="button" class="quiet small" data-i18n="btn.saveToken">Save Token</button>
             </div>
           </div>
 
@@ -127,10 +108,16 @@
           </div>
 
           <div class="settings-item">
-            <label for="hf-key" data-i18n="settings.hfToken">HF Token</label>
-            <div class="inline-bar">
-              <input id="hf-key" type="password" autocomplete="off" placeholder="hf_...">
-              <button id="save-hf" type="button" class="quiet small" data-i18n="btn.saveToken">Save Token</button>
+            <label data-i18n="settings.driveStorageGroup">Google Drive Storage (Settings &amp; Notebooks always sync)</label>
+            <div class="settings-checks">
+              <label class="check-inline">
+                <input id="setting-save-outputs-to-drive" type="checkbox" checked>
+                <span data-i18n="settings.saveOutputsDrive">Sync Run History Outputs</span>
+              </label>
+              <label class="check-inline">
+                <input id="setting-use-drive-cache" type="checkbox">
+                <span data-i18n="settings.driveWeightCache">Drive Weight Cache</span>
+              </label>
             </div>
           </div>
         </div>

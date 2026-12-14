@@ -1529,6 +1529,30 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertTrue(by_phase["return"]["save_outputs_to_drive"])
         self.assertEqual(by_phase["return"]["drive_api_auth"], {"access_token": "ya29.out-only", "quota_project": "qp-1"})
 
+        # Conversely, when use_drive_cache=True but save_outputs_to_drive=False, return must NOT sync outputs to Drive
+        seen.clear()
+        self.executor.mount_drive = track_mount
+        self.executor.run_phase = track_run
+        try:
+            res2 = self._wait(
+                self.queue.submit(
+                    self._body(
+                        model="org/m-cache-no-out",
+                        use_drive_cache=True,
+                        save_outputs_to_drive=False,
+                    )
+                )
+            )
+        finally:
+            self.executor.mount_drive = orig_mount
+            self.executor.run_phase = orig_run
+        self.assertEqual(res2["status"], "succeeded", res2.get("error"))
+        by_phase2 = {item["phase"]: item for item in seen}
+        self.assertTrue(by_phase2["load"]["use_drive_cache"])
+        self.assertFalse(by_phase2["infer"]["payload_save"])
+        self.assertFalse(by_phase2["return"]["save_outputs_to_drive"])
+        self.assertIsNone(by_phase2["return"]["drive_api_auth"])
+
 
 if __name__ == "__main__":
     unittest.main()

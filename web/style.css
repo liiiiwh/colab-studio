@@ -226,6 +226,18 @@ body {
   gap: 0.25rem;
 }
 
+.settings-item-full {
+  grid-column: 1 / -1;
+}
+
+.settings-checks {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1.1rem;
+  min-height: 2rem;
+}
+
 .settings-block {
   padding-bottom: 0.6rem;
   border-bottom: 1px solid var(--border);
@@ -243,7 +255,7 @@ body {
   gap: 0.45rem;
 }
 
-.inline-bar input {
+.inline-bar > input:not([type="checkbox"]) {
   flex: 1;
   min-width: 0;
 }
@@ -1389,6 +1401,16 @@ input[type="file"] {
   font-weight: 500;
   color: var(--text);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.check-inline input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 0.95rem;
+  height: 0.95rem;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .seed-input-row {

@@ -1921,8 +1921,6 @@ test("Slice 8a: Google-first banner shows when disconnected, hides after OAuth f
   assert.equal(h.$("google-first-banner").hidden, false);
   // Settings loaded from GET /api/settings
   assert.equal(h.$("drive-cache-dir").value, "/content/drive/MyDrive/synced-studio");
-  assert.equal(h.$("setting-default-gpu").value, "A100");
-  assert.equal(h.$("setting-default-shape").value, "SHAPE_HIGHMEM");
   assert.equal(h.$("setting-keep-alive").value, "-1");
   assert.equal(h.$("keep-alive").value, "-1");
   assert.match(h.$("hf-key").placeholder, /Saved/i);
@@ -1937,13 +1935,10 @@ test("Slice 8a: Google-first banner shows when disconnected, hides after OAuth f
   assert.equal(h.$("google-first-banner").hidden, true);
 
   // Save settings via PUT /api/settings
-  h.$("setting-default-gpu").value = "L4";
-  h.$("setting-default-shape").value = "SHAPE_STANDARD";
   h.$("setting-keep-alive").value = "600";
   h.$("drive-cache-dir").value = "/content/drive/MyDrive/updated-root";
   await h.$("settings-form").dispatchEvent({ type: "submit" });
   assert.ok(savedSettingsBody, "PUT /api/settings must be called");
-  assert.equal(savedSettingsBody.default_gpu, "L4");
   assert.equal(savedSettingsBody.keep_alive_seconds, 600);
   assert.equal(savedSettingsBody.drive_cache_dir, "/content/drive/MyDrive/updated-root");
   assert.equal(h.$("keep-alive").value, "600");
@@ -3684,10 +3679,9 @@ test("Slice 24: EN/ZH i18n defaults to English, switches cleanly to Chinese with
   assert.equal(h.$("btn-start-service").disabled, false);
   assert.equal(h.$("btn-start-service").textContent, "Reload Service");
 
-  // 2. Live Colab GPUs (B200 + unknown-VRAM GPU_NEXT) dynamically synced to all 3 GPU selects!
+  // 2. Live Colab GPUs (B200 + unknown-VRAM GPU_NEXT) dynamically synced to GPU selects!
   assert.ok(h.$("spec").options.some((o) => o.textContent.includes("B200 · 180GB")));
   assert.ok(h.$("spec").options.some((o) => o.textContent.includes("GPU_NEXT")));
-  assert.ok(h.$("setting-default-gpu").options.some((o) => o.value === "B200"));
   assert.ok(h.$("edit-recommended-gpu").options.some((o) => o.value === "GPU_NEXT"));
 
   // 3. Click locale button -> switches live to Simplified Chinese, syncs ui_locale: "zh", forwards locale: "zh" to Pi!
@@ -4472,11 +4466,23 @@ test("Slice 33: Drive Weight Cache defaults to unchecked while Save Outputs to D
   });
 
   await h.app.boot();
+  assert.equal(h.$("setting-default-gpu"), null, "redundant Default GPU setting should be removed");
   assert.equal(h.$("use-drive-cache").checked, false, "Drive Weight Cache must default to unchecked");
   assert.equal(h.$("setting-use-drive-cache").checked, false);
-  assert.equal(h.$("setting-save-outputs-to-drive").checked, true, "Save Outputs to Drive must default to checked");
+  assert.equal(h.$("setting-save-outputs-to-drive").checked, true, "Sync Run History Outputs must default to checked");
+
+  // CSS protects checkboxes inside inline bars from being squashed to 0px
+  const css = fs.readFileSync(STYLE_CSS_PATH, "utf8");
+  assert.doesNotMatch(css, /\.inline-bar\s+input\s*\{/);
+  assert.match(css, /\.check-inline\s+input\[type="checkbox"\]\s*\{[^}]*flex:\s*0\s+0\s+auto/s);
+
+  // Toggling Sync Run History Outputs in Settings immediately syncs to Drive via PUT /api/settings
+  h.$("setting-save-outputs-to-drive").checked = false;
+  await h.$("setting-save-outputs-to-drive").dispatchEvent({ type: "change" });
+  assert.ok(savedSettings.some((p) => p.save_outputs_to_drive === false));
 
   // Toggle both in Settings and submit
+  savedSettings.length = 0;
   h.$("setting-use-drive-cache").checked = true;
   h.$("setting-save-outputs-to-drive").checked = false;
   await h.$("settings-form").dispatchEvent({ type: "submit" });

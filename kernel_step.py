@@ -1311,7 +1311,7 @@ def run_phase(
     hf_token=None,
     drive_api_auth=None,
     use_drive_cache=False,
-    save_outputs_to_drive=False,
+    save_outputs_to_drive=None,
     drive_cache_dir=runners.DEFAULT_DRIVE_CACHE_DIR,
     trust_remote_code=False,
     extra_packages=None,
@@ -1348,9 +1348,12 @@ def run_phase(
         elif phase == "infer":
             script = _prepare_infer_script(runner, payload_dict, custom_infer_code)
         else:
+            effective_save_outputs = (
+                bool(use_drive_cache) if save_outputs_to_drive is None else bool(save_outputs_to_drive)
+            )
             script = runners.build_return_script(
                 locale=locale,
-                save_outputs_to_drive=bool(save_outputs_to_drive or use_drive_cache),
+                save_outputs_to_drive=effective_save_outputs,
                 drive_cache_dir=drive_cache_dir,
             )
     except ValueError as exc:

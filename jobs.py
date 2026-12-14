@@ -1611,7 +1611,7 @@ class Jobs:
                 if k in body and body[k] is not None
             }
             infer_payload["_job_id"] = row["id"]
-            infer_payload["_save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive") or row["use_drive_cache"])
+            infer_payload["_save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive", False))
 
             load_fp = self._load_fingerprint(row, body)
             can_skip_load = False
@@ -1718,9 +1718,9 @@ class Jobs:
                         if "locale" in sig.parameters or has_var_kw:
                             run_kwargs["locale"] = self._job_locale(row)
                         if "save_outputs_to_drive" in sig.parameters or has_var_kw:
-                            run_kwargs["save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive") or row["use_drive_cache"])
-                        need_drive_auth = (row["use_drive_cache"] and p in ("load", "return")) or (
-                            bool(row.get("save_outputs_to_drive")) and p == "return"
+                            run_kwargs["save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive", False))
+                        need_drive_auth = (row["use_drive_cache"] and p == "load") or (
+                            bool(row.get("save_outputs_to_drive", False)) and p == "return"
                         )
                         if need_drive_auth:
                             if p == "return" and callable(getattr(self.backend, "drive_api_credentials", None)):
