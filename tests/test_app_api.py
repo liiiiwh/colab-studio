@@ -1065,6 +1065,17 @@ class AppHttpIntegrationTests(unittest.TestCase):
             self.server.pi.chat = orig_chat2
 
     def test_delete_single_job_and_clear_run_history_http_endpoints(self):
+        from tests.test_drive_state import FakeDriveSession
+        import drive_state
+
+        fake_drive = FakeDriveSession()
+        self.fake_backend.credentials = lambda: SimpleNamespace(
+            get=fake_drive.get,
+            post=fake_drive.post,
+            patch=fake_drive.patch,
+            delete=fake_drive.delete,
+            close=lambda: None,
+        )
         auth = {"Authorization": f"Bearer {self.server.key}"}
         # Seed three finished jobs across two notebooks and one active job
         j1 = uuid4().hex
@@ -1090,32 +1101,51 @@ class AppHttpIntegrationTests(unittest.TestCase):
                     "stages": {},
                 }
 
+        # Seed matching Drive output folders for j1, j2, j3
+        mgr = drive_state.DriveStateManager(
+            self.server.data_dir,
+            self.server.data_dir / "pi-agent",
+            self.server.data_dir / "notebooks",
+        )
+        self.server.drive_state = mgr
+        out_fid = mgr._resolve_subdir(fake_drive, "outputs", create=True)
+        for jid in (j1, j2, j3):
+            mgr._ensure_folder(fake_drive, out_fid, jid, create=True)
+
         # DELETE /api/jobs/<active> -> 409 job_active
         st_act, _, raw_act = self._req(f"/api/jobs/{j_run}", method="DELETE", headers=auth)
         self.assertEqual(st_act, 409, raw_act.decode())
         self.assertEqual(json.loads(raw_act)["code"], "job_active")
 
-        # DELETE /api/jobs/<finished> -> 200
+        # DELETE /api/jobs/<finished> -> 200 and also removes Drive outputs/<j1>/
         st_del, _, raw_del = self._req(f"/api/jobs/{j1}", method="DELETE", headers=auth)
         self.assertEqual(st_del, 200, raw_del.decode())
-        self.assertEqual(json.loads(raw_del), {"deleted": True, "id": j1})
+        del_payload = json.loads(raw_del)
+        self.assertTrue(del_payload["deleted"])
+        self.assertEqual(del_payload["id"], j1)
+        self.assertEqual(del_payload["drive_cleanup"]["deleted_job_ids"], [j1])
         self.assertNotIn(j1, self.job_queue.rows)
+        rem_after_1 = {c["name"] for c in mgr._drive_list_children(fake_drive, out_fid, mime_type=drive_state.FOLDER_MIME)}
+        self.assertEqual(rem_after_1, {j2, j3})
 
         # Deleting again -> 404 job_not_found
         st_nf, _, raw_nf = self._req(f"/api/jobs/{j1}", method="DELETE", headers=auth)
         self.assertEqual(st_nf, 404, raw_nf.decode())
         self.assertEqual(json.loads(raw_nf)["code"], "job_not_found")
 
-        # DELETE /api/jobs?notebook_id=nb-hist-a -> deletes j2, skips j_run, keeps j3
+        # DELETE /api/jobs?notebook_id=nb-hist-a -> deletes j2 locally + on Drive, skips j_run, keeps j3
         st_clr, _, raw_clr = self._req("/api/jobs?notebook_id=nb-hist-a", method="DELETE", headers=auth)
         self.assertEqual(st_clr, 200, raw_clr.decode())
         clr = json.loads(raw_clr)
         self.assertEqual(clr["deleted"], 1)
         self.assertEqual(clr["deleted_ids"], [j2])
         self.assertEqual(clr["skipped_active"], 1)
+        self.assertEqual(clr["drive_cleanup"]["deleted_job_ids"], [j2])
         self.assertNotIn(j2, self.job_queue.rows)
         self.assertIn(j_run, self.job_queue.rows)
         self.assertIn(j3, self.job_queue.rows)
+        rem_after_2 = {c["name"] for c in mgr._drive_list_children(fake_drive, out_fid, mime_type=drive_state.FOLDER_MIME)}
+        self.assertEqual(rem_after_2, {j3})
 
     def test_account_auto_discovers_unmanaged_gpu_adopt_endpoint_and_notebook_delete_detaches(self):
         from tests.test_drive_state import FakeDriveSession

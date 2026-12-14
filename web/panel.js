@@ -3991,7 +3991,7 @@
                 if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
                 delBtn.disabled = true;
                 try {
-                  await api(`jobs/${encodeURIComponent(item.id)}`, "DELETE");
+                  const delRes = await api(`jobs/${encodeURIComponent(item.id)}`, "DELETE");
                   jobsList = jobsList.filter((j) => j.id !== item.id);
                   knownJobStatuses.delete(item.id);
                   if (selectedJobId === item.id) {
@@ -3999,6 +3999,15 @@
                   }
                   renderJobArea();
                   renderNotebookList();
+                  if (delRes?.drive_cleanup && delRes.drive_cleanup.ok === false && !delRes.drive_cleanup.skipped) {
+                    notice(
+                      L(
+                        `Deleted local run, but Google Drive cleanup failed: ${delRes.drive_cleanup.error || "unknown error"}`,
+                        `已删除本地记录，但清理 Google Drive 产物失败：${delRes.drive_cleanup.error || "未知错误"}`
+                      ),
+                      true
+                    );
+                  }
                 } catch (err) {
                   delBtn.disabled = false;
                   notice(L(`Failed to delete run: ${formatError(err)}`, `删除运行记录失败：${formatError(err)}`), true);
@@ -5968,7 +5977,26 @@
           renderJobArea();
           renderNotebookList();
           const count = Number(res?.deleted ?? deletedIds.size);
-          notice(L(`Cleared ${count} run record(s)`, `已清空 ${count} 条运行记录`));
+          const driveFail = res?.drive_cleanup && res.drive_cleanup.ok === false && !res.drive_cleanup.skipped;
+          if (driveFail) {
+            notice(
+              L(
+                `Cleared ${count} local run(s), but Google Drive cleanup failed: ${res.drive_cleanup.error || "unknown error"}`,
+                `已清空 ${count} 条本地记录，但清理 Google Drive 产物失败：${res.drive_cleanup.error || "未知错误"}`
+              ),
+              true
+            );
+          } else {
+            const driveCount = Number(res?.drive_cleanup?.deleted || 0);
+            notice(
+              driveCount > 0
+                ? L(
+                    `Cleared ${count} run record(s) and ${driveCount} Google Drive output folder(s)`,
+                    `已清空 ${count} 条运行记录及 ${driveCount} 个 Google Drive 产物目录`
+                  )
+                : L(`Cleared ${count} run record(s)`, `已清空 ${count} 条运行记录`)
+            );
+          }
         } catch (err) {
           notice(L(`Failed to clear run history: ${formatError(err)}`, `清空运行记录失败：${formatError(err)}`), true);
         } finally {

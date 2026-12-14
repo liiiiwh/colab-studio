@@ -350,6 +350,34 @@ class DriveStateSyncTests(unittest.TestCase):
             self.assertTrue(reloaded["use_drive_cache"])
             self.assertFalse(reloaded["save_outputs_to_drive"])
 
+    def test_delete_job_outputs_and_prune_orphan_job_outputs(self):
+        fake_drive = FakeDriveSession()
+        j1 = "a" * 32
+        j2 = "b" * 32
+        j3 = "c" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            mgr = drive_state.DriveStateManager(p, p / "pi", p / "notebooks")
+            out_fid = mgr._resolve_subdir(fake_drive, "outputs", create=True)
+            mgr._ensure_folder(fake_drive, out_fid, j1, create=True)
+            mgr._ensure_folder(fake_drive, out_fid, j2, create=True)
+            mgr._ensure_folder(fake_drive, out_fid, j3, create=True)
+            mgr._ensure_folder(fake_drive, out_fid, "manual-notes", create=True)
+
+            # Delete single job output folder j1
+            res1 = mgr.delete_job_outputs(fake_drive, [j1, "not-a-job-id"])
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["deleted_job_ids"], [j1])
+            names_after_1 = {c["name"] for c in mgr._drive_list_children(fake_drive, out_fid, mime_type=drive_state.FOLDER_MIME)}
+            self.assertEqual(names_after_1, {j2, j3, "manual-notes"})
+
+            # Prune orphans keeping only j3 -> deletes j2, leaves j3 and non-job folder untouched
+            res2 = mgr.prune_orphan_job_outputs(fake_drive, {j3})
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["deleted_job_ids"], [j2])
+            names_after_2 = {c["name"] for c in mgr._drive_list_children(fake_drive, out_fid, mime_type=drive_state.FOLDER_MIME)}
+            self.assertEqual(names_after_2, {j3, "manual-notes"})
+
 
 if __name__ == "__main__":
     unittest.main()

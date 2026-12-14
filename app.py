@@ -1161,11 +1161,26 @@ class Handler(BaseHTTPRequestHandler):
             if method == "DELETE":
                 body = self.optional_body(4096)
                 nb_filter = query.get("notebook_id", [None])[0] or body.get("notebook_id")
-                return self.send(200, s.jobs.clear_history(notebook_id=nb_filter))
+                res = s.jobs.clear_history(notebook_id=nb_filter)
+                deleted_ids = res.get("deleted_ids") or []
+                if deleted_ids:
+                    drive_res = drive_mgr.sync_best_effort(
+                        backend,
+                        lambda sess: drive_mgr.delete_job_outputs(sess, deleted_ids),
+                    )
+                else:
+                    drive_res = {"ok": True, "deleted": 0, "deleted_job_ids": []}
+                return self.send(200, {**res, "drive_cleanup": drive_res})
 
         match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})(/cancel)?", path)
         if match and method == "DELETE" and not match.group(2):
-            return self.send(200, s.jobs.delete(match.group(1)))
+            target_jid = match.group(1)
+            res = s.jobs.delete(target_jid)
+            drive_res = drive_mgr.sync_best_effort(
+                backend,
+                lambda sess: drive_mgr.delete_job_outputs(sess, [target_jid]),
+            )
+            return self.send(200, {**res, "drive_cleanup": drive_res})
         if match and (method, bool(match.group(2))) in {("GET", False), ("POST", True)}:
             if method == "GET" and not primary:
                 s.jobs.mark_ui_active()

@@ -4238,7 +4238,13 @@ test("Slice 31: Run History supports deleting individual finished runs and clear
         clearedCalls.push(req.url);
         return {
           status: 200,
-          data: { deleted: 1, deleted_ids: [doneId2], skipped_active: 1, notebook_id: "nb-hist" },
+          data: {
+            deleted: 1,
+            deleted_ids: [doneId2],
+            skipped_active: 1,
+            notebook_id: "nb-hist",
+            drive_cleanup: { ok: true, deleted: 1, deleted_job_ids: [doneId2] },
+          },
         };
       },
     }),
@@ -4267,6 +4273,7 @@ test("Slice 31: Run History supports deleting individual finished runs and clear
   assert.equal(h.$("nb-jobs-list").querySelectorAll(".job-pill").length, 1);
   assert.equal(h.$("nb-jobs-list").querySelectorAll(".job-pill-del").length, 0);
   assert.equal(h.$("btn-clear-jobs").hidden, true);
+  assert.match(h.$("notice").textContent, /1 Google Drive output folder/);
 
   h.app.destroy();
 });

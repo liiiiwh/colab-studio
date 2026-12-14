@@ -383,14 +383,24 @@ class DriveStateManager:
             clauses.insert(0, f"name = '{_drive_query_escape(name)}'")
         if mime_type is not None:
             clauses.append(f"mimeType = '{_drive_query_escape(mime_type)}'")
-        resp = self._drive_get(
-            session,
-            DRIVE_FILES_URL,
-            params={"q": " and ".join(clauses), "fields": "files(id,name,mimeType,modifiedTime)", "pageSize": 200},
-            action="list_files",
-        )
-        data = resp.json() if hasattr(resp, "json") else {}
-        return list(data.get("files") or [])
+        q = " and ".join(clauses)
+        out: list[dict] = []
+        page_token: str | None = None
+        for _ in range(25):
+            params = {
+                "q": q,
+                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime)",
+                "pageSize": 200,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            resp = self._drive_get(session, DRIVE_FILES_URL, params=params, action="list_files")
+            data = resp.json() if hasattr(resp, "json") else {}
+            out.extend(list(data.get("files") or []))
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return out
 
     def _ensure_folder(self, session, parent_id: str, name: str, *, create: bool = True) -> str | None:
         cache_key = (parent_id, name)
@@ -618,6 +628,79 @@ class DriveStateManager:
             deleted = self._delete_named_file(session, sess_folder, f"{session_id}.jsonl")
         st = self._record_sync_status(ok=True)
         return {"ok": True, "deleted": deleted, "synced_at": st["synced_at"]}
+
+    def _delete_drive_item(self, session, file_id: str, label: str) -> None:
+        try:
+            resp = session.delete(
+                f"{DRIVE_FILES_URL}/{file_id}",
+                headers=self._quota_headers(),
+                timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            raise Problem(
+                503,
+                f"删除 Google Drive 目录 {label} 失败。",
+                code="drive_network_error",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        if getattr(resp, "status_code", 200) != 404:
+            _check_drive_response(resp, f"delete_item({label})")
+
+    def delete_job_outputs(self, session, job_ids: list[str] | set[str]) -> dict:
+        """Delete Drive outputs/<job_id>/ folder(s) for deleted run history records."""
+        valid_ids = {
+            str(jid).strip()
+            for jid in (job_ids or [])
+            if isinstance(jid, str) and re.fullmatch(r"[0-9a-f]{32}", jid.strip())
+        }
+        if not valid_ids:
+            return {"ok": True, "deleted": 0, "deleted_job_ids": []}
+        out_folder = self._resolve_subdir(session, "outputs", create=False)
+        if not out_folder:
+            return {"ok": True, "deleted": 0, "deleted_job_ids": []}
+        children = self._drive_list_children(session, out_folder, mime_type=FOLDER_MIME)
+        deleted_ids: list[str] = []
+        for item in children:
+            name = str(item.get("name") or "")
+            fid = item.get("id")
+            if name in valid_ids and isinstance(fid, str) and fid:
+                self._delete_drive_item(session, fid, f"outputs/{name}")
+                if name not in deleted_ids:
+                    deleted_ids.append(name)
+        st = self._record_sync_status(ok=True)
+        return {
+            "ok": True,
+            "deleted": len(deleted_ids),
+            "deleted_job_ids": deleted_ids,
+            "synced_at": st["synced_at"],
+        }
+
+    def prune_orphan_job_outputs(self, session, existing_job_ids: set[str] | list[str]) -> dict:
+        """Delete Drive outputs/<job_id>/ folders whose 32-hex job IDs no longer exist locally."""
+        keep = {
+            str(jid).strip()
+            for jid in (existing_job_ids or [])
+            if isinstance(jid, str) and re.fullmatch(r"[0-9a-f]{32}", jid.strip())
+        }
+        out_folder = self._resolve_subdir(session, "outputs", create=False)
+        if not out_folder:
+            return {"ok": True, "deleted": 0, "deleted_job_ids": []}
+        children = self._drive_list_children(session, out_folder, mime_type=FOLDER_MIME)
+        deleted_ids: list[str] = []
+        for item in children:
+            name = str(item.get("name") or "")
+            fid = item.get("id")
+            if re.fullmatch(r"[0-9a-f]{32}", name) and name not in keep and isinstance(fid, str) and fid:
+                self._delete_drive_item(session, fid, f"outputs/{name}")
+                if name not in deleted_ids:
+                    deleted_ids.append(name)
+        st = self._record_sync_status(ok=True)
+        return {
+            "ok": True,
+            "deleted": len(deleted_ids),
+            "deleted_job_ids": deleted_ids,
+            "synced_at": st["synced_at"],
+        }
 
     def pull_all(self, session) -> dict:
         """Pull newer Studio settings, Pi SDK configs, Notebooks, and Pi sessions from Google Drive."""
