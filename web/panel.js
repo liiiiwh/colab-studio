@@ -384,6 +384,7 @@
     "btn.modelConfig": ["Model", "模型配置"],
     "btn.clear": ["Clear", "清空"],
     "pi.globalSession": ["Global Session", "全局会话"],
+    "pi.autoDiagnose": ["Auto Fix", "自动排错"],
     "pi.autoGpuTest": ["Auto GPU Test", "自动 GPU 实测"],
     "pi.provider": ["Provider", "提供商"],
     "pi.model": ["Model", "模型"],
@@ -1328,6 +1329,7 @@
     let chatAttachments = [];
     let quickAttachments = [];
     let piAutoGpuTestUserToggled = false;
+    let piAutoDiagnoseUserToggled = false;
     const userInitiatedRunJobIds = new Set();
     const autoDiagnosedJobIds = new Set();
     const autofixBannerByNb = new Map();
@@ -1583,18 +1585,36 @@
       return el ? Boolean(el.checked) : true;
     }
 
+    function isPiAutoDiagnoseEnabled() {
+      const el = $("pi-auto-diagnose");
+      return el ? Boolean(el.checked) : true;
+    }
+
     function syncPiAutoGpuTestTooltip() {
       const lbl = $("pi-auto-gpu-test-label");
-      if (!lbl) return;
-      lbl.title = isPiAutoGpuTestEnabled()
-        ? L(
-            "Enabled: Pi Agent may automatically trigger Start Service / Run Test on GPU to verify fixes",
-            "已开启：Pi Agent 修复或适配后可自动在 GPU 上执行实测验证"
-          )
-        : L(
-            "Disabled: Pi Agent only runs static & read-only checks and will not trigger GPU tests",
-            "已关闭：Pi Agent 仅做静态与只读自检，不会自动发起 GPU 实测"
-          );
+      if (lbl) {
+        lbl.title = isPiAutoGpuTestEnabled()
+          ? L(
+              "Enabled: Pi Agent may automatically trigger Start Service / Run Test on GPU to verify fixes",
+              "已开启：Pi Agent 修复或适配后可自动在 GPU 上执行实测验证"
+            )
+          : L(
+              "Disabled: Pi Agent only runs static & read-only checks and will not trigger GPU tests",
+              "已关闭：Pi Agent 仅做静态与只读自检，不会自动发起 GPU 实测"
+            );
+      }
+      const diagLbl = $("pi-auto-diagnose-label");
+      if (diagLbl) {
+        diagLbl.title = isPiAutoDiagnoseEnabled()
+          ? L(
+              "Enabled: automatically inspect Run Test failures/anomalies with Pi Agent, update Notebook, and notify you",
+              "已开启：执行测试报错或日志异常时，自动让 Pi Agent 排查、更新 Notebook 并提醒"
+            )
+          : L(
+              "Disabled: Run Test failures will not auto-trigger Pi Agent (you can still click Fix with Pi manually)",
+              "已关闭：执行测试出错时不自动触发 Pi Agent（仍可手动点击「交给 Pi 修复」）"
+            );
+      }
     }
 
     function renderPiAutofixBanner() {
@@ -1649,6 +1669,9 @@
         if ($("pi-auto-gpu-test")) {
           localStore.setItem("panelPiAutoGpuTest", $("pi-auto-gpu-test").checked ? "1" : "0");
         }
+        if ($("pi-auto-diagnose")) {
+          localStore.setItem("panelPiAutoDiagnose", $("pi-auto-diagnose").checked ? "1" : "0");
+        }
       } catch {
         // Storage unavailable
       }
@@ -1672,6 +1695,10 @@
         const savedAutoGpuTest = localStore.getItem("panelPiAutoGpuTest");
         if ((savedAutoGpuTest === "0" || savedAutoGpuTest === "1") && $("pi-auto-gpu-test")) {
           $("pi-auto-gpu-test").checked = savedAutoGpuTest === "1";
+        }
+        const savedAutoDiag = localStore.getItem("panelPiAutoDiagnose");
+        if ((savedAutoDiag === "0" || savedAutoDiag === "1") && $("pi-auto-diagnose")) {
+          $("pi-auto-diagnose").checked = savedAutoDiag === "1";
         }
       } catch {
         // Storage unavailable
@@ -2042,6 +2069,12 @@
       if (typeof settings.pi_auto_gpu_test === "boolean" && $("pi-auto-gpu-test") && !piAutoGpuTestUserToggled) {
         if (isAuthoritative || localStore?.getItem("panelPiAutoGpuTest") == null) {
           $("pi-auto-gpu-test").checked = settings.pi_auto_gpu_test;
+          syncPiAutoGpuTestTooltip();
+        }
+      }
+      if (typeof settings.pi_auto_diagnose === "boolean" && $("pi-auto-diagnose") && !piAutoDiagnoseUserToggled) {
+        if (isAuthoritative || localStore?.getItem("panelPiAutoDiagnose") == null) {
+          $("pi-auto-diagnose").checked = settings.pi_auto_diagnose;
           syncPiAutoGpuTestTooltip();
         }
       }
@@ -4414,6 +4447,7 @@
 
     async function maybeAutoDiagnoseRunJob(job) {
       if (destroyed || !job?.id || !job.notebook_id) return;
+      if (!isPiAutoDiagnoseEnabled()) return;
       if (!userInitiatedRunJobIds.has(job.id) || autoDiagnosedJobIds.has(job.id)) return;
       const targetNb = notebooks.find((n) => n.id === job.notebook_id) || (activeNotebook?.id === job.notebook_id ? activeNotebook : null);
       const issue = detectJobRunIssues(job, targetNb);
@@ -5699,6 +5733,16 @@
 
     $("copy-curl").addEventListener("click", () => copyText($("snippet-curl").textContent, "curl"));
     $("copy-python").addEventListener("click", () => copyText($("snippet-python").textContent, "Python"));
+
+    if ($("pi-auto-diagnose")) {
+      $("pi-auto-diagnose").addEventListener("change", () => {
+        piAutoDiagnoseUserToggled = true;
+        const enabled = isPiAutoDiagnoseEnabled();
+        syncPiAutoGpuTestTooltip();
+        savePrefs();
+        persistStudioSettingsQuiet({ pi_auto_diagnose: enabled });
+      });
+    }
 
     if ($("pi-auto-gpu-test")) {
       $("pi-auto-gpu-test").addEventListener("change", () => {

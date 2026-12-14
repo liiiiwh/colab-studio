@@ -950,19 +950,23 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(st_pr, 200, pr_raw.decode())
         self.assertEqual(json.loads(pr_raw)["stdout"], "probed\n")
 
-        # Verify pi_auto_gpu_test setting persists and defaults auto_gpu_test on /api/notebooks/<id>/chat
+        # Verify pi_auto_gpu_test & pi_auto_diagnose settings persist and default auto_gpu_test on /api/notebooks/<id>/chat
         st_set0, _, set0 = self._req("/api/settings", headers=auth)
         self.assertEqual(st_set0, 200)
-        self.assertTrue(json.loads(set0)["pi_auto_gpu_test"])
+        parsed_set0 = json.loads(set0)
+        self.assertTrue(parsed_set0["pi_auto_gpu_test"])
+        self.assertTrue(parsed_set0["pi_auto_diagnose"])
 
         st_set1, _, set1 = self._req(
             "/api/settings",
             method="PUT",
             headers=auth,
-            body={"pi_auto_gpu_test": False},
+            body={"pi_auto_gpu_test": False, "pi_auto_diagnose": False},
         )
         self.assertEqual(st_set1, 200)
-        self.assertFalse(json.loads(set1)["settings"]["pi_auto_gpu_test"])
+        parsed_set1 = json.loads(set1)["settings"]
+        self.assertFalse(parsed_set1["pi_auto_gpu_test"])
+        self.assertFalse(parsed_set1["pi_auto_diagnose"])
 
         seen_chat_flags = []
         orig_chat = self.server.pi.chat

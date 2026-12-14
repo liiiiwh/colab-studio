@@ -3998,9 +3998,22 @@ test("Auto GPU Test toggle, Run Test auto-diagnosis + reminder banner, and rando
         if (runBodies.length === 1) {
           return { status: 202, data: { id, notebook_id: "nb-gen", status: "running", load_only: false } };
         }
+        if (runBodies.length === 2) {
+          return {
+            status: 200,
+            data: { id, notebook_id: "nb-gen", status: "succeeded", load_only: false, artifacts: [{ name: "ok.mp4", url: "/api/jobs/x/artifacts/ok.mp4" }], logs: [] },
+          };
+        }
         return {
           status: 200,
-          data: { id, notebook_id: "nb-gen", status: "succeeded", load_only: false, artifacts: [{ name: "ok.mp4", url: "/api/jobs/x/artifacts/ok.mp4" }], logs: [] },
+          data: {
+            id,
+            notebook_id: "nb-gen",
+            status: "failed",
+            load_only: false,
+            error_code: "remote_execution_error",
+            error: "Colab infer · RuntimeError: should not auto-trigger when Auto Fix is off",
+          },
         };
       },
       "GET /api/jobs/job-run-1": () => {
@@ -4073,6 +4086,16 @@ test("Auto GPU Test toggle, Run Test auto-diagnosis + reminder banner, and rando
   await h.$("run-form").dispatchEvent({ type: "submit" });
   assert.equal(runBodies.length, 2);
   assert.equal(runBodies[1].values.seed, 987654);
+
+  // Unchecking Auto Fix persists setting and stops automatic Pi diagnosis on failing Run Test
+  assert.equal(h.$("pi-auto-diagnose").checked, true);
+  h.$("pi-auto-diagnose").checked = false;
+  await h.$("pi-auto-diagnose").dispatchEvent({ type: "change" });
+  assert.equal(settingsPutCalls[settingsPutCalls.length - 1].pi_auto_diagnose, false);
+  await h.$("run-form").dispatchEvent({ type: "submit" });
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.equal(runBodies.length, 3);
+  assert.equal(chatCalls.length, 1, "Auto Fix disabled must NOT auto-invoke Pi on failed Run Test");
 
   h.app.destroy();
 });

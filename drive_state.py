@@ -195,6 +195,7 @@ class DriveStateManager:
             "drive_cache_dir": runners.DEFAULT_DRIVE_CACHE_DIR,
             "ui_locale": DEFAULT_LOCALE,
             "pi_auto_gpu_test": True,
+            "pi_auto_diagnose": True,
             "hf_token": None,
             "updated_at": None,
         }
@@ -226,6 +227,7 @@ class DriveStateManager:
             "drive_cache_dir": raw.get("drive_cache_dir") or runners.DEFAULT_DRIVE_CACHE_DIR,
             "ui_locale": ui_locale,
             "pi_auto_gpu_test": bool(raw.get("pi_auto_gpu_test", True)),
+            "pi_auto_diagnose": bool(raw.get("pi_auto_diagnose", True)),
             "has_hf_token": bool(raw.get("hf_token")),
             "updated_at": raw.get("updated_at"),
             "drive_sync": dict(self.last_sync),
@@ -260,6 +262,8 @@ class DriveStateManager:
                 cur["use_drive_cache"] = bool(patch["use_drive_cache"])
             if "pi_auto_gpu_test" in patch and patch["pi_auto_gpu_test"] is not None:
                 cur["pi_auto_gpu_test"] = bool(patch["pi_auto_gpu_test"])
+            if "pi_auto_diagnose" in patch and patch["pi_auto_diagnose"] is not None:
+                cur["pi_auto_diagnose"] = bool(patch["pi_auto_diagnose"])
             if "drive_cache_dir" in patch and patch["drive_cache_dir"] is not None:
                 try:
                     new_dir = runners.validate_drive_cache_dir(patch["drive_cache_dir"])
