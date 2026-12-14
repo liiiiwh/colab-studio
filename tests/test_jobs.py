@@ -1232,6 +1232,70 @@ class JobLifecycleSliceTests(unittest.TestCase):
             self.executor.mount_drive = orig_mount
             self.executor.run_phase = orig_run
 
+    def test_delete_and_clear_run_history_removes_files_and_protects_active_jobs(self):
+        # Submit and finish two jobs on nb-a and one on nb-b
+        j_a1 = self._wait(self.queue.submit(self._body(notebook_id="nb-a", model="org/m-a")))
+        j_a2 = self._wait(self.queue.submit(self._body(notebook_id="nb-a", model="org/m-a")))
+        j_b1 = self._wait(self.queue.submit(self._body(notebook_id="nb-b", model="org/m-b")))
+        self.assertEqual(j_a1["status"], "succeeded")
+        self.assertEqual(j_a2["status"], "succeeded")
+        self.assertEqual(j_b1["status"], "succeeded")
+
+        # Create a fake artifact file for j_a1 to ensure artifacts/<id>/ is also cleaned up
+        art_dir = self.queue.artifacts_dir / j_a1["id"]
+        art_dir.mkdir(parents=True, exist_ok=True)
+        (art_dir / "out.png").write_bytes(b"png")
+        job_file_a1 = self.queue.folder / f"job-{j_a1['id']}.json"
+        self.assertTrue(job_file_a1.exists())
+
+        # Delete single finished job
+        del_res = self.queue.delete(j_a1["id"])
+        self.assertEqual(del_res, {"deleted": True, "id": j_a1["id"]})
+        self.assertNotIn(j_a1["id"], self.queue.rows)
+        self.assertFalse(job_file_a1.exists())
+        self.assertFalse(art_dir.exists())
+
+        # Deleting a non-existent ID raises 404 job_not_found
+        with self.assertRaises(Problem) as ctx_nf:
+            self.queue.delete(j_a1["id"])
+        self.assertEqual(ctx_nf.exception.status, 404)
+        self.assertEqual(ctx_nf.exception.code, "job_not_found")
+
+        # Inject a running job and a cleanup_pending job on nb-a -> both must be protected (409)
+        running_id = uuid4().hex
+        cleanup_id = uuid4().hex
+        with self.queue.changed:
+            self.queue.rows[running_id] = {
+                "id": running_id,
+                "notebook_id": "nb-a",
+                "status": "running",
+                "resource_state": "assigned",
+            }
+            self.queue.rows[cleanup_id] = {
+                "id": cleanup_id,
+                "notebook_id": "nb-a",
+                "status": "failed",
+                "resource_state": "cleanup_pending",
+            }
+
+        for protected_id in (running_id, cleanup_id):
+            with self.assertRaises(Problem) as ctx_act:
+                self.queue.delete(protected_id)
+            self.assertEqual(ctx_act.exception.status, 409)
+            self.assertEqual(ctx_act.exception.code, "job_active")
+
+        # clear_history(notebook_id="nb-a") deletes j_a2, skips running+cleanup_pending, leaves j_b1 untouched
+        clr_res = self.queue.clear_history(notebook_id="nb-a")
+        self.assertEqual(clr_res["deleted"], 1)
+        self.assertEqual(clr_res["deleted_ids"], [j_a2["id"]])
+        self.assertEqual(clr_res["skipped_active"], 2)
+        self.assertEqual(clr_res["notebook_id"], "nb-a")
+        self.assertNotIn(j_a2["id"], self.queue.rows)
+        self.assertFalse((self.queue.folder / f"job-{j_a2['id']}.json").exists())
+        self.assertIn(running_id, self.queue.rows)
+        self.assertIn(cleanup_id, self.queue.rows)
+        self.assertIn(j_b1["id"], self.queue.rows)
+
 
 if __name__ == "__main__":
     unittest.main()

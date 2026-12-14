@@ -636,6 +636,74 @@ class Jobs:
                 "jobs": [self.snapshot(r) for r in reversed(self.rows.values())],
             }
 
+    def _remove_job_files(self, job_id: str) -> None:
+        job_file = self.folder / f"job-{job_id}.json"
+        try:
+            job_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        art_dir = self.artifacts_dir / job_id
+        if art_dir.exists():
+            shutil.rmtree(art_dir, ignore_errors=True)
+
+    def _is_job_deletable(self, row: dict) -> bool:
+        jid = row.get("id")
+        if row.get("status") not in TERMINAL:
+            return False
+        if jid in self.active_ids or jid == self.active:
+            return False
+        if row.get("resource_state") == "cleanup_pending":
+            return False
+        return True
+
+    def delete(self, job_id: str) -> dict:
+        loc = self._job_locale()
+        if not re.fullmatch(r"[0-9a-f]{32}", str(job_id or "")):
+            raise Problem(400, _loc(loc, "Invalid job ID.", "无效的任务 ID。"), code="invalid_job_id")
+        with self.changed:
+            row = self.rows.get(job_id)
+            if row is None:
+                raise Problem(404, _loc(loc, "Job not found.", "未找到任务。"), code="job_not_found")
+            if not self._is_job_deletable(row):
+                raise Problem(
+                    409,
+                    _loc(
+                        loc,
+                        "Active jobs or jobs pending GPU cleanup cannot be deleted.",
+                        "运行中或待核实释放的任务暂不支持删除。",
+                    ),
+                    code="job_active",
+                )
+            self.rows.pop(job_id, None)
+            self.events.pop(job_id, None)
+            self._remove_job_files(job_id)
+        return {"deleted": True, "id": job_id}
+
+    def clear_history(self, notebook_id: str | None = None) -> dict:
+        target_nb = str(notebook_id).strip() if isinstance(notebook_id, str) and notebook_id.strip() else None
+        removed: list[str] = []
+        skipped_active = 0
+        with self.changed:
+            for jid in list(self.rows.keys()):
+                row = self.rows.get(jid)
+                if row is None:
+                    continue
+                if target_nb is not None and row.get("notebook_id") != target_nb:
+                    continue
+                if not self._is_job_deletable(row):
+                    skipped_active += 1
+                    continue
+                self.rows.pop(jid, None)
+                self.events.pop(jid, None)
+                self._remove_job_files(jid)
+                removed.append(jid)
+        return {
+            "deleted": len(removed),
+            "deleted_ids": removed,
+            "skipped_active": skipped_active,
+            "notebook_id": target_nb,
+        }
+
     def artifact_path(self, job_id, filename):
         if not re.fullmatch(r"[0-9a-f]{32}", str(job_id)) or not SAFE_FILENAME_RE.fullmatch(str(filename)):
             raise Problem(400, "无效的产物路径。")

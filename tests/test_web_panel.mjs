@@ -4192,6 +4192,85 @@ test("Pi Agent supports mid-run message steering and stop button while executing
   h.app.destroy();
 });
 
+test("Slice 31: Run History supports deleting individual finished runs and clearing history while protecting active runs", async () => {
+  const nb = {
+    id: "nb-hist",
+    title: "History Model",
+    kind: "inference",
+    model: "org/hist",
+    runner: "custom",
+    recommended_gpu: "L4",
+    recommended_shape: "SHAPE_STANDARD",
+    min_vram_gb: 24,
+    load_code: "STATE['ok'] = True",
+    run_code: "RESULT = 'ok'",
+    ui_schema: { inputs: [], hud: [], output_type: "text", notes: "" },
+    chat_history: [],
+  };
+  const activeId = "11111111111111111111111111111111";
+  const doneId1 = "22222222222222222222222222222222";
+  const doneId2 = "33333333333333333333333333333333";
+  const deletedSingle = [];
+  const clearedCalls = [];
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "GET /api/jobs": {
+        status: 200,
+        data: {
+          active_id: activeId,
+          active_ids: [activeId],
+          warm_runtime: null,
+          warm_runtimes: [],
+          jobs: [
+            { id: activeId, notebook_id: "nb-hist", status: "running", phase: "infer", logs: ["running"] },
+            { id: doneId1, notebook_id: "nb-hist", status: "succeeded", phase: "return", logs: ["ok1"] },
+            { id: doneId2, notebook_id: "nb-hist", status: "failed", phase: "infer", logs: ["err2"] },
+          ],
+        },
+      },
+      [`DELETE /api/jobs/${doneId1}`]: () => {
+        deletedSingle.push(doneId1);
+        return { status: 200, data: { deleted: true, id: doneId1 } };
+      },
+      "DELETE /api/jobs?notebook_id=nb-hist": (req) => {
+        clearedCalls.push(req.url);
+        return {
+          status: 200,
+          data: { deleted: 1, deleted_ids: [doneId2], skipped_active: 1, notebook_id: "nb-hist" },
+        };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  assert.equal(h.$("nb-jobs-section").hidden, false);
+  assert.equal(h.$("btn-clear-jobs").hidden, false);
+  // 3 job pills, only 2 finished ones have delete (×) buttons
+  assert.equal(h.$("nb-jobs-list").querySelectorAll(".job-pill").length, 3);
+  const delBtns = h.$("nb-jobs-list").querySelectorAll(".job-pill-del");
+  assert.equal(delBtns.length, 2, "running job must not render a delete button");
+
+  // Delete the first finished job (doneId1)
+  await delBtns[0].click();
+  assert.deepEqual(deletedSingle, [doneId1]);
+  assert.equal(h.$("nb-jobs-list").querySelectorAll(".job-pill").length, 2);
+  assert.equal(h.$("nb-jobs-list").querySelectorAll(".job-pill-del").length, 1);
+
+  // Clear remaining finished run history for this Notebook
+  await h.$("btn-clear-jobs").click();
+  assert.equal(clearedCalls.length, 1);
+  assert.match(clearedCalls[0], /notebook_id=nb-hist/);
+  // Only the running job remains; Clear button hides because no finished runs remain
+  assert.equal(h.$("nb-jobs-list").querySelectorAll(".job-pill").length, 1);
+  assert.equal(h.$("nb-jobs-list").querySelectorAll(".job-pill-del").length, 0);
+  assert.equal(h.$("btn-clear-jobs").hidden, true);
+
+  h.app.destroy();
+});
+
 
 
 

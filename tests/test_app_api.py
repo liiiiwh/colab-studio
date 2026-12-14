@@ -1064,6 +1064,59 @@ class AppHttpIntegrationTests(unittest.TestCase):
         finally:
             self.server.pi.chat = orig_chat2
 
+    def test_delete_single_job_and_clear_run_history_http_endpoints(self):
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+        # Seed three finished jobs across two notebooks and one active job
+        j1 = uuid4().hex
+        j2 = uuid4().hex
+        j3 = uuid4().hex
+        j_run = uuid4().hex
+        with self.job_queue.changed:
+            for jid, nb_id, status in (
+                (j1, "nb-hist-a", "succeeded"),
+                (j2, "nb-hist-a", "failed"),
+                (j3, "nb-hist-b", "succeeded"),
+                (j_run, "nb-hist-a", "running"),
+            ):
+                self.job_queue.rows[jid] = {
+                    "id": jid,
+                    "notebook_id": nb_id,
+                    "model": "org/m",
+                    "runner": "transformers",
+                    "status": status,
+                    "phase": "return" if status == "succeeded" else "infer",
+                    "resource_state": "assigned" if status == "running" else "released",
+                    "logs": [],
+                    "stages": {},
+                }
+
+        # DELETE /api/jobs/<active> -> 409 job_active
+        st_act, _, raw_act = self._req(f"/api/jobs/{j_run}", method="DELETE", headers=auth)
+        self.assertEqual(st_act, 409, raw_act.decode())
+        self.assertEqual(json.loads(raw_act)["code"], "job_active")
+
+        # DELETE /api/jobs/<finished> -> 200
+        st_del, _, raw_del = self._req(f"/api/jobs/{j1}", method="DELETE", headers=auth)
+        self.assertEqual(st_del, 200, raw_del.decode())
+        self.assertEqual(json.loads(raw_del), {"deleted": True, "id": j1})
+        self.assertNotIn(j1, self.job_queue.rows)
+
+        # Deleting again -> 404 job_not_found
+        st_nf, _, raw_nf = self._req(f"/api/jobs/{j1}", method="DELETE", headers=auth)
+        self.assertEqual(st_nf, 404, raw_nf.decode())
+        self.assertEqual(json.loads(raw_nf)["code"], "job_not_found")
+
+        # DELETE /api/jobs?notebook_id=nb-hist-a -> deletes j2, skips j_run, keeps j3
+        st_clr, _, raw_clr = self._req("/api/jobs?notebook_id=nb-hist-a", method="DELETE", headers=auth)
+        self.assertEqual(st_clr, 200, raw_clr.decode())
+        clr = json.loads(raw_clr)
+        self.assertEqual(clr["deleted"], 1)
+        self.assertEqual(clr["deleted_ids"], [j2])
+        self.assertEqual(clr["skipped_active"], 1)
+        self.assertNotIn(j2, self.job_queue.rows)
+        self.assertIn(j_run, self.job_queue.rows)
+        self.assertIn(j3, self.job_queue.rows)
+
 
 if __name__ == "__main__":
     unittest.main()

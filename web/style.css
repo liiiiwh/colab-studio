@@ -760,20 +760,55 @@ body {
   overflow-y: auto;
 }
 
-.job-pill {
-  background: var(--surface-subtle);
-  color: var(--text-secondary);
+.job-pill-wrap {
+  display: inline-flex;
+  align-items: center;
   border: 1px solid var(--border);
   border-radius: 0.4rem;
-  padding: 0.26rem 0.55rem;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.job-pill-wrap.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.job-pill {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 0;
+  border-radius: 0;
+  padding: 0.24rem 0.5rem;
   font-size: 0.78rem;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
+.job-pill:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
 .job-pill.is-active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
   color: var(--accent);
+  font-weight: 600;
+}
+
+.job-pill-del {
+  background: transparent;
+  color: var(--text-muted);
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  padding: 0.22rem 0.36rem;
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
+.job-pill-del:hover:not(:disabled) {
+  background: var(--err-bg);
+  color: var(--err-text);
 }
 
 .drive-output-pill {

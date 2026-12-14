@@ -356,6 +356,7 @@
     "btn.stop": ["Stop", "停止"],
     "section.liveMetrics": ["Live Metrics", "实时指标"],
     "section.runHistory": ["Run History", "运行记录"],
+    "btn.clearHistory": ["Clear", "清空"],
     "drawer.scripts": ["Scripts & Config", "脚本与配置"],
     "edit.title": ["Title", "标题"],
     "edit.kind": ["Kind", "类型"],
@@ -3838,26 +3839,63 @@
       // Recent runs strip for active Notebook
       const nbJobs = getJobsForActiveNotebook();
       const jobsSec = $("nb-jobs-section");
-      if (nbJobs.length > 1) {
+      const clearBtn = $("btn-clear-jobs");
+      if (nbJobs.length > 0) {
         jobsSec.hidden = false;
+        const isJobDeletable = (item) =>
+          !["queued", "running", "cancelling"].includes(item.status) &&
+          item.resource_state !== "cleanup_pending";
+        const hasDeletable = nbJobs.some(isJobDeletable);
+        if (clearBtn) {
+          clearBtn.hidden = !hasDeletable;
+          clearBtn.disabled = !hasDeletable;
+        }
         $("nb-jobs-list").replaceChildren(
-          ...nbJobs.slice(0, 8).map((item) => {
+          ...nbJobs.slice(0, 12).map((item) => {
+            const isActiveItem = Boolean(job && item.id === job.id);
+            const canDeleteItem = isJobDeletable(item);
+            const wrap = makeEl("span", "", isActiveItem ? "job-pill-wrap is-active" : "job-pill-wrap");
             const btn = makeEl(
               "button",
               `${item.id.slice(0, 8)} · ${getStatusLabel(item.status)}`,
-              "job-pill"
+              isActiveItem ? "job-pill is-active" : "job-pill"
             );
             btn.type = "button";
-            if (job && item.id === job.id) btn.classList.add("is-active");
             btn.addEventListener("click", () => {
               selectedJobId = item.id;
               renderJobArea();
             });
-            return btn;
+            wrap.append(btn);
+            if (canDeleteItem) {
+              const delBtn = makeEl("button", "×", "job-pill-del");
+              delBtn.type = "button";
+              delBtn.title = L("Delete run record", "删除该条运行记录");
+              delBtn.setAttribute("aria-label", L("Delete run record", "删除该条运行记录"));
+              delBtn.addEventListener("click", async (ev) => {
+                if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+                delBtn.disabled = true;
+                try {
+                  await api(`jobs/${encodeURIComponent(item.id)}`, "DELETE");
+                  jobsList = jobsList.filter((j) => j.id !== item.id);
+                  knownJobStatuses.delete(item.id);
+                  if (selectedJobId === item.id) {
+                    selectedJobId = null;
+                  }
+                  renderJobArea();
+                  renderNotebookList();
+                } catch (err) {
+                  delBtn.disabled = false;
+                  notice(L(`Failed to delete run: ${formatError(err)}`, `删除运行记录失败：${formatError(err)}`), true);
+                }
+              });
+              wrap.append(delBtn);
+            }
+            return wrap;
           })
         );
       } else {
         jobsSec.hidden = true;
+        if (clearBtn) clearBtn.hidden = true;
         $("nb-jobs-list").replaceChildren();
       }
     }
@@ -5782,6 +5820,41 @@
         renderServiceStatus();
       }
     });
+
+    if ($("btn-clear-jobs")) {
+      $("btn-clear-jobs").addEventListener("click", async () => {
+        if (!activeNotebook?.id) return;
+        const targetNbId = activeNotebook.id;
+        $("btn-clear-jobs").disabled = true;
+        try {
+          const res = await api(`jobs?notebook_id=${encodeURIComponent(targetNbId)}`, "DELETE");
+          const deletedIds = new Set(Array.isArray(res?.deleted_ids) ? res.deleted_ids : []);
+          if (deletedIds.size > 0) {
+            jobsList = jobsList.filter((j) => !deletedIds.has(j.id));
+            for (const jid of deletedIds) knownJobStatuses.delete(jid);
+            if (selectedJobId && deletedIds.has(selectedJobId)) {
+              selectedJobId = null;
+            }
+          } else {
+            jobsList = jobsList.filter(
+              (j) =>
+                j.notebook_id !== targetNbId ||
+                ["queued", "running", "cancelling"].includes(j.status) ||
+                j.resource_state === "cleanup_pending"
+            );
+            selectedJobId = null;
+          }
+          renderJobArea();
+          renderNotebookList();
+          const count = Number(res?.deleted ?? deletedIds.size);
+          notice(L(`Cleared ${count} run record(s)`, `已清空 ${count} 条运行记录`));
+        } catch (err) {
+          notice(L(`Failed to clear run history: ${formatError(err)}`, `清空运行记录失败：${formatError(err)}`), true);
+        } finally {
+          renderJobArea();
+        }
+      });
+    }
 
     $("btn-cancel").addEventListener("click", async () => {
       const job = getDisplayedJob();
