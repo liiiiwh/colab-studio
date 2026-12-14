@@ -258,7 +258,17 @@ class FakeElement {
 
   get options() {
     if (this.tagName !== "SELECT") return [];
-    return this.children.filter((c) => c.tagName === "OPTION");
+    const out = [];
+    for (const c of this.children) {
+      if (c.tagName === "OPTION") {
+        out.push(c);
+      } else if (c.tagName === "OPTGROUP" && Array.isArray(c.children)) {
+        for (const sub of c.children) {
+          if (sub.tagName === "OPTION") out.push(sub);
+        }
+      }
+    }
+    return out;
   }
 
   get length() {
@@ -3803,6 +3813,119 @@ test("Slice 25: Paste images/files in Pi chat & quick-create, and render sandbox
   assert.equal(createBodies[0].attachments.length, 1);
   assert.equal(createBodies[0].attachments[0].name, "infer.py");
   assert.equal(h.$("quick-attachments").hidden, true);
+
+  h.app.destroy();
+});
+
+test("GPU dropdown lists qualifying existing warm GPUs to reuse without overwriting Notebook recommended_gpu", async () => {
+  const nbA = {
+    id: "nb-a100",
+    title: "LTX-2.5",
+    kind: "inference",
+    model: "ChrisColeTech/LTX-2.5",
+    runner: "custom",
+    recommended_gpu: "AUTO",
+    min_vram_gb: 70,
+    ui_schema: { inputs: [{ name: "prompt", label: "Prompt", type: "textarea", target: "prompt" }], hud: [], output_type: "video" },
+    chat_history: [],
+  };
+  const nbSmall = {
+    id: "nb-t4",
+    title: "Small T4",
+    kind: "inference",
+    model: "org/small",
+    runner: "custom",
+    recommended_gpu: "T4",
+    min_vram_gb: 16,
+    ui_schema: { inputs: [{ name: "prompt", label: "Prompt", type: "textarea", target: "prompt" }], hud: [], output_type: "text" },
+    chat_history: [],
+  };
+  const nbTarget = {
+    id: "nb-target",
+    title: "Target 24GB",
+    kind: "inference",
+    model: "org/target-24g",
+    runner: "custom",
+    recommended_gpu: "AUTO",
+    min_vram_gb: 24,
+    ui_schema: { inputs: [{ name: "prompt", label: "Prompt", type: "textarea", target: "prompt" }], hud: [], output_type: "image" },
+    chat_history: [],
+  };
+
+  const startBodies = [];
+  const putNbCalls = [];
+  const warmRuntimes = [
+    {
+      endpoint: "ep-a100",
+      notebook_id: "nb-a100",
+      gpu: "NVIDIA A100-SXM4-80GB",
+      spec: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
+      state: "idle",
+      keep_alive_seconds: -1,
+      always_on: true,
+      model: "ChrisColeTech/LTX-2.5",
+    },
+    {
+      endpoint: "ep-t4",
+      notebook_id: "nb-t4",
+      gpu: "Tesla T4",
+      spec: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" },
+      state: "idle",
+      keep_alive_seconds: -1,
+      always_on: true,
+      model: "org/small",
+    },
+  ];
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/account": {
+        status: 200,
+        data: {
+          connected: true,
+          email: "u@example.com",
+          tier: "PRO",
+          specs: [
+            { key: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" }, eligible: true, vram_gb: 16 },
+            { key: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" }, eligible: true, vram_gb: 24 },
+            { key: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" }, eligible: true, vram_gb: 80 },
+          ],
+        },
+      },
+      "GET /api/runtime": { status: 200, data: { warm: warmRuntimes[0], runtimes: warmRuntimes } },
+      "GET /api/jobs": { status: 200, data: { jobs: [], warm_runtimes: warmRuntimes, active_id: null } },
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbTarget, nbA, nbSmall] } },
+      "PUT /api/notebooks/nb-target": (req) => {
+        putNbCalls.push(req.body);
+        return { status: 200, data: { notebook: nbTarget } };
+      },
+      "POST /api/notebooks/nb-target/start": (req) => {
+        startBodies.push(req.body);
+        return { status: 202, data: { id: "job-takeover-1", notebook_id: "nb-target", status: "queued", load_only: true } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  const specSel = h.$("spec");
+  const optValues = specSel.options.map((o) => o.value);
+  assert.ok(optValues.includes("REUSE:ep-a100"), `expected REUSE:ep-a100 in ${JSON.stringify(optValues)}`);
+  assert.ok(!optValues.includes("REUSE:ep-t4"), "T4 16GB should be filtered out for 24GB notebook");
+  assert.equal(specSel.value, "AUTO");
+  assert.ok(h.$("spec-label").textContent.includes("1 reusable"));
+
+  specSel.value = "REUSE:ep-a100";
+  await specSel.dispatchEvent({ type: "change" });
+  assert.equal(putNbCalls.length, 0);
+  assert.equal(h.$("btn-start-service").textContent, "Use Existing GPU");
+  assert.equal(h.$("btn-run").textContent, "Use GPU & Test");
+
+  await h.$("btn-start-service").click();
+  assert.equal(startBodies.length, 1);
+  assert.equal(startBodies[0].reuse_endpoint, "ep-a100");
+  assert.equal(startBodies[0].auto_gpu, undefined);
+  assert.equal(startBodies[0].spec.accelerator, "A100");
 
   h.app.destroy();
 });

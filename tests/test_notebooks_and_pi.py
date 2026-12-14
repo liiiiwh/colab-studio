@@ -115,9 +115,9 @@ class TestNotebookStoreCRUD(unittest.TestCase):
         self.assertIn("line 1", ctx.exception.detail or "")
         self.assertEqual(self.store.get(nb["id"])["run_code"], "")
 
-        # Code size > 32768 UTF-8 bytes rejected
+        # Code size > 128 KiB UTF-8 bytes rejected
         with self.assertRaises(Problem) as ctx:
-            notebooks.validate_python_code("# " + ("a" * 32768), "load_code")
+            notebooks.validate_python_code("# " + ("a" * (128 * 1024)), "load_code")
         self.assertEqual(ctx.exception.status, 400)
 
         # Unsafe extra_packages rejected

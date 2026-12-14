@@ -1181,6 +1181,7 @@
     }
     let accountQuietInFlight = false;
     let lastWarmEndpoint = "";
+    let lastWarmReuseSig = "";
     let lastObservedJobPhase = "";
     let allAvailableSpecs = DEFAULT_GPU_SPECS;
     let currentCandidateSpecs = [];
@@ -1508,6 +1509,67 @@
       return vram ? `${base} · ${vram}GB` : base;
     }
 
+    function getRuntimeVramGb(rt) {
+      if (!rt || typeof rt !== "object") return null;
+      const fromSpec = getSpecVramGb(rt.spec);
+      if (fromSpec != null) return fromSpec;
+      const gpuName = String(rt.gpu || "");
+      const m = gpuName.match(/(\d{2,3})\s*GB/i);
+      if (m) return Number(m[1]);
+      return null;
+    }
+
+    function getReusableWarmRuntimesForNotebook(state, nb, minVramGb = 0) {
+      const runtimes = getWarmRuntimes(state);
+      if (!runtimes.length) return [];
+      const out = [];
+      for (const rt of runtimes) {
+        if (!rt || !rt.endpoint) continue;
+        if (nb && doesWarmMatchNotebook(rt, nb)) continue;
+        const vram = getRuntimeVramGb(rt);
+        if (minVramGb > 0 && vram != null && vram < minVramGb) continue;
+        const ownerNb = rt.notebook_id ? notebooks.find((n) => n.id === rt.notebook_id) : null;
+        const ownerTitle =
+          ownerNb?.title ||
+          (rt.model ? String(rt.model).split("/").pop() : "") ||
+          rt.notebook_id ||
+          L("Another Notebook", "其他 Notebook");
+        const gpuLabel = formatGpuLabel(rt.gpu, rt.spec);
+        const vramTag = vram != null ? `${vram}GB` : "";
+        const isIdle = rt.state === "idle";
+        out.push({
+          rt,
+          endpoint: rt.endpoint,
+          gpuLabel,
+          vram,
+          vramTag,
+          ownerTitle,
+          isIdle,
+        });
+      }
+      // Idle runtimes first, then higher VRAM
+      out.sort((a, b) => {
+        if (a.isIdle !== b.isIdle) return a.isIdle ? -1 : 1;
+        return (b.vram || 0) - (a.vram || 0);
+      });
+      return out;
+    }
+
+    function getSelectedReuseEndpoint() {
+      const raw = String($("spec")?.value || "");
+      if (raw.startsWith("REUSE:")) {
+        const ep = raw.slice(6).trim();
+        return ep || null;
+      }
+      return null;
+    }
+
+    function getSelectedReuseRuntime() {
+      const ep = getSelectedReuseEndpoint();
+      if (!ep) return null;
+      return getWarmRuntimes(runtimeState).find((r) => r && r.endpoint === ep) || null;
+    }
+
     function populateSpecOptions(specs, { minVramGb = 0, keepSpec = null } = {}) {
       if (Array.isArray(specs) && specs.length > 0) {
         allAvailableSpecs = specs;
@@ -1578,6 +1640,49 @@
       const select = $("spec");
       const prevValue = select.value;
       select.replaceChildren();
+
+      const reusable = getReusableWarmRuntimesForNotebook(runtimeState, activeNotebook, minVramGb);
+      const hasReusable = reusable.length > 0;
+
+      let queueContainer = select;
+      if (hasReusable) {
+        const reuseGroup = document.createElement("optgroup");
+        reuseGroup.label = L(
+          "Use Existing GPU (stops previous Notebook)",
+          "复用现有 GPU（切换并停用原 Notebook）"
+        );
+        for (const item of reusable) {
+          const vramPart = item.vramTag && !item.gpuLabel.includes(item.vramTag) ? ` · ${item.vramTag}` : "";
+          const label = item.isIdle
+            ? L(
+                `Use ${item.gpuLabel}${vramPart} · from ${item.ownerTitle}`,
+                `复用 ${item.gpuLabel}${vramPart} · 接管 ${item.ownerTitle}`
+              )
+            : L(
+                `${item.gpuLabel}${vramPart} · ${item.ownerTitle} (Busy)`,
+                `${item.gpuLabel}${vramPart} · ${item.ownerTitle}（运行中）`
+              );
+          const opt = new OptionCtor(label, `REUSE:${item.endpoint}`);
+          if (!item.isIdle) opt.disabled = true;
+          reuseGroup.append(opt);
+        }
+        select.append(reuseGroup);
+
+        const queueGroup = document.createElement("optgroup");
+        queueGroup.label = L("Queue New GPU", "新排队申请 GPU");
+        select.append(queueGroup);
+        queueContainer = queueGroup;
+      }
+
+      const appendOpt = (opt) => {
+        if (queueContainer === select) {
+          select.add(opt);
+        } else {
+          queueContainer.append(opt);
+        }
+      };
+
+      let defaultQueueVal = "";
       if (filtered.length > 1) {
         const autoLabel =
           minVramGb > 0
@@ -1589,13 +1694,21 @@
                 `Auto-rotate GPUs (${filtered.length})`,
                 `自动轮询可用 GPU（${filtered.length} 款）`
               );
-        select.add(new OptionCtor(autoLabel, "AUTO"));
+        appendOpt(new OptionCtor(autoLabel, "AUTO"));
+        defaultQueueVal = "AUTO";
       }
       for (const s of filtered) {
-        select.add(new OptionCtor(formatSpecOptionLabel(s), JSON.stringify(s.key)));
+        const val = JSON.stringify(s.key);
+        if (!defaultQueueVal) defaultQueueVal = val;
+        appendOpt(new OptionCtor(formatSpecOptionLabel(s), val));
       }
-      if (prevValue && Array.from(select.options).some((o) => o.value === prevValue)) {
+
+      const opts = Array.from(select.options);
+      if (prevValue && opts.some((o) => o.value === prevValue && !o.disabled)) {
         select.value = prevValue;
+      } else if (defaultQueueVal && opts.some((o) => o.value === defaultQueueVal)) {
+        // Default to normal queue choice rather than auto-hijacking another Notebook's GPU
+        select.value = defaultQueueVal;
       }
     }
 
@@ -1921,6 +2034,17 @@
         box.hidden = false;
         if (showLive) setSettingsOpen(true);
       }
+      const reuseSig = runtimes
+        .map((r) => `${r.endpoint || ""}:${r.state || ""}:${r.notebook_id || ""}:${r.gpu || ""}`)
+        .sort()
+        .join("|");
+      if (reuseSig !== lastWarmReuseSig) {
+        lastWarmReuseSig = reuseSig;
+        const minVramGb = getNotebookMinVramGb(activeNotebook);
+        const activeSpec = getActiveSpecForNotebook(activeNotebook);
+        const keepSpec = activeSpec?.mode === "auto" ? activeSpec.spec : activeSpec;
+        populateSpecOptions(null, { minVramGb, keepSpec });
+      }
       renderServiceStatus();
       renderNotebookList();
       const warmEpKey = runtimes.map((r) => r.endpoint || "").filter(Boolean).sort().join(",");
@@ -2110,7 +2234,7 @@
       const targetShape = shape ? String(shape).toUpperCase() : null;
       let fallbackVal = null;
       for (const opt of select.options) {
-        if (opt.value === "AUTO") continue;
+        if (opt.value === "AUTO" || String(opt.value || "").startsWith("REUSE:")) continue;
         try {
           const parsed = JSON.parse(opt.value);
           if (String(parsed.accelerator || "").toUpperCase() !== targetGpu) continue;
@@ -2266,6 +2390,9 @@
     function getCurrentSpec() {
       const raw = $("spec").value;
       if (!raw || raw === "AUTO") return null;
+      if (raw.startsWith("REUSE:")) {
+        return getSelectedReuseRuntime()?.spec || null;
+      }
       try {
         return JSON.parse(raw);
       } catch {
@@ -3069,10 +3196,26 @@
         );
       const selectedSpec = getCurrentSpec();
       const autoMode = isAutoGpuSelected();
+      const selectedReuseEp = getSelectedReuseEndpoint();
+      const selectedReuseRt = selectedReuseEp ? getSelectedReuseRuntime() : null;
+      const reusableIdleCount = getReusableWarmRuntimesForNotebook(
+        runtimeState,
+        nb,
+        getNotebookMinVramGb(nb)
+      ).filter((item) => item.isIdle).length;
+      const specLabel = $("spec-label");
+      if (specLabel) {
+        specLabel.textContent =
+          !matchesWarm && reusableIdleCount > 0
+            ? L(`GPU (${reusableIdleCount} reusable)`, `GPU（${reusableIdleCount} 台可复用）`)
+            : L("GPU", "GPU");
+      }
       const sameSpecAsWarm = matchedWarm
-        ? autoMode
-          ? currentCandidateSpecs.some((cand) => isSameSpec(cand, matchedWarm.spec))
-          : isSameSpec(selectedSpec, matchedWarm.spec)
+        ? selectedReuseEp
+          ? false
+          : autoMode
+            ? currentCandidateSpecs.some((cand) => isSameSpec(cand, matchedWarm.spec))
+            : isSameSpec(selectedSpec, matchedWarm.spec)
         : false;
 
       if (nbStarting || (jobActive && job?.load_only)) {
@@ -3106,8 +3249,10 @@
             startBtn.disabled = nbJobActive;
             startBtn.textContent = L("Reload Service", "重新加载");
           } else {
-            startBtn.disabled = nbJobActive;
-            startBtn.textContent = L("Switch GPU", "切换 GPU 启动");
+            startBtn.disabled = nbJobActive || Boolean(selectedReuseEp && selectedReuseRt?.state !== "idle");
+            startBtn.textContent = selectedReuseEp
+              ? L("Use Existing GPU", "复用此 GPU")
+              : L("Switch GPU", "切换 GPU 启动");
           }
         }
         if (runBtn) {
@@ -3142,12 +3287,18 @@
           pill.className = "pill pill-muted";
           stopBtn.hidden = !nbJobActive;
           if (startBtn) {
-            startBtn.disabled = nbJobActive;
-            startBtn.textContent = L("Start Service", "启动服务");
+            startBtn.disabled = nbJobActive || Boolean(selectedReuseEp && selectedReuseRt?.state !== "idle");
+            startBtn.textContent = selectedReuseEp
+              ? L("Use Existing GPU", "复用此 GPU")
+              : L("Start Service", "启动服务");
           }
           if (runBtn) {
-            runBtn.disabled = nbJobActive;
-            runBtn.textContent = nbJobActive ? L("Running…", "执行中…") : L("Start & Test", "启动并测试");
+            runBtn.disabled = nbJobActive || Boolean(selectedReuseEp && selectedReuseRt?.state !== "idle");
+            runBtn.textContent = nbJobActive
+              ? L("Running…", "执行中…")
+              : selectedReuseEp
+                ? L("Use GPU & Test", "复用 GPU 并测试")
+                : L("Start & Test", "启动并测试");
           }
         }
       }
@@ -4494,6 +4645,10 @@
     $("spec").addEventListener("change", async () => {
       updateApiDrawer();
       renderServiceStatus();
+      if (getSelectedReuseEndpoint()) {
+        // Reusing an existing GPU is a one-time launch choice; do not overwrite the Notebook's saved recommended_gpu.
+        return;
+      }
       const autoMode = isAutoGpuSelected();
       const spec = getCurrentSpec();
       if (token && activeNotebook?.id && (autoMode || spec?.accelerator)) {
@@ -4988,6 +5143,8 @@
         }
       }
       const autoMode = isAutoGpuSelected();
+      const reuseEp = getSelectedReuseEndpoint();
+      const reuseRt = reuseEp ? getSelectedReuseRuntime() : null;
       const spec = getCurrentSpec();
       const kaRaw = $("keep-alive").value;
       const kaVal = kaRaw === "" ? -1 : Number(kaRaw);
@@ -4997,7 +5154,10 @@
         drive_cache_dir: $("drive-cache-dir").value.trim() || DEFAULT_DRIVE_CACHE_DIR,
         async: true,
       };
-      if (autoMode) {
+      if (reuseEp) {
+        payload.reuse_endpoint = reuseEp;
+        if (reuseRt?.spec) payload.spec = reuseRt.spec;
+      } else if (autoMode) {
         payload.auto_gpu = true;
         if (currentCandidateSpecs.length > 0) {
           payload.candidate_specs = currentCandidateSpecs;
@@ -5050,11 +5210,13 @@
       const matchedWarm = getWarmRuntimeForNotebook(runtimeState, activeNotebook);
       const matchesWarm = Boolean(matchedWarm);
       const autoMode = isAutoGpuSelected();
+      const reuseEp = getSelectedReuseEndpoint();
+      const reuseRt = reuseEp ? getSelectedReuseRuntime() : null;
       const spec = getCurrentSpec();
       const kaRaw = $("keep-alive").value;
       let payload;
       try {
-        if (matchesWarm) {
+        if (matchesWarm && !reuseEp) {
           // Service is already warm & ready: send PURE business inputs only so backend
           // calls the already-loaded GPU runtime directly without re-mounting Drive or reloading!
           payload = buildNotebookRunPayload(activeNotebook, {
@@ -5070,13 +5232,15 @@
           payload = buildNotebookRunPayload(activeNotebook, {
             rawValues: collectRawFieldValues(),
             filesByField,
-            spec,
+            spec: reuseEp ? (reuseRt?.spec || spec) : spec,
             keepAliveSeconds: kaRaw === "" ? 1800 : Number(kaRaw),
             useDriveCache: $("use-drive-cache").checked,
             driveCacheDir: $("drive-cache-dir").value.trim() || DEFAULT_DRIVE_CACHE_DIR,
             async: true,
           });
-          if (autoMode) {
+          if (reuseEp) {
+            payload.reuse_endpoint = reuseEp;
+          } else if (autoMode) {
             payload.auto_gpu = true;
             if (currentCandidateSpecs.length > 0) {
               payload.candidate_specs = currentCandidateSpecs;

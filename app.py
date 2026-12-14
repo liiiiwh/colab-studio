@@ -834,6 +834,30 @@ class Handler(BaseHTTPRequestHandler):
                 req_body = self.optional_body(MAX_INFER_BODY)
                 studio_cfg = drive_mgr.get_settings()
                 merged_req = dict(req_body)
+                reuse_ep = str(merged_req.get("reuse_endpoint") or "").strip()
+                if reuse_ep:
+                    rt_status = s.jobs.runtime_status(live=False)
+                    rt_list = rt_status.get("runtimes")
+                    if not isinstance(rt_list, list):
+                        rt_list = [rt_status["warm"]] if rt_status.get("warm") else []
+                    target_rt = next((r for r in rt_list if isinstance(r, dict) and r.get("endpoint") == reuse_ep), None)
+                    if target_rt is None:
+                        raise Problem(
+                            404,
+                            "目标 GPU 运行时已释放或不存在，请改选其他 GPU 或重新排队申请。",
+                            code="reuse_runtime_not_found",
+                        )
+                    if target_rt.get("state") != "idle":
+                        raise Problem(
+                            409,
+                            "目标 GPU 运行时当前正在执行任务，请等待空闲后再复用或改选排队申请新 GPU。",
+                            code="reuse_runtime_busy",
+                        )
+                    merged_req["reuse_endpoint"] = reuse_ep
+                    if isinstance(target_rt.get("spec"), dict):
+                        merged_req["spec"] = dict(target_rt["spec"])
+                    merged_req.pop("auto_gpu", None)
+                    merged_req.pop("candidate_specs", None)
                 if not merged_req.get("auto_gpu") and not merged_req.get("candidate_specs") and ("spec" not in merged_req or merged_req["spec"] is None):
                     rec_gpu = nb.get("recommended_gpu") or studio_cfg["default_gpu"]
                     if str(rec_gpu).upper() == "AUTO":
@@ -870,19 +894,42 @@ class Handler(BaseHTTPRequestHandler):
                 rt_list = rt_status.get("runtimes")
                 if not isinstance(rt_list, list):
                     rt_list = [rt_status["warm"]] if rt_status.get("warm") else []
-                warm_rt = next((r for r in rt_list if isinstance(r, dict) and r.get("notebook_id") == nb_id), None)
-                if warm_rt is None and nb.get("model"):
-                    warm_rt = next(
-                        (
-                            r for r in rt_list
-                            if isinstance(r, dict)
-                            and not r.get("notebook_id")
-                            and r.get("model")
-                            and str(r.get("model")).lower() == str(nb.get("model")).lower()
-                        ),
-                        None,
-                    )
-                warm_matches = warm_rt is not None
+                reuse_ep = str(merged_req.get("reuse_endpoint") or "").strip()
+                if reuse_ep:
+                    target_rt = next((r for r in rt_list if isinstance(r, dict) and r.get("endpoint") == reuse_ep), None)
+                    if target_rt is None:
+                        raise Problem(
+                            404,
+                            "目标 GPU 运行时已释放或不存在，请改选其他 GPU 或重新排队申请。",
+                            code="reuse_runtime_not_found",
+                        )
+                    if target_rt.get("state") != "idle":
+                        raise Problem(
+                            409,
+                            "目标 GPU 运行时当前正在执行任务，请等待空闲后再复用或改选排队申请新 GPU。",
+                            code="reuse_runtime_busy",
+                        )
+                    merged_req["reuse_endpoint"] = reuse_ep
+                    if isinstance(target_rt.get("spec"), dict):
+                        merged_req["spec"] = dict(target_rt["spec"])
+                    merged_req.pop("auto_gpu", None)
+                    merged_req.pop("candidate_specs", None)
+                    warm_rt = target_rt
+                    warm_matches = True
+                else:
+                    warm_rt = next((r for r in rt_list if isinstance(r, dict) and r.get("notebook_id") == nb_id), None)
+                    if warm_rt is None and nb.get("model"):
+                        warm_rt = next(
+                            (
+                                r for r in rt_list
+                                if isinstance(r, dict)
+                                and not r.get("notebook_id")
+                                and r.get("model")
+                                and str(r.get("model")).lower() == str(nb.get("model")).lower()
+                            ),
+                            None,
+                        )
+                    warm_matches = warm_rt is not None
                 if not merged_req.get("auto_gpu") and not merged_req.get("candidate_specs") and ("spec" not in merged_req or merged_req["spec"] is None):
                     if warm_matches and isinstance(warm_rt.get("spec"), dict):
                         merged_req["spec"] = dict(warm_rt["spec"])

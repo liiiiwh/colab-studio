@@ -488,6 +488,66 @@ def interrupt_kernel(
         return False
 
 
+def restart_kernel(
+    connection: dict | None,
+    kernel_id: str | None,
+    *,
+    timeout: float = 20.0,
+    extra_secrets: tuple[str, ...] = (),
+) -> tuple[bool, str | None]:
+    """Restart the remote Colab Jupyter kernel to release GPU VRAM and Python state without dropping the VM.
+
+    Returns (restarted_in_place, next_kernel_id). When restart fails, best-effort deletes the old kernel
+    and returns (False, None) so the caller creates a clean kernel on the same Colab VM.
+    """
+    if not isinstance(connection, dict):
+        return False, None
+    kid = str(kernel_id or "").strip()
+    base_url = str(connection.get("url") or "").strip().rstrip("/")
+    token = str(connection.get("token") or "").strip()
+    if not kid or not base_url.startswith(("http://", "https://")):
+        return False, None
+    headers = {"X-Colab-Client-Agent": "colab-cli"}
+    if token:
+        headers["X-Colab-Runtime-Proxy-Token"] = token
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        resp = requests.post(
+            f"{base_url}/api/kernels/{kid}/restart",
+            headers=headers,
+            timeout=min(timeout, 15.0),
+        )
+        if 200 <= resp.status_code < 300:
+            deadline = time.monotonic() + max(2.0, float(timeout))
+            while time.monotonic() < deadline:
+                try:
+                    st_resp = requests.get(
+                        f"{base_url}/api/kernels/{kid}",
+                        headers=headers,
+                        timeout=5.0,
+                    )
+                    if 200 <= st_resp.status_code < 300:
+                        state = str((st_resp.json() or {}).get("execution_state") or "").lower()
+                        if state == "idle":
+                            return True, kid
+                    elif st_resp.status_code == 404:
+                        return False, None
+                except Exception:
+                    pass
+                time.sleep(0.4)
+            return True, kid
+    except Exception as exc:
+        logger.debug("HTTP kernel restart failed: %s", _redact(exc, extra_secrets))
+
+    # Fallback: delete old kernel so the next step creates a clean kernel on the same VM.
+    try:
+        requests.delete(f"{base_url}/api/kernels/{kid}", headers=headers, timeout=8.0)
+    except Exception as exc:
+        logger.debug("HTTP kernel delete fallback failed: %s", _redact(exc, extra_secrets))
+    return False, None
+
+
 def _inject_kernel_secret(
     rt,
     var_name: str,

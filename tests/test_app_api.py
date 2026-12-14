@@ -821,6 +821,106 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(st, 200, ver2.decode())
         self.assertTrue(json.loads(ver2)["ok"])
 
+    def test_notebook_start_reuse_endpoint_enforces_vram_and_transfers_gpu(self):
+        import drive_state
+        import notebooks
+        import pi_agent
+
+        nb_dir = Path(self.tmp.name) / "notebooks-reuse"
+        pi_dir = Path(self.tmp.name) / "pi-reuse"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        self.server.drive_state.sync_best_effort = lambda backend, fn: {"ok": True, "skipped": True}
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+
+        # Create Notebook A (L4, 24GB) and start it
+        st, _, raw_a = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "Small NB",
+                "model": "org/small",
+                "runner": "custom",
+                "recommended_gpu": "L4",
+                "min_vram_gb": 16,
+                "load_code": "STATE['x'] = 1\n",
+                "run_code": "RESULT = STATE['x']\n",
+            },
+        )
+        self.assertEqual(st, 201, raw_a.decode())
+        nb_a = json.loads(raw_a)["notebook"]["id"]
+        st, _, start_a = self._req(
+            f"/api/notebooks/{nb_a}/start",
+            method="POST",
+            headers=auth,
+            body={"spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}, "keep_alive_seconds": -1},
+        )
+        self.assertEqual(st, 200, start_a.decode())
+        st_rt0, _, rt_raw0 = self._req("/api/runtime", headers=auth)
+        self.assertEqual(st_rt0, 200)
+        ep_l4 = json.loads(rt_raw0)["runtimes"][0]["endpoint"]
+
+        # Create Notebook B requiring 40GB VRAM -> attempting to reuse L4 (24GB) MUST be rejected!
+        st, _, raw_b = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "Big NB",
+                "model": "org/big",
+                "runner": "custom",
+                "recommended_gpu": "AUTO",
+                "min_vram_gb": 40,
+                "load_code": "STATE['x'] = 2\n",
+                "run_code": "RESULT = STATE['x']\n",
+            },
+        )
+        self.assertEqual(st, 201, raw_b.decode())
+        nb_b = json.loads(raw_b)["notebook"]["id"]
+        st_vram, _, err_vram = self._req(
+            f"/api/notebooks/{nb_b}/start",
+            method="POST",
+            headers=auth,
+            body={"reuse_endpoint": ep_l4},
+        )
+        self.assertEqual(st_vram, 400, err_vram.decode())
+        self.assertEqual(json.loads(err_vram).get("code"), "insufficient_vram")
+
+        # Create Notebook C requiring 24GB VRAM -> reusing L4 (24GB) succeeds and takes over ep_l4!
+        st, _, raw_c = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "Fit NB",
+                "model": "org/fit",
+                "runner": "custom",
+                "recommended_gpu": "L4",
+                "min_vram_gb": 24,
+                "load_code": "STATE['x'] = 3\n",
+                "run_code": "RESULT = STATE['x']\n",
+            },
+        )
+        self.assertEqual(st, 201, raw_c.decode())
+        nb_c = json.loads(raw_c)["notebook"]["id"]
+        st_ok, _, res_c = self._req(
+            f"/api/notebooks/{nb_c}/start",
+            method="POST",
+            headers=auth,
+            body={"reuse_endpoint": ep_l4, "keep_alive_seconds": -1},
+        )
+        self.assertEqual(st_ok, 200, res_c.decode())
+        job_c = json.loads(res_c)
+        self.assertTrue(job_c["stages"]["allocate"]["taken_over"])
+
+        st_rt, _, rt_raw = self._req("/api/runtime", headers=auth)
+        rts = json.loads(rt_raw)["runtimes"]
+        self.assertEqual(len(rts), 1)
+        self.assertEqual(rts[0]["endpoint"], ep_l4)
+        self.assertEqual(rts[0]["notebook_id"], nb_c)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -405,7 +405,7 @@ class TestLoadScriptCoreAndTransformers(unittest.TestCase):
             runners.build_load_script(
                 "custom",
                 selection=sel,
-                custom_load_code="x" * (32 * 1024 + 1),
+                custom_load_code="x" * (128 * 1024 + 1),
             )
 
     def test_transformers_cold_load_uses_auto_dtype_device_map_and_no_forced_safetensors(self):

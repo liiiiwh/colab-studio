@@ -984,6 +984,69 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertIn(r_b["endpoint"], self.backend.active)
         self.assertNotIn(r_a["endpoint"], self.backend.active)
 
+    def test_reuse_existing_gpu_takeover_restarts_kernel_and_transfers_ownership_without_reallocating(self):
+        restarted_kernels = []
+
+        def fake_restart_kernel(conn, kid, **kw):
+            restarted_kernels.append((conn.get("url"), kid))
+            return True, f"{kid}-fresh"
+
+        self.executor.restart_kernel = fake_restart_kernel
+        spec_a100 = dict(self.spec)
+
+        # 1. Start nb-alpha on A100 Highmem
+        j_a = self._wait(
+            self.queue.submit(
+                self._body(notebook_id="nb-alpha", model="org/model-a", spec=spec_a100, load_only=True, keep_alive_seconds=-1)
+            )
+        )
+        self.assertEqual(j_a["status"], "succeeded")
+        ep = j_a["endpoint"]
+        self.assertEqual(self.backend.seq, 1)
+
+        # 2. nb-beta takes over nb-alpha's existing idle A100 via reuse_endpoint
+        j_b = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-beta",
+                    model="org/model-b",
+                    spec=spec_a100,
+                    load_only=True,
+                    keep_alive_seconds=-1,
+                    reuse_endpoint=ep,
+                )
+            )
+        )
+        self.assertEqual(j_b["status"], "succeeded", j_b.get("error"))
+        self.assertEqual(j_b["endpoint"], ep)
+        self.assertTrue(j_b["stages"]["allocate"]["reused"])
+        self.assertTrue(j_b["stages"]["allocate"]["taken_over"])
+        self.assertEqual(self.backend.seq, 1)  # NO new allocation!
+        self.assertEqual(len(restarted_kernels), 1)  # Kernel restarted to clear VRAM!
+        self.assertIn(ep, self.backend.active)
+
+        # Ownership transferred to nb-beta; nb-alpha no longer holds the runtime
+        rts = self.queue.runtime_status()["runtimes"]
+        self.assertEqual(len(rts), 1)
+        self.assertEqual(rts[0]["endpoint"], ep)
+        self.assertEqual(rts[0]["notebook_id"], "nb-beta")
+        self.assertEqual(rts[0]["model"], "org/model-b")
+
+        # 3. Non-existent reuse_endpoint fails cleanly with 404 reuse_runtime_not_found
+        j_bad = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-gamma",
+                    model="org/model-c",
+                    spec=spec_a100,
+                    load_only=True,
+                    reuse_endpoint="ep-does-not-exist",
+                )
+            )
+        )
+        self.assertEqual(j_bad["status"], "failed")
+        self.assertEqual(j_bad["error_code"], "reuse_runtime_not_found")
+
 
 if __name__ == "__main__":
     unittest.main()

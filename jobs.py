@@ -95,6 +95,7 @@ SUPPORTED_FIELDS = frozenset({
     "timeout_seconds",
     "notebook_id",
     "load_only",
+    "reuse_endpoint",
 })
 IMAGE_SIGNATURES = (
     (b"\x89PNG\r\n\x1a\n", "image/png"),
@@ -244,8 +245,8 @@ def parse_input(body, *, require_confirm_cu=True):
     custom_infer = body.get("custom_infer_code", "")
     if not isinstance(custom_load, str) or not isinstance(custom_infer, str):
         raise Problem(400, "custom_load_code 与 custom_infer_code 须为字符串。")
-    if len(custom_load.encode("utf-8")) > 32768 or len(custom_infer.encode("utf-8")) > 32768:
-        raise Problem(400, "自定义脚本长度不能超过 32 KiB。")
+    if len(custom_load.encode("utf-8")) > 131072 or len(custom_infer.encode("utf-8")) > 131072:
+        raise Problem(400, "自定义脚本长度不能超过 128 KiB。")
 
     files = _validate_files(body.get("files"))
     image_sha256 = None
@@ -295,6 +296,13 @@ def parse_input(body, *, require_confirm_cu=True):
         if not isinstance(nb_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nb_id):
             raise Problem(400, "notebook_id 格式无效。")
 
+    reuse_endpoint = None
+    if "reuse_endpoint" in body and body["reuse_endpoint"] is not None:
+        raw_reuse = body["reuse_endpoint"]
+        if not isinstance(raw_reuse, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", raw_reuse.strip()):
+            raise Problem(400, "reuse_endpoint 格式无效。", code="invalid_reuse_endpoint")
+        reuse_endpoint = raw_reuse.strip()
+
     normalized = dict(body)
     normalized["confirm_cu"] = bool(body.get("confirm_cu", True))
     normalized["allow_hf_runtime"] = bool(body.get("allow_hf_runtime", True))
@@ -305,6 +313,7 @@ def parse_input(body, *, require_confirm_cu=True):
     normalized["drive_cache_dir"] = drive_cache_dir
     normalized["keep_alive_seconds"] = keep_alive
     normalized["load_only"] = load_only
+    normalized["reuse_endpoint"] = reuse_endpoint
     normalized["use_drive_cache"] = use_drive_cache
     normalized["trust_remote_code"] = trust_remote_code
     normalized["custom_load_code"] = custom_load
@@ -752,6 +761,7 @@ class Jobs:
                 "file_names": [f["name"] for f in body["files"]],
                 "notebook_id": body.get("notebook_id"),
                 "load_only": bool(body.get("load_only", False)),
+                "reuse_endpoint": body.get("reuse_endpoint"),
                 "locale": self._job_locale(),
                 "drive_output_dir": None,
                 "drive_auth_url": None,
@@ -858,6 +868,31 @@ class Jobs:
         nb_id = row.get("notebook_id")
         repo = (row.get("selection") or {}).get("repo") or row.get("model")
 
+        reuse_ep = row.get("reuse_endpoint")
+        if reuse_ep:
+            rt = self.warm_runtimes.get(reuse_ep)
+            if rt is None or rt.get("owner") != owner:
+                raise Problem(
+                    404,
+                    _loc(
+                        self._job_locale(row),
+                        f"Selected GPU runtime ({reuse_ep}) is no longer running; choose another GPU or queue a new one.",
+                        f"所选已有 GPU 运行时（{reuse_ep}）已释放或不存在，请改选其他 GPU 或重新排队申请。",
+                    ),
+                    code="reuse_runtime_not_found",
+                )
+            if rt.get("state") != "idle":
+                raise Problem(
+                    409,
+                    _loc(
+                        self._job_locale(row),
+                        f"Selected GPU runtime ({reuse_ep}) is currently busy; wait until idle or queue a new GPU.",
+                        f"所选已有 GPU 运行时（{reuse_ep}）正在执行任务，请等待空闲后再复用或改选排队申请新 GPU。",
+                    ),
+                    code="reuse_runtime_busy",
+                )
+            return rt, None
+
         scope_idles = []
         for rt in self.warm_runtimes.values():
             if rt.get("state") != "idle" or rt.get("owner") != owner:
@@ -899,9 +934,16 @@ class Jobs:
         if not candidates:
             candidates = [dict(row["spec"])]
 
+        reuse_ep = row.get("reuse_endpoint")
+        is_takeover = False
+        prev_nb_id = None
+        prev_model = None
         with self.changed:
             warm, switch_warm = self._select_runtime_for_job_unlocked(row, candidates)
             if warm is not None:
+                prev_nb_id = warm.get("notebook_id")
+                prev_model = warm.get("loaded_model")
+                is_takeover = bool(reuse_ep and prev_nb_id != row.get("notebook_id"))
                 warm["state"] = "busy"
                 self._persist_runtime_state()
             elif switch_warm is not None:
@@ -921,6 +963,19 @@ class Jobs:
                     warm["expires_at"] = refreshed["expires_at"]
                 except Problem as exc:
                     if exc.status == 404 or exc.code == "runtime_not_found":
+                        with self.changed:
+                            self.warm_runtimes.pop(endpoint, None)
+                            self._persist_runtime_state()
+                        if reuse_ep:
+                            raise Problem(
+                                409,
+                                _loc(
+                                    self._job_locale(row),
+                                    f"Existing GPU runtime {endpoint} was reclaimed by Colab; choose another GPU or queue a new one.",
+                                    f"已有 GPU 运行时 {endpoint} 已被 Colab 回收，请改选其他 GPU 或排队申请新 GPU。",
+                                ),
+                                code="reuse_runtime_reclaimed",
+                            ) from exc
                         self.append_log(
                             row,
                             _loc(
@@ -929,9 +984,6 @@ class Jobs:
                                 f"保活运行时 {endpoint} 已被 Colab 回收，正在重新申请新实例…",
                             ),
                         )
-                        with self.changed:
-                            self.warm_runtimes.pop(endpoint, None)
-                            self._persist_runtime_state()
                         warm = None
                     else:
                         with self.changed:
@@ -940,15 +992,48 @@ class Jobs:
                                 self._persist_runtime_state()
                         raise
             if warm is not None:
+                next_kernel_id = warm.get("kernel_id")
+                if is_takeover:
+                    gpu_label = warm.get("gpu") or (warm.get("spec") or {}).get("accelerator") or "GPU"
+                    prev_label = prev_model or prev_nb_id or _loc(self._job_locale(row), "previous Notebook", "上一个 Notebook")
+                    self.append_log(
+                        row,
+                        _loc(
+                            self._job_locale(row),
+                            f"Reusing existing {gpu_label} runtime ({endpoint}, previously {prev_label}); restarting remote kernel to clear VRAM…",
+                            f"正在复用已有 {gpu_label} 运行时（{endpoint}，原：{prev_label}），先重启远程内核清理显存…",
+                        ),
+                    )
+                    executor = self._get_executor()
+                    if callable(getattr(executor, "restart_kernel", None)):
+                        _, next_kernel_id = executor.restart_kernel(
+                            {"url": warm["url"], "token": warm["token"]},
+                            warm.get("kernel_id"),
+                        )
+                    else:
+                        next_kernel_id = None
+                    with self.changed:
+                        w_cur = self.warm_runtimes.get(endpoint)
+                        if w_cur is not None:
+                            w_cur["notebook_id"] = row.get("notebook_id")
+                            w_cur["kernel_id"] = next_kernel_id
+                            w_cur["drive_mounted"] = False
+                            w_cur["loaded_runner"] = None
+                            w_cur["loaded_model"] = None
+                            w_cur["loaded_revision"] = None
+                            w_cur["loaded_fingerprint"] = None
+                            w_cur["loaded_at"] = None
+                            self._persist_runtime_state()
                 self.update(row, endpoint=endpoint, runtime=f"runtimes/{endpoint}", resource_state="allocated")
                 return {
                     "endpoint": endpoint,
                     "url": warm["url"],
                     "token": warm["token"],
                     "expires_at": warm["expires_at"],
-                    "kernel_id": warm.get("kernel_id"),
+                    "kernel_id": next_kernel_id,
                     "reused": True,
-                    "_stage_meta": {"reused": True},
+                    "taken_over": is_takeover,
+                    "_stage_meta": {"reused": True, "taken_over": is_takeover},
                 }
 
         if switch_warm is not None:
@@ -1545,12 +1630,12 @@ class Jobs:
                 err = f"执行失败：{type(exc).__name__}: {redact_secrets(str(exc))}"
                 err_code = "internal_error"
         finally:
-            keep_reused_warm_on_test = bool(reused_warm and not row.get("load_only"))
+            keep_reused_warm = bool(reused_warm and err_code != "runtime_not_found")
             should_retain = (
                 endpoint is not None
                 and row["keep_alive_seconds"] != 0
                 and (
-                    keep_reused_warm_on_test
+                    keep_reused_warm
                     or (
                         status != "cancelled"
                         and not event.is_set()

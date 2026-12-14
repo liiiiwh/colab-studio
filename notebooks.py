@@ -54,7 +54,7 @@ _MAX_PREVIEW_HTML_BYTES: int = 65536
 _VALID_RUNNERS: tuple[str, ...] = ("auto",) + tuple(SUPPORTED_RUNNERS)
 _NB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
-_MAX_CODE_BYTES = 32768
+_MAX_CODE_BYTES = 128 * 1024
 _MAX_PARAMS_BYTES = 65536
 _FORBIDDEN_PARAM_KEYS = frozenset({"token", "hf_token"})
 _SINGLE_SHAPE_GPUS = frozenset({"L4", "H100", "G4"})
@@ -274,7 +274,7 @@ def validate_python_code(code: str, field_name: str) -> str:
     if not isinstance(code, str):
         raise Problem(400, f"{field_name} 须为字符串。", code="invalid_python_code")
     if len(code.encode("utf-8")) > _MAX_CODE_BYTES:
-        raise Problem(400, f"{field_name} 长度不能超过 32 KiB。", code="code_too_large")
+        raise Problem(400, f"{field_name} 长度不能超过 128 KiB。", code="code_too_large")
     if code.strip():
         try:
             tree = ast.parse(code, filename=f"<{field_name}>", mode="exec")
@@ -809,6 +809,7 @@ _RUN_RESERVED_KEYS = frozenset({
     "spec",
     "auto_gpu",
     "candidate_specs",
+    "reuse_endpoint",
     "keep_alive_seconds",
     "use_drive_cache",
     "drive_cache_dir",
@@ -1492,6 +1493,11 @@ class NotebookStore:
             payload["timeout_seconds"] = req["timeout_seconds"]
         if req.get("request_id") is not None:
             payload["request_id"] = req["request_id"]
+        if req.get("reuse_endpoint") is not None:
+            reuse_ep = str(req["reuse_endpoint"]).strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", reuse_ep):
+                raise Problem(400, "reuse_endpoint 格式无效。", code="invalid_reuse_endpoint")
+            payload["reuse_endpoint"] = reuse_ep
         for flag_key in ("confirm_cu", "confirmed_positive_balance", "allow_hf_runtime"):
             if flag_key in req:
                 payload[flag_key] = req[flag_key]
@@ -1585,6 +1591,11 @@ class NotebookStore:
             payload["timeout_seconds"] = req["timeout_seconds"]
         if req.get("request_id") is not None:
             payload["request_id"] = req["request_id"]
+        if req.get("reuse_endpoint") is not None:
+            reuse_ep = str(req["reuse_endpoint"]).strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", reuse_ep):
+                raise Problem(400, "reuse_endpoint 格式无效。", code="invalid_reuse_endpoint")
+            payload["reuse_endpoint"] = reuse_ep
         return payload
 
     def sync_to_drive(self, nb_id: str, session, *, drive_root_name: str = "colab-inference-cache") -> dict:

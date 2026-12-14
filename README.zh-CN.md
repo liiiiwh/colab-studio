@@ -2,19 +2,22 @@
 
 [English](README.md) | **简体中文**
 
-一个轻量级本机 Web 控制台，将 Google Colab GPU 与 Google Drive 整合为支持多卡并发、持久缓存的通用推理、训练与微调工作台，内置 AI 助手（Pi Agent）与本机 HTTP API。
+一个轻量级本机 Web 控制台，将 **Google Colab GPU + Google Drive** 整合为支持多卡并发、跨项目复用 GPU 与持久缓存的通用推理、训练与微调工作台，内置具备自动预检能力的 **Pi Agent** 与纯业务本机 HTTP API。
+
+## 核心特性与功能
+
+| 特性 | 说明 |
+| --- | --- |
+| **多 GPU 并发与跨 Notebook 复用已有 GPU** | 支持同时运行多个 Notebook 与多台 Colab GPU（`T4`、`L4`、`A100`、`H100`、`G4`，刷新自动同步 Colab 新增可用 GPU）。内置显存预检、`AUTO` 自动轮询换卡、HTTP 503 自动排队、默认一直保活、实时 CU 剩余可用时长；当已有显存足够的运行中 GPU 时，可在其他 Notebook 直接选择**复用现有 GPU**（仅重启远程内核清显存、不释放 VM，避免释放后重新排队抢不到卡）。 |
+| **Google Drive 持久化模型缓存（免逐机弹窗授权）** | 通过 Drive API v3 直接在 Google Drive 与 Colab 高速 NVMe 盘之间拉取/备份 Hugging Face 权重，免每次开机浏览器授权，支持断点扫描跳过重传、增量 manifest 落盘，以及大权重（> 2 GB）后台异步上传。 |
+| **内置 Pi Agent 自动适配与零 CU 预检自查** | 支持粘贴或拖拽图片、代码文件、Hugging Face 仓库地址或需求描述。Pi 可免下载直读 `.safetensors` 权重头与 `model_index.json`，在开卡前**零 CU 干跑比对权重键名**并校验 PyPI 依赖、HF 可达性、FP32 显存 OOM 与缓存写入陷阱，自动生成 `load_code`/`run_code`、输入表单、实时 HUD 与交互式输出预览，并支持在暖机上自动实测修复。 |
+| **富媒体沙箱交互预览** | 独立沙箱预览画布，支持 Agent 自定义 HTML/CSS/JS、Canvas、SVG、音视频、图片、折叠代码/JSON 预览以及内置 3D `.glb` 交互式模型查看器。 |
+| **脚本热修改与纯业务 API** | 支持在 Web 界面直接查看和修改 Notebook 脚本并复用当前暖 GPU 热重载；外部业务应用可通过 `POST /api/notebooks/{id}/run` 或 OpenAI 兼容接口 `/v1/chat/completions` 直接调用，无需传入 GPU/Drive/保活配置。 |
+| **跨设备自动同步与中英文切换** | 设置、Notebooks 与每个项目的 Pi 会话自动同步到你的 Google Drive；右上角一键切换英文（默认）与简体中文，Pi Agent 回复与运行日志同步跟随当前语言。 |
 
 ![Code-Any-Shape 控制面板与实时指标](docs/screenshots/code-any-shape-top-zh.png)
 
 ![Code-Any-Shape 3D 交互预览](docs/screenshots/code-any-shape-zh.png)
-
-## 核心功能
-
-- **多 Notebook 多 GPU 并发管理**：支持同时启动多个 Notebook 与多个 Colab GPU（`T4`、`L4`、`A100`、`H100`、`G4`，点击刷新可自动同步 Colab 新增的可用 GPU），内置显存预检、`AUTO` 自动轮询换卡、HTTP 503 自动排队、默认一直保活及实时 CU 剩余可用时长。
-- **Google Drive 持久化模型缓存（免逐机弹窗授权）**：通过 Drive API v3 直接在 Colab 高速 NVMe 盘与 Google Drive 之间拉取/备份 Hugging Face 模型，支持断点扫描跳过重传、增量 manifest 落盘，以及大权重（> 2 GB）后台异步备份。
-- **内置 Pi Agent 自动适配与富媒体预览**：支持直接粘贴或拖拽图片、代码文件、Hugging Face 仓库地址或需求描述；Pi 会自动读取文档生成加载与运行脚本、依赖、可视化输入控件、实时指标 HUD，以及沙箱隔离的交互式输出预览（支持 HTML/JS/Canvas/SVG 与内置 3D GLB 模型交互预览），并可读取运行日志一键排错修复。
-- **脚本热修改与纯业务 API**：可在工作台直接查看和编辑 Notebook 脚本（复用已启动的同一块 GPU 无需重建 VM），外部应用可通过 `POST /api/notebooks/{id}/run` 或 OpenAI 兼容接口 `/v1/chat/completions` 直接调用。
-- **跨设备自动同步与中英文切换**：工作台设置、Notebooks 与每个项目的 Pi 会话自动同步至你的 Google Drive；右上角可一键切换英文（默认）与简体中文，Pi Agent 也会自动按当前界面语言回复。
 
 ## 快速启动（macOS）
 
@@ -58,7 +61,7 @@ npm --prefix pi-runtime install --no-audit --no-fund
 1. **关联 Google 账号**：点击顶部 **关联 Google** 完成 Colab 与 Google Drive 授权。换新电脑后授权同一账号即可自动拉回之前的设置、Notebooks 和 Pi 会话。
 2. **配置 Pi Agent 模型**：点击右侧 Pi Agent 顶部的 **模型配置**，选择提供商与模型（或添加自定义 OpenAI/Anthropic/Gemini 协议接口）并填入 API Key。
 3. **可选 Hugging Face 令牌**：如需下载受限模型，在右上角 **设置** 中填入 HF Token。
-4. **适配并运行**：在左侧输入模型地址或需求并点击 **自动适配**，完成后点击 **启动服务** 与 **执行测试**。
+4. **适配并运行**：在左侧输入模型地址或需求并点击 **自动适配**，在 GPU 列表选择**新排队申请**或**复用现有 GPU**，点击 **启动服务** 与 **执行测试**。
 
 ## 安全说明
 
