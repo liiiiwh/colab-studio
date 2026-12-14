@@ -1271,11 +1271,29 @@ class Jobs:
             if (len(self.warm_runtimes) + self._allocating_count) >= self.max_concurrent_runtimes:
                 raise Problem(
                     409,
-                    f"已达到最大并行运行时上限（{self.max_concurrent_runtimes} 台），请先释放一个空闲 GPU 后再启动。",
+                    _loc(
+                        self._job_locale(row),
+                        f"Reached local max concurrent runtime limit ({self.max_concurrent_runtimes}); release an idle GPU first.",
+                        f"已达到最大并行运行时上限（{self.max_concurrent_runtimes} 台），请先释放一个空闲 GPU 后再启动。",
+                    ),
                     code="runtime_limit_reached",
                 )
+            running_accs = {
+                str((rt.get("spec") or {}).get("accelerator") or "").upper()
+                for rt in self.warm_runtimes.values()
+                if rt.get("owner") in (None, row["owner"]) and rt.get("state") in ("idle", "busy")
+            }
+            running_accs.discard("")
             self._allocating_count += 1
         alloc_slot_held = True
+
+        if len(candidates) > 1 and running_accs:
+            # Prefer GPU types not already held by this account first (some Colab tiers cap per-GPU concurrency at 1),
+            # while keeping already-running types at the end in case the account quota allows multiple.
+            fresh_cands = [c for c in candidates if str(c.get("accelerator") or "").upper() not in running_accs]
+            dup_cands = [c for c in candidates if str(c.get("accelerator") or "").upper() in running_accs]
+            if fresh_cands and dup_cands:
+                candidates = fresh_cands + dup_cands
 
         self.update(row, resource_state="allocating")
         job_loc = self._job_locale(row)
@@ -1303,13 +1321,15 @@ class Jobs:
         queue_for_capacity = bool(row.get("load_only"))
         nbh_by_spec = {}
         attempt = 0
+        cand_idx = 0
+        round_num = 1
         winning_spec = dict(candidates[0])
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     self.update(row, resource_state="not_acquired")
                     raise self._get_executor().Cancelled()
-                current_spec = candidates[attempt % len(candidates)]
+                current_spec = candidates[cand_idx]
                 acc_label = self._format_spec_short(current_spec)
                 spec_key = (current_spec.get("variant"), current_spec.get("accelerator"), current_spec.get("shape"))
                 nbh = nbh_by_spec.setdefault(spec_key, uuid4())
@@ -1331,20 +1351,71 @@ class Jobs:
                     winning_spec = dict(current_spec)
                     break
                 except Problem as exc:
+                    if exc.code == "too_many_assignments":
+                        candidates.pop(cand_idx)
+                        multi_gpu = len(candidates) > 1
+                        if candidates and (queue_for_capacity or cand_idx < len(candidates)):
+                            attempt += 1
+                            wrapped = cand_idx >= len(candidates)
+                            if wrapped:
+                                cand_idx = 0
+                                round_num += 1
+                                delay = self._assign_retry_delays[min(max(0, round_num - 2), len(self._assign_retry_delays) - 1)]
+                            else:
+                                delay = min(3.0, self._assign_retry_delays[0])
+                            rem_names = " / ".join(self._format_spec_short(c) for c in candidates)
+                            next_label = self._format_spec_short(candidates[cand_idx])
+                            self.append_log(
+                                row,
+                                _loc(
+                                    job_loc,
+                                    f"Colab {acc_label} concurrency quota reached (HTTP 412); skipping {acc_label} and continuing with {rem_names} in {delay:g}s…",
+                                    f"Colab {acc_label} 并发配额已达上限（HTTP 412），已跳过 {acc_label}，{delay:g} 秒后继续申请 {rem_names}…",
+                                ),
+                            )
+                            self.update_hud(
+                                row,
+                                {
+                                    "stage": _loc(
+                                        job_loc,
+                                        f"Skipped {acc_label} (412) · next {next_label}",
+                                        f"跳过 {acc_label}（配额满）· 下一个 {next_label}",
+                                    )
+                                },
+                            )
+                            wait_until = time.monotonic() + delay
+                            while time.monotonic() < wait_until:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    self.update(row, resource_state="not_acquired")
+                                    raise self._get_executor().Cancelled()
+                                time.sleep(min(0.2, max(0.01, wait_until - time.monotonic())))
+                            continue
+                        self.update(row, resource_state="not_acquired")
+                        raise Problem(
+                            409,
+                            _loc(
+                                job_loc,
+                                f"Colab concurrency limit reached for {acc_label} (HTTP 412). This account already hit its limit for this GPU type or total active runtimes — choose a different GPU, reuse an existing GPU, or release an idle runtime first.",
+                                f"Colab {acc_label} 并发运行时数量已达上限（HTTP 412）。当前账号对此型号 GPU 或总并发数已达配额上限，请改选其他型号 GPU、复用已有 GPU，或先释放空闲运行时。",
+                            ),
+                            code="too_many_assignments",
+                            detail=exc.detail,
+                        ) from exc
+
                     is_capacity_err = (
                         exc.status in (429, 502, 503, 504)
                         or (exc.code == "assign_failed" and exc.status >= 500)
                     )
-                    can_try_other_candidate = multi_gpu and (attempt + 1) < len(candidates)
+                    next_idx = cand_idx + 1
+                    can_try_other_candidate = next_idx < len(candidates)
                     retryable = is_capacity_err and (queue_for_capacity or can_try_other_candidate)
                     if not retryable:
                         self.update(row, resource_state="not_acquired")
                         raise
                     attempt += 1
-                    next_spec = candidates[attempt % len(candidates)]
-                    next_label = self._format_spec_short(next_spec)
-                    switching_gpu = multi_gpu and (attempt % len(candidates) != 0)
-                    if switching_gpu:
+                    if next_idx < len(candidates):
+                        cand_idx = next_idx
+                        next_label = self._format_spec_short(candidates[cand_idx])
                         delay = min(3.0, self._assign_retry_delays[0])
                         self.append_log(
                             row,
@@ -1365,15 +1436,18 @@ class Jobs:
                             },
                         )
                     else:
-                        round_num = attempt // len(candidates) if multi_gpu else attempt
-                        delay = self._assign_retry_delays[min(round_num - 1, len(self._assign_retry_delays) - 1)]
+                        cand_idx = 0
+                        completed_round = round_num
+                        round_num += 1
+                        next_label = self._format_spec_short(candidates[cand_idx])
+                        delay = self._assign_retry_delays[min(completed_round - 1, len(self._assign_retry_delays) - 1)]
                         if multi_gpu:
                             self.append_log(
                                 row,
                                 _loc(
                                     job_loc,
-                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); round {round_num} full, retrying {next_label} in {delay:g}s…",
-                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {round_num} 轮均繁忙，{delay:g} 秒后继续轮询 {next_label}…",
+                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); round {completed_round} full, retrying {next_label} in {delay:g}s…",
+                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {completed_round} 轮均繁忙，{delay:g} 秒后继续轮询 {next_label}…",
                                 ),
                             )
                             self.update_hud(
@@ -1381,8 +1455,8 @@ class Jobs:
                                 {
                                     "stage": _loc(
                                         job_loc,
-                                        f"Round {round_num} · next {next_label}",
-                                        f"第 {round_num} 轮排队 · 下一个 {next_label}",
+                                        f"Round {completed_round} · next {next_label}",
+                                        f"第 {completed_round} 轮排队 · 下一个 {next_label}",
                                     )
                                 },
                             )

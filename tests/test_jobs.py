@@ -1553,6 +1553,94 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertFalse(by_phase2["return"]["save_outputs_to_drive"])
         self.assertIsNone(by_phase2["return"]["drive_api_auth"])
 
+    def test_auto_gpu_deprioritizes_running_type_skips_412_capped_gpu_and_fails_if_all_412(self):
+        spec_g4 = {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+        spec_l4 = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
+        spec_h100 = {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}
+        self.backend.specs = [spec_g4, spec_l4, spec_h100]
+        self.queue._assign_retry_delays = (0.01, 0.01)
+
+        # 1. Start Notebook A on G4 (keep alive)
+        ja = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-g4",
+                    model="org/ltx",
+                    spec=spec_g4,
+                    keep_alive_seconds=-1,
+                    load_only=True,
+                )
+            )
+        )
+        self.assertEqual(ja["status"], "succeeded", ja.get("error"))
+
+        # 2. Launch Notebook B in AUTO mode [G4, L4, H100]:
+        #    - G4 must be moved behind L4/H100 since G4 is already running
+        #    - Round 1: L4 -> 503, H100 -> 503, G4 -> 412 (per-GPU cap) -> G4 dropped!
+        #    - Round 2: L4 succeeds (and G4 is never tried again)
+        orig_assign = self.backend.assign_runtime
+        tried = []
+        l4_attempts = [0]
+
+        def smart_assign(session, spec):
+            acc = spec["accelerator"]
+            tried.append(acc)
+            if acc == "G4":
+                raise Problem(409, "limit", code="too_many_assignments", detail="Precondition Failed")
+            if acc == "H100":
+                raise Problem(503, "busy", code="assign_failed")
+            if acc == "L4":
+                l4_attempts[0] += 1
+                if l4_attempts[0] == 1:
+                    raise Problem(503, "busy", code="assign_failed")
+            return orig_assign(session, spec)
+
+        self.backend.assign_runtime = smart_assign
+        try:
+            jb = self._wait(
+                self.queue.submit(
+                    self._body(
+                        notebook_id="nb-qwen",
+                        model="org/qwen",
+                        spec=spec_g4,
+                        candidate_specs=[spec_g4, spec_l4, spec_h100],
+                        keep_alive_seconds=-1,
+                        load_only=True,
+                    )
+                )
+            )
+        finally:
+            self.backend.assign_runtime = orig_assign
+
+        self.assertEqual(jb["status"], "succeeded", jb.get("error"))
+        self.assertEqual(jb["spec"]["accelerator"], "L4")
+        self.assertEqual(tried, ["L4", "H100", "G4", "L4"])
+        self.assertTrue(any("412" in line and "G4" in line for line in jb["logs"]))
+
+        # 3. If ALL candidates return 412 (global account concurrency cap), fail cleanly with too_many_assignments
+        def all_412(session, spec):
+            raise Problem(409, "limit", code="too_many_assignments", detail="Precondition Failed")
+
+        self.backend.assign_runtime = all_412
+        try:
+            jc = self._wait(
+                self.queue.submit(
+                    self._body(
+                        notebook_id="nb-cap",
+                        model="org/cap",
+                        spec=spec_h100,
+                        candidate_specs=[spec_h100, spec_g4],
+                        keep_alive_seconds=-1,
+                        load_only=True,
+                    )
+                )
+            )
+        finally:
+            self.backend.assign_runtime = orig_assign
+
+        self.assertEqual(jc["status"], "failed")
+        self.assertEqual(jc["error_code"], "too_many_assignments")
+
 
 if __name__ == "__main__":
     unittest.main()
