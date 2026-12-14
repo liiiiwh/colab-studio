@@ -1025,6 +1025,45 @@ class AppHttpIntegrationTests(unittest.TestCase):
             self.server.pi.steer = orig_steer
             self.server.pi.abort = orig_abort
 
+        # Verify prompt-based Auto-Adapt includes draft nb_id AND cleans up orphan empty draft if Pi creates a second NB
+        seen_adapt_msgs = []
+        orig_chat2 = self.server.pi.chat
+
+        def fake_chat_create_dup(nb_id, msg, **kw):
+            seen_adapt_msgs.append((nb_id, msg))
+            real_nb = self.server.notebooks.create({
+                "title": "Real Model",
+                "model": "org/real",
+                "runner": "custom",
+                "load_code": "STATE['ok'] = 1\n",
+                "run_code": "RESULT = 'ok'\n",
+            })
+            return {
+                "notebook": self.server.notebooks.get(nb_id),
+                "active_notebook_id": real_nb["id"],
+                "created_notebook_ids": [real_nb["id"]],
+                "updated": True,
+                "assistant_message": "Created real notebook.",
+            }
+
+        self.server.pi.chat = fake_chat_create_dup
+        try:
+            st_ad, _, ad_raw = self._req(
+                "/api/notebooks",
+                method="POST",
+                headers=auth,
+                body={"prompt": "Deploy org/real", "auto_adapt": True},
+            )
+            self.assertEqual(st_ad, 201, ad_raw.decode())
+            ad_data = json.loads(ad_raw)
+            draft_id, adapt_msg = seen_adapt_msgs[0]
+            self.assertIn(draft_id, adapt_msg)
+            self.assertEqual(ad_data["notebook"]["title"], "Real Model")
+            all_ids = [n["id"] for n in ad_data["notebooks"]]
+            self.assertNotIn(draft_id, all_ids, "empty orphan draft must be deleted automatically")
+        finally:
+            self.server.pi.chat = orig_chat2
+
 
 if __name__ == "__main__":
     unittest.main()

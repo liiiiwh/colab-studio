@@ -2609,6 +2609,39 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
         )
         self.assertIn("_is_zh = True", zh_load)
 
+    def test_emit_hud_accepts_both_dict_and_keyword_args_in_load_and_infer(self):
+        fake_torch = _make_fake_torch()
+        load_script = runners.build_load_script(
+            "custom",
+            selection={"repo": "org/demo", "kind": "custom"},
+            custom_load_code=(
+                "emit_hud(status='Loading', step=1)\n"
+                "emit_hud({'stage': 'Load'}, vram_gb=12.5)\n"
+                "STATE['ok'] = True\n"
+            ),
+        )
+        ns = {}
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            load_out, _ = _exec_script(load_script, ns, "<load_hud_kw>")
+        self.assertIn('"status": "Loading"', load_out)
+        self.assertIn('"step": 1', load_out)
+        self.assertIn('"vram_gb": 12.5', load_out)
+
+        infer_script = runners.build_infer_script(
+            "custom",
+            payload={"prompt": "go"},
+            custom_infer_code=(
+                "emit_hud(seed=4242, stage='Denoise')\n"
+                "emit_hud({'step': '8/8'})\n"
+                "RESULT = 'done'\n"
+            ),
+        )
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            infer_out, _ = _exec_script(infer_script, ns, "<infer_hud_kw>")
+        self.assertIn('"seed": 4242', infer_out)
+        self.assertIn('"stage": "Denoise"', infer_out)
+        self.assertIn('"step": "8/8"', infer_out)
+
 
 if __name__ == "__main__":
     unittest.main()

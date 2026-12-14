@@ -827,15 +827,14 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
     {
       name: "test_notebook",
       label: "Test Notebook",
-      description: "Run a live service load ('start') or smoke inference ('run') on Colab and wait for completion so you can verify fixes end-to-end. By default ONLY runs when a warm GPU runtime already exists for this Notebook (zero extra allocation); set allow_allocate=true ONLY when the user explicitly asked you to launch and verify on Colab GPU.",
+      description: "Run a live service reload ('start') or smoke inference ('run') on an ALREADY-WARM Colab GPU runtime for this Notebook and wait for completion. NEVER allocates a new Colab GPU — if no warm runtime exists yet, complete zero-CU verify_notebook checks and let the user click Start Service.",
       parameters: {
         type: "object",
         properties: {
           notebook_id: { type: "string", description: "Target Notebook ID" },
-          mode: { type: "string", enum: ["run", "start"], description: "'run' executes a smoke test on the loaded service; 'start' loads/reloads the service (default 'run')" },
+          mode: { type: "string", enum: ["run", "start"], description: "'run' executes a smoke test on the loaded service; 'start' reloads the service on its existing warm GPU (default 'run')" },
           prompt: { type: "string", description: "Optional smoke-test prompt (for mode='run')" },
           values: { type: "object", description: "Optional UI form values for the test run" },
-          allow_allocate: { type: "boolean", description: "Allow allocating a new Colab GPU if none is warm for this Notebook (default false; only true if user explicitly requested launching/testing on GPU)" },
           max_wait_seconds: { type: "number", description: "Max seconds to wait for job completion (default 480, max 900)" },
         },
         required: ["notebook_id"],
@@ -848,12 +847,12 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
             const rt = await callStudioApi(studioApi, "GET", "/api/runtime?live=0");
             const rts = (rt.ok && rt.data && Array.isArray(rt.data.runtimes) ? rt.data.runtimes : []) || [];
             const hasWarm = rts.some((r) => r && r.notebook_id === params.notebook_id);
-            if (!hasWarm && params.allow_allocate !== true) {
+            if (!hasWarm) {
               return {
                 ok: false,
                 code: "no_warm_runtime",
                 error:
-                  "No warm Colab GPU runtime exists for this Notebook. Complete zero-CU self-check via verify_notebook first; only pass allow_allocate=true when the user explicitly asked to launch and test on Colab GPU.",
+                  "No warm Colab GPU runtime exists for this Notebook. Pi Agent never allocates new GPUs automatically — complete zero-CU verification via verify_notebook and let the user start or reuse a GPU via Start Service.",
               };
             }
             const body = { async: true };

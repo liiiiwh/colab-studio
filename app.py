@@ -774,18 +774,22 @@ class Handler(BaseHTTPRequestHandler):
 
                 if auto_adapt or ((prompt_text or raw_attachments) and not str(nb.get("run_code") or "").strip()):
                     if prompt_text:
-                        adapt_msg = prompt_text
+                        adapt_msg = (
+                            f"{prompt_text}\n\n请直接调用 update_notebook 更新当前新建草稿 Notebook（{nb['id']}），不要重复调用 create_notebook；完成零 CU 预检（verify_notebook）即可，不要自行申请新 GPU。"
+                            if ui_locale == "zh"
+                            else f"{prompt_text}\n\nCall update_notebook directly on the draft Notebook ({nb['id']}) — do NOT call create_notebook to create a duplicate. Complete zero-CU preflight (verify_notebook) and wait for the user to start a GPU."
+                        )
                     elif raw_model:
                         adapt_msg = (
-                            f"请根据模型仓库 {raw_model} 的文档完成适配，直接调用 update_notebook 更新当前 Notebook（{nb['id']}）的依赖、加载与运行脚本、最低显存、输入表单和指标配置。"
+                            f"请根据模型仓库 {raw_model} 的文档完成适配，直接调用 update_notebook 更新当前 Notebook（{nb['id']}）的依赖、加载与运行脚本、最低显存、输入表单和指标配置，完成后做 verify_notebook 预检即可（不要自行申请新 GPU）。"
                             if ui_locale == "zh"
-                            else f"Adapt the model repository {raw_model} based on its documentation, and call update_notebook on Notebook ({nb['id']}) to populate dependencies, load_code, run_code, min_vram_gb, ui_schema, HUD metrics, and api_example."
+                            else f"Adapt the model repository {raw_model} based on its documentation, and call update_notebook on Notebook ({nb['id']}) to populate dependencies, load_code, run_code, min_vram_gb, ui_schema, HUD metrics, and api_example. Finish with verify_notebook and wait for the user to start a GPU."
                         )
                     else:
                         adapt_msg = (
-                            f"请根据附带的图片或文件内容完成适配，直接调用 update_notebook 更新当前 Notebook（{nb['id']}）的标题、依赖、加载与运行脚本、最低显存、输入表单和指标配置。"
+                            f"请根据附带的图片或文件内容完成适配，直接调用 update_notebook 更新当前 Notebook（{nb['id']}）的标题、依赖、加载与运行脚本、最低显存、输入表单和指标配置，完成后做 verify_notebook 预检即可（不要自行申请新 GPU）。"
                             if ui_locale == "zh"
-                            else f"Adapt a Notebook based on the attached file(s)/image(s), and call update_notebook on Notebook ({nb['id']}) to populate title, dependencies, load_code, run_code, min_vram_gb, ui_schema, HUD metrics, and api_example."
+                            else f"Adapt a Notebook based on the attached file(s)/image(s), and call update_notebook on Notebook ({nb['id']}) to populate title, dependencies, load_code, run_code, min_vram_gb, ui_schema, HUD metrics, and api_example. Finish with verify_notebook and wait for the user to start a GPU."
                         )
                     allow_gpu_test = bool(
                         drive_mgr.get_settings().get("pi_auto_gpu_test", True)
@@ -809,6 +813,30 @@ class Handler(BaseHTTPRequestHandler):
                             except Exception:
                                 pass
                         raise
+                    created_ids = list(chat_res.get("created_notebook_ids") or [])
+                    if created_ids:
+                        try:
+                            cur_draft = store.get(nb["id"])
+                        except Problem:
+                            cur_draft = None
+                        if (
+                            cur_draft is not None
+                            and not str(cur_draft.get("run_code") or "").strip()
+                            and not str(cur_draft.get("load_code") or "").strip()
+                            and created_ids[-1] != nb["id"]
+                        ):
+                            orphan_id = nb["id"]
+                            try:
+                                store.delete(orphan_id)
+                                drive_mgr.sync_best_effort(
+                                    backend,
+                                    lambda sess, oid=orphan_id: drive_mgr.delete_notebook(sess, oid),
+                                )
+                                nb = store.get(created_ids[-1])
+                                chat_res["notebook"] = nb
+                                chat_res["active_notebook_id"] = nb["id"]
+                            except Problem:
+                                pass
                     target_nb = chat_res.get("notebook")
                     if target_nb is None:
                         fallback_id = chat_res.get("active_notebook_id") or nb["id"]

@@ -519,13 +519,13 @@ def _build_system_prompt(locale: str = "en", *, allow_gpu_test: bool = True) -> 
             "- Write all replies, Notebook titles, descriptions, UI input labels, HUD labels, and notes in natural, concise English, unless the user explicitly asks for another language."
         )
     gpu_test_rule = (
-        "   - Auto GPU Test is ENABLED: once fixed and passing `verify_notebook`, if a warm Colab GPU is already running for this Notebook (or if the user explicitly asked to test on GPU), call `test_notebook` to verify the fix end-to-end and auto-heal any remaining error before reporting completion.\n"
+        "   - Auto GPU Test is ENABLED: once fixed and passing `verify_notebook`, if an ALREADY-WARM Colab GPU is running for this Notebook, call `test_notebook` to verify the fix end-to-end and auto-heal any remaining error before reporting completion. NEVER attempt to allocate a new GPU for a newly created Notebook — let the user pick a GPU (or reuse an existing one) and click Start Service.\n"
         if allow_gpu_test
         else "   - Auto GPU Test is DISABLED by the user: do NOT run GPU reloads or inference tests (`test_notebook` is disabled). Complete zero-CU preflight (`verify_notebook`) and read-only `probe_warm_runtime` checks if a warm GPU exists, update the Notebook cleanly, and remind the user to click Reload / Run Test manually.\n"
     )
 
     runtime_tools_doc = (
-        "- `get_runtime_status` / `list_jobs` / `get_job_logs` / `probe_warm_runtime` / `test_notebook`: Inspect live Colab GPU runtimes, recent jobs, and full tracebacks; use `probe_warm_runtime` to introspect installed packages, class paths, `inspect.signature(...)`, VRAM, and live `STATE` inside an already-warm GPU in 1 second; call `test_notebook` on a warm GPU (or when explicitly asked to launch) to verify fixes end-to-end.\n"
+        "- `get_runtime_status` / `list_jobs` / `get_job_logs` / `probe_warm_runtime` / `test_notebook`: Inspect live Colab GPU runtimes, recent jobs, and full tracebacks; use `probe_warm_runtime` to introspect installed packages, class paths, `inspect.signature(...)`, VRAM, and live `STATE` inside an already-warm GPU in 1 second; call `test_notebook` ONLY on an already-warm GPU for this Notebook (it never allocates new GPUs).\n"
         if allow_gpu_test
         else "- `get_runtime_status` / `list_jobs` / `get_job_logs` / `probe_warm_runtime`: Inspect live Colab GPU runtimes, recent jobs, and full tracebacks; use `probe_warm_runtime` to introspect installed packages, class paths, `inspect.signature(...)`, VRAM, and live `STATE` inside an already-warm GPU in 1 second (Auto GPU Test is disabled, so do not trigger GPU runs).\n"
     )

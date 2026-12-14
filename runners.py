@@ -804,9 +804,14 @@ def _panel_run_load():
             return t.cuda.get_device_name(0)
         return "unknown"
 
-    def emit_hud(metrics):
-        if isinstance(metrics, dict) and metrics:
-            print("COLAB_HUD " + json.dumps(metrics, ensure_ascii=False, default=str), flush=True)
+    def emit_hud(metrics=None, **kwargs):
+        merged = {{}}
+        if isinstance(metrics, dict):
+            merged.update(metrics)
+        if kwargs:
+            merged.update(kwargs)
+        if merged:
+            print("COLAB_HUD " + json.dumps(merged, ensure_ascii=False, default=str), flush=True)
 
     def _sglang_healthy():
         proc = globals().get("_PANEL_SGLANG_PROC")
@@ -3023,9 +3028,14 @@ def _panel_run_infer():
         drive_output_dir = os.path.join(cache_dirs["outputs"], job_id_hint)
         os.makedirs(drive_output_dir, exist_ok=True)
 
-    def emit_hud(metrics):
-        if isinstance(metrics, dict) and metrics:
-            print("COLAB_HUD " + json.dumps(metrics, ensure_ascii=False, default=str), flush=True)
+    def emit_hud(metrics=None, **kwargs):
+        merged = {{}}
+        if isinstance(metrics, dict):
+            merged.update(metrics)
+        if kwargs:
+            merged.update(kwargs)
+        if merged:
+            print("COLAB_HUD " + json.dumps(merged, ensure_ascii=False, default=str), flush=True)
 
 {_GUESS_KIND_SNIPPET}
 
