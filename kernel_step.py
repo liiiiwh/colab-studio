@@ -1554,6 +1554,7 @@ def probe_kernel(
     with _managed_runtime(
         connection,
         kernel_id=kernel_id,
+        cancel_event=threading.Event(),
         runtime_factory=runtime_factory,
         extra_secrets=extra_secrets,
     ) as (rt, _stop_once):

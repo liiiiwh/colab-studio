@@ -1568,6 +1568,21 @@ class ErrorVisibilityTests(unittest.TestCase):
         self.assertFalse(kernel_step._wait_ws_handshake(_DeadWs(), max_wait=5.0))
         self.assertLess(time.monotonic() - t0, 0.5)
 
+    def test_probe_kernel_executes_against_panel_state_via_managed_runtime(self):
+        kernel_ns = {"_PANEL_STATE": {"runner": "custom", "state": {"pipe": "loaded-pipe", "vram": 42}}}
+        kid, res = kernel_step.probe_kernel(
+            _conn(),
+            "print('keys:', sorted(STATE.keys()), PANEL_STATE_KEYS)",
+            kernel_id="kern-probe",
+            runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                u, t, kernel_id=kernel_id, handler=_exec_in_namespace(kernel_ns)
+            ),
+        )
+        self.assertEqual(kid, "kern-probe")
+        self.assertTrue(res["ok"], res)
+        self.assertIn("['pipe', 'vram']", res["stdout"])
+        self.assertIn("['runner', 'state']", res["stdout"])
+
 
 if __name__ == "__main__":
     unittest.main()
