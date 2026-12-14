@@ -1085,3 +1085,196 @@ def check_repo_access(value: str, revision: str | None = None) -> dict:
         "model_index": model_index,
         "error": auth_error,
     }
+
+
+_GH_REPO_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+_GH_REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+
+
+def _parse_github_repo(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 512:
+        raise HubError("请提供有效的 GitHub 仓库（如 huggingface/diffusers）。", 400)
+    raw = value.strip()
+    if "://" in raw:
+        extracted = _extract_github_repo(raw)
+        if not extracted:
+            raise HubError("请提供有效的 https://github.com/owner/repo 地址。", 400)
+        raw = extracted
+    raw = raw.strip("/")
+    if raw.endswith(".git"):
+        raw = raw[:-4]
+    if not _GH_REPO_ID_RE.fullmatch(raw) or ".." in raw:
+        raise HubError("GitHub 仓库名格式无效，应为 owner/repo。", 400)
+    return raw
+
+
+def inspect_github_file(
+    repo: str,
+    file_path: str = "",
+    ref: str | None = None,
+    *,
+    search: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> dict:
+    """Inspect a public GitHub directory or source file (supports search and line slicing)."""
+    gh_repo = _parse_github_repo(repo)
+    resolved_ref = str(ref or "HEAD").strip() or "HEAD"
+    if not _GH_REF_RE.fullmatch(resolved_ref) or ".." in resolved_ref:
+        raise HubError("GitHub 分支/标签/提交 ref 无效。", 400)
+
+    raw_path = str(file_path or "").strip()
+    is_dir_hint = (not raw_path) or raw_path.endswith("/")
+    clean_path = ""
+    if raw_path.strip("/"):
+        clean_path = _validate_repo_file_path(raw_path.strip("/"))
+
+    def _list_dir() -> dict:
+        api_url = f"https://api.github.com/repos/{gh_repo}/contents"
+        if clean_path:
+            api_url += "/" + quote(clean_path, safe="/")
+        params = {} if resolved_ref == "HEAD" else {"ref": resolved_ref}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "colab-studio"}
+        with requests.Session() as session:
+            session.trust_env = True
+            try:
+                resp = session.get(api_url, params=params, headers=headers, timeout=(8, 20))
+            except requests.RequestException as exc:
+                raise HubError(
+                    f"无法连接 GitHub（{gh_repo}）：请检查本机网络或代理设置。",
+                    503,
+                    detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                ) from exc
+            if resp.status_code == 404:
+                raise HubError(f"GitHub 路径不存在：{gh_repo}/{clean_path}", 404)
+            if not resp.ok:
+                raise HubError(f"GitHub API 返回 HTTP {resp.status_code}（{gh_repo}）。", 502)
+            payload = resp.json()
+        if isinstance(payload, dict) and payload.get("type") == "file":
+            return _read_raw_file()
+        if not isinstance(payload, list):
+            raise HubError(f"GitHub 返回了意外目录结构：{gh_repo}/{clean_path}", 502)
+        entries = []
+        q = str(search or "").strip().lower()
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if q and q not in name.lower():
+                continue
+            entries.append({
+                "name": name,
+                "path": str(item.get("path") or name),
+                "type": str(item.get("type") or "file"),
+                "size": int(item.get("size") or 0),
+            })
+        entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["name"]))
+        return {
+            "kind": "directory",
+            "repo": gh_repo,
+            "ref": resolved_ref,
+            "path": clean_path,
+            "total_entries": len(entries),
+            "entries": entries[:150],
+        }
+
+    def _read_raw_file() -> dict:
+        raw_url = f"https://raw.githubusercontent.com/{gh_repo}/{quote(resolved_ref, safe='/')}/{quote(clean_path, safe='/')}"
+        with requests.Session() as session:
+            session.trust_env = True
+            try:
+                resp = session.get(raw_url, timeout=(8, 25), stream=True)
+            except requests.RequestException as exc:
+                raise HubError(
+                    f"无法读取 GitHub 文件（{gh_repo}/{clean_path}）：请检查网络或代理。",
+                    503,
+                    detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                ) from exc
+            with resp:
+                if resp.status_code == 404:
+                    return _list_dir()
+                if not resp.ok:
+                    raise HubError(f"GitHub 返回 HTTP {resp.status_code}（{gh_repo}/{clean_path}）。", 502)
+                buf = bytearray()
+                max_read = 512 * 1024
+                file_truncated = False
+                for chunk in resp.iter_content(16384):
+                    if not chunk:
+                        continue
+                    if len(buf) + len(chunk) > max_read:
+                        buf.extend(chunk[: max_read - len(buf)])
+                        file_truncated = True
+                        break
+                    buf.extend(chunk)
+        raw_bytes = bytes(buf)
+        if b"\x00" in raw_bytes[:4096]:
+            raise HubError(f"GitHub 文件为二进制格式，无法作为文本检查：{clean_path}", 400)
+        text = redact_secrets(raw_bytes.decode("utf-8", errors="replace"))
+        lines = text.splitlines()
+        total_lines = len(lines)
+        max_out_chars = 32768
+
+        if isinstance(search, str) and search.strip():
+            needle = search.strip().lower()
+            matched_indices = [i for i, ln in enumerate(lines) if needle in ln.lower()]
+            blocks = []
+            seen_lines: set[int] = set()
+            for idx in matched_indices[:30]:
+                lo = max(0, idx - 3)
+                hi = min(total_lines, idx + 4)
+                chunk_lines = []
+                for j in range(lo, hi):
+                    if j in seen_lines:
+                        continue
+                    seen_lines.add(j)
+                    chunk_lines.append(f"L{j + 1}: {lines[j]}")
+                if chunk_lines:
+                    blocks.append("\n".join(chunk_lines))
+            out_text = "\n---\n".join(blocks)
+            truncated = len(out_text) > max_out_chars or len(matched_indices) > 30 or file_truncated
+            return {
+                "kind": "file_search",
+                "repo": gh_repo,
+                "ref": resolved_ref,
+                "path": clean_path,
+                "search": search.strip(),
+                "total_lines": total_lines,
+                "match_count": len(matched_indices),
+                "content": out_text[:max_out_chars],
+                "truncated": truncated,
+            }
+
+        if start_line is not None or end_line is not None:
+            s_ln = max(1, int(start_line or 1))
+            e_ln = min(total_lines, int(end_line or (s_ln + 199)))
+            if e_ln < s_ln:
+                e_ln = s_ln
+            numbered = [f"L{i}: {lines[i - 1]}" for i in range(s_ln, e_ln + 1)]
+            out_text = "\n".join(numbered)
+            truncated = len(out_text) > max_out_chars or file_truncated
+            return {
+                "kind": "file",
+                "repo": gh_repo,
+                "ref": resolved_ref,
+                "path": clean_path,
+                "start_line": s_ln,
+                "end_line": e_ln,
+                "total_lines": total_lines,
+                "content": out_text[:max_out_chars],
+                "truncated": truncated,
+            }
+
+        truncated = len(text) > max_out_chars or file_truncated
+        return {
+            "kind": "file",
+            "repo": gh_repo,
+            "ref": resolved_ref,
+            "path": clean_path,
+            "total_lines": total_lines,
+            "content": text[:max_out_chars],
+            "truncated": truncated,
+        }
+
+    if is_dir_hint:
+        return _list_dir()
+    return _read_raw_file()

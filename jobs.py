@@ -687,9 +687,34 @@ class Jobs:
 
     def submit(self, body, source="api", *, _skip_confirm_cu=False):
         body = parse_input(body, require_confirm_cu=not _skip_confirm_cu)
-        selection = self.hub.resolve_model_target(body["model"], runner=body["runner"], revision=body.get("revision"))
-        self.hub.validate_selection(selection, body)
         has_custom = bool(body["custom_load_code"].strip() or body["custom_infer_code"].strip())
+        try:
+            selection = self.hub.resolve_model_target(body["model"], runner=body["runner"], revision=body.get("revision"))
+            self.hub.validate_selection(selection, body)
+        except hub.HubError as exc:
+            if (body["runner"] == "custom" or has_custom) and exc.status == 503:
+                clean_repo = str(body["model"]).strip()
+                try:
+                    if hasattr(self.hub, "repo_ref"):
+                        clean_repo, _ = self.hub.repo_ref(clean_repo)
+                except Exception:
+                    pass
+                logger.warning(
+                    "Local HF lookup timed out for custom runner (%s); proceeding with Colab-side download.",
+                    redact_secrets(clean_repo),
+                )
+                selection = {
+                    "repo": clean_repo,
+                    "revision": body.get("revision"),
+                    "kind": "custom",
+                    "architecture": "",
+                    "restricted": False,
+                    "suggested_runner": "custom",
+                    "source": "custom_offline_fallback",
+                    "pt_files": [],
+                }
+            else:
+                raise
         try:
             effective_runner = runners.resolve_runner(body["runner"], selection, has_custom_code=has_custom)
         except ValueError as exc:
@@ -1953,6 +1978,99 @@ class Jobs:
                 self._persist_runtime_state()
             self.changed.notify_all()
         return self.runtime_status()
+
+    def probe_warm_runtime(
+        self,
+        code: str,
+        *,
+        notebook_id: str | None = None,
+        endpoint: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict:
+        """Execute a short diagnostic Python snippet in an already-warm idle Colab kernel (zero new allocation)."""
+        if not isinstance(code, str) or not code.strip():
+            raise Problem(400, "请提供要执行的诊断 Python 代码。", code="empty_probe_code")
+        if len(code.encode("utf-8")) > 8192:
+            raise Problem(400, "诊断代码长度不能超过 8 KiB。", code="probe_code_too_large")
+        import notebooks as _nb_mod
+
+        _nb_mod.validate_python_code(code, "probe_code")
+
+        target_ep = None
+        with self.changed:
+            candidates = list(self.warm_runtimes.values())
+            if endpoint:
+                rt = self.warm_runtimes.get(endpoint)
+            elif notebook_id:
+                rt = next((r for r in candidates if r.get("notebook_id") == notebook_id), None)
+            else:
+                rt = candidates[0] if candidates else None
+            if rt is None:
+                raise Problem(
+                    404,
+                    "当前没有该 Notebook 的运行中 GPU 实例，无法执行实时探测。",
+                    code="no_warm_runtime",
+                )
+            if rt.get("state") != "idle":
+                raise Problem(
+                    409,
+                    "当前 GPU 运行时正在执行任务，请等待空闲后再探测。",
+                    code="runtime_busy",
+                )
+            target_ep = rt["endpoint"]
+            rt["state"] = "busy"
+            conn = {
+                "endpoint": target_ep,
+                "url": rt.get("url"),
+                "token": rt.get("token"),
+                "expires_at": rt.get("expires_at"),
+            }
+            kernel_id = rt.get("kernel_id")
+            gpu_name = rt.get("gpu")
+            spec = dict(rt.get("spec") or {})
+            need_refresh = not conn.get("token") or self._is_token_expiring(conn.get("expires_at"))
+            self._persist_runtime_state()
+
+        try:
+            if need_refresh:
+                session = self.backend.credentials()
+                try:
+                    refreshed = self.backend.refresh_runtime_connection(session, target_ep)
+                finally:
+                    session.close()
+                conn["url"] = refreshed["url"]
+                conn["token"] = refreshed["token"]
+                conn["expires_at"] = refreshed["expires_at"]
+                with self.changed:
+                    w_cur = self.warm_runtimes.get(target_ep)
+                    if w_cur is not None:
+                        w_cur["url"] = refreshed["url"]
+                        w_cur["token"] = refreshed["token"]
+                        w_cur["expires_at"] = refreshed["expires_at"]
+                        self._persist_runtime_state()
+
+            executor = self._get_executor()
+            if not callable(getattr(executor, "probe_kernel", None)):
+                raise Problem(501, "当前执行器不支持实时内核探测。", code="probe_unsupported")
+            next_kid, res = executor.probe_kernel(conn, code, kernel_id=kernel_id, timeout=timeout)
+            with self.changed:
+                w_cur = self.warm_runtimes.get(target_ep)
+                if w_cur is not None and next_kid:
+                    w_cur["kernel_id"] = next_kid
+                    self._persist_runtime_state()
+            return {
+                "endpoint": target_ep,
+                "gpu": gpu_name,
+                "spec": spec,
+                "notebook_id": notebook_id,
+                **res,
+            }
+        finally:
+            with self.changed:
+                w_cur = self.warm_runtimes.get(target_ep)
+                if w_cur is not None and w_cur.get("state") == "busy":
+                    w_cur["state"] = "idle"
+                    self._persist_runtime_state()
 
     def release_active_runtime(self, endpoint=None, *, notebook_id=None, all_runtimes=False):
         targets = []

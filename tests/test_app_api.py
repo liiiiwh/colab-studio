@@ -921,6 +921,35 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(rts[0]["endpoint"], ep_l4)
         self.assertEqual(rts[0]["notebook_id"], nb_c)
 
+        # Verify POST /api/github/inspect and POST /api/runtime/probe endpoints
+        self.fake_hub.inspect_github_file = lambda repo, path="", **kw: {
+            "kind": "file",
+            "repo": repo,
+            "path": path,
+            "content": "class Demo: pass",
+        }
+        st_gh, _, gh_raw = self._req(
+            "/api/github/inspect",
+            method="POST",
+            headers=auth,
+            body={"repo": "huggingface/diffusers", "path": "README.md"},
+        )
+        self.assertEqual(st_gh, 200, gh_raw.decode())
+        self.assertEqual(json.loads(gh_raw)["repo"], "huggingface/diffusers")
+
+        self.server.jobs._get_executor().probe_kernel = lambda conn, code, **kw: (
+            kw.get("kernel_id"),
+            {"ok": True, "stdout": "probed\n", "stderr": "", "error": None, "traceback": None},
+        )
+        st_pr, _, pr_raw = self._req(
+            "/api/runtime/probe",
+            method="POST",
+            headers=auth,
+            body={"notebook_id": nb_c, "code": "print('ok')"},
+        )
+        self.assertEqual(st_pr, 200, pr_raw.decode())
+        self.assertEqual(json.loads(pr_raw)["stdout"], "probed\n")
+
 
 if __name__ == "__main__":
     unittest.main()

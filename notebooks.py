@@ -2009,6 +2009,59 @@ def _check_hf_cache_mutation(tree: ast.AST, source: str, location: str) -> list[
     return issues
 
 
+def _check_silent_core_input_drop(tree: ast.AST, source: str, location: str) -> list[dict]:
+    """Detect dynamically stripping unsupported pipeline kwargs (which silently drops image/video/audio conditioning)."""
+    issues: list[dict] = []
+    if "inspect.signature" not in source and "signature(" not in source:
+        return issues
+    lines = source.splitlines()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        s_ln = (node.lineno or 1) - 1
+        e_ln = getattr(node, "end_lineno", len(lines)) or len(lines)
+        fn_src = "\n".join(lines[s_ln:e_ln])
+        has_sig = "signature(" in fn_src
+        drops_kwargs = bool(re.search(r"\bkwargs\.pop\(", fn_src))
+        protects_modalities = bool(
+            re.search(r"[\"']image[\"']|[\"']video[\"']|[\"']audio[\"']|[\"']mask[\"']", fn_src)
+            and "raise" in fn_src
+        )
+        if has_sig and drops_kwargs and not protects_modalities:
+            issues.append(
+                _issue(
+                    "silent_core_input_drop",
+                    "warning",
+                    f"{location}:{node.name}",
+                    "Dynamically popping unsupported pipeline kwargs based on inspect.signature() can silently drop core modality inputs (e.g. `image`, `video`, `audio`) instead of routing to the right pipeline class.",
+                    "Inspect the real library source (`inspect_github_file`) or live runtime (`probe_warm_runtime`), route I2V/multimodal calls to the dedicated pipeline class (e.g. `*ImageToVideoPipeline.from_pipe(pipe)`), and raise an explicit error if a required input is unsupported.",
+                )
+            )
+    return issues
+
+
+def _check_unbatched_video_encode(source: str, location: str) -> list[dict]:
+    """Detect passing a 5D batched (B, F, H, W, C) video ndarray into export_to_video/encode_video."""
+    if not ("export_to_video" in source or "encode_video" in source):
+        return []
+    if 'output_type="np"' not in source and "output_type='np'" not in source:
+        return []
+    handles_5d = bool(
+        re.search(r"ndim\s*(?:==\s*5|>\s*4|>=\s*5|!=\s*4)|\.squeeze\(", source)
+    )
+    if handles_5d:
+        return []
+    return [
+        _issue(
+            "unbatched_video_encode",
+            "warning",
+            location,
+            "Video pipeline uses output_type='np' with export_to_video/encode_video without explicitly unwrapping 5D batched (B, F, H, W, C) numpy arrays to 4D (F, H, W, C).",
+            "Unwrap batched arrays cleanly (e.g. `while arr.ndim > 4: arr = arr[0]`) before encoding to avoid channel/unpack errors.",
+        )
+    ]
+
+
 def _extract_state_keys(tree: ast.AST) -> tuple[set[str], set[str], bool]:
     """Return (written_keys, read_keys, has_dynamic_write) for STATE dict accesses."""
     written: set[str] = set()
@@ -2175,10 +2228,15 @@ def static_preflight_check(nb: dict) -> dict:
             else:
                 all_run_trees.append((loc, sub_tree, sub_code))
 
-    # GPU / HF cache anti-pattern checks across load_code + embedded modules
+    # GPU / HF cache / pipeline anti-pattern checks across load_code + run_code + embedded modules
     for loc, tree, src in all_load_trees:
         errors.extend(_check_meta_to_empty_fp32(tree, src, loc))
         errors.extend(_check_hf_cache_mutation(tree, src, loc))
+        warnings.extend(_check_silent_core_input_drop(tree, src, loc))
+        warnings.extend(_check_unbatched_video_encode(src, loc))
+    for loc, tree, src in all_run_trees:
+        warnings.extend(_check_silent_core_input_drop(tree, src, loc))
+        warnings.extend(_check_unbatched_video_encode(src, loc))
 
     # Custom runner STATE and RESULT contracts
     if runner == "custom":
@@ -2244,8 +2302,26 @@ def static_preflight_check(nb: dict) -> dict:
                 )
             )
 
-    # UI preview_html check
+    # UI preview_html and file input consistency checks
     ui_schema = nb.get("ui_schema") if isinstance(nb.get("ui_schema"), dict) else {}
+    if runner == "custom" and run_code.strip():
+        schema_inputs = ui_schema.get("inputs") if isinstance(ui_schema.get("inputs"), list) else []
+        file_fields = [
+            f.get("name")
+            for f in schema_inputs
+            if isinstance(f, dict)
+            and (f.get("target") == "files" or f.get("type") in ("file", "image", "video", "audio"))
+        ]
+        if file_fields and "INPUT_FILES" not in run_code:
+            warnings.append(
+                _issue(
+                    "unused_file_input",
+                    "warning",
+                    "run_code",
+                    f"ui_schema defines file/media input(s) ({', '.join(str(x) for x in file_fields)}) but run_code never reads INPUT_FILES.",
+                    "Read uploaded files from INPUT_FILES in run_code or remove unused file inputs from ui_schema.",
+                )
+            )
     preview_html = str(ui_schema.get("preview_html") or "").strip()
     if preview_html and ("colab-studio:render" not in preview_html and "COLAB_STUDIO" not in preview_html):
         warnings.append(

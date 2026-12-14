@@ -1047,6 +1047,65 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(j_bad["status"], "failed")
         self.assertEqual(j_bad["error_code"], "reuse_runtime_not_found")
 
+    def test_probe_warm_runtime_and_custom_hf_503_offline_fallback(self):
+        # 1. Start a warm runtime for nb-probe
+        probed_codes = []
+
+        def fake_probe_kernel(conn, code, *, kernel_id=None, timeout=30.0):
+            probed_codes.append((conn.get("url"), kernel_id, code))
+            return kernel_id, {"ok": True, "stdout": "diffusers 0.43.0\n", "stderr": "", "error": None, "traceback": None}
+
+        self.executor.probe_kernel = fake_probe_kernel
+        j = self._wait(
+            self.queue.submit(
+                self._body(notebook_id="nb-probe", model="org/m", spec=self.spec, load_only=True, keep_alive_seconds=-1)
+            )
+        )
+        self.assertEqual(j["status"], "succeeded")
+
+        # Probe runs cleanly on idle warm runtime and preserves idle state
+        res = self.queue.probe_warm_runtime("print('hi')", notebook_id="nb-probe")
+        self.assertTrue(res["ok"])
+        self.assertIn("diffusers 0.43.0", res["stdout"])
+        self.assertEqual(len(probed_codes), 1)
+        self.assertEqual(self.queue.runtime_status()["runtimes"][0]["state"], "idle")
+
+        # Boundary checks enforced on probe code (forbids drive.mount)
+        with self.assertRaises(Problem) as ctx_b:
+            self.queue.probe_warm_runtime("from google.colab import drive\ndrive.mount('/x')", notebook_id="nb-probe")
+        self.assertEqual(ctx_b.exception.code, "forbidden_platform_code")
+
+        # Missing notebook warm runtime -> 404 no_warm_runtime (zero allocation)
+        with self.assertRaises(Problem) as ctx_m:
+            self.queue.probe_warm_runtime("print(1)", notebook_id="nb-none")
+        self.assertEqual(ctx_m.exception.code, "no_warm_runtime")
+
+        # 2. Custom runner tolerates transient local HF 503 when submitting
+        import hub as hub_mod
+
+        orig_resolve = self.hub.resolve_model_target
+        self.hub.resolve_model_target = lambda *a, **kw: (_ for _ in ()).throw(
+            hub_mod.HubError("无法连接 Hugging Face", 503)
+        )
+        try:
+            j_offline = self._wait(
+                self.queue.submit(
+                    self._body(
+                        notebook_id="nb-probe",
+                        model="org/m",
+                        runner="custom",
+                        custom_load_code="STATE['ok'] = True\n",
+                        custom_infer_code="RESULT = 'ok'\n",
+                        spec=self.spec,
+                        load_only=True,
+                        keep_alive_seconds=-1,
+                    )
+                )
+            )
+            self.assertEqual(j_offline["status"], "succeeded", j_offline.get("error"))
+        finally:
+            self.hub.resolve_model_target = orig_resolve
+
 
 if __name__ == "__main__":
     unittest.main()

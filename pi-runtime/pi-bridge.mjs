@@ -473,6 +473,64 @@ function buildStudioTools(studioApi, tracker) {
       },
     },
     {
+      name: "inspect_github_file",
+      label: "Inspect GitHub File",
+      description: "Browse a public GitHub repo directory or read/search a source file (e.g. huggingface/diffusers, huggingface/transformers, sgl-project/sglang, ultralytics/ultralytics, or a model's official GitHub repo) to verify exact class names, pipeline modules, __call__ signatures, and official inference code before writing scripts.",
+      parameters: {
+        type: "object",
+        properties: {
+          repo: { type: "string", description: "GitHub owner/repo or URL (e.g. 'huggingface/diffusers')" },
+          path: { type: "string", description: "Directory or file path inside the repo (empty for repo root)" },
+          ref: { type: "string", description: "Optional git branch, tag, or commit SHA (default 'HEAD', e.g. 'v0.43.0')" },
+          search: { type: "string", description: "Optional case-insensitive substring to filter directory entries or search inside the file (returns matching lines with ±3 lines context)" },
+          start_line: { type: "number", description: "Optional 1-indexed start line for file slicing" },
+          end_line: { type: "number", description: "Optional 1-indexed end line for file slicing" },
+        },
+        required: ["repo"],
+      },
+      async execute(_id, params) {
+        return run(
+          "inspect_github_file",
+          () =>
+            callStudioApi(studioApi, "POST", "/api/github/inspect", {
+              repo: params.repo,
+              path: params.path || "",
+              ref: params.ref || null,
+              search: params.search || null,
+              start_line: params.start_line ?? null,
+              end_line: params.end_line ?? null,
+            }),
+          `${params.repo}${params.path ? `:${params.path}` : ""}`
+        );
+      },
+    },
+    {
+      name: "probe_warm_runtime",
+      label: "Probe Warm Runtime",
+      description: "Run a fast (<= 30s) read-only Python diagnostic snippet directly inside an ALREADY-WARM, idle Colab GPU kernel for a Notebook (never allocates or releases a GPU). Exposes live `STATE` dict so you can inspect installed library versions, exact class/module paths (`dir(...)`), `inspect.signature(...)`, GPU memory, or staged files in 1 second instead of guessing.",
+      parameters: {
+        type: "object",
+        properties: {
+          notebook_id: { type: "string", description: "Target Notebook ID that already has a warm GPU runtime" },
+          code: { type: "string", description: "Short diagnostic Python code (<= 8 KiB) that prints the facts you need" },
+          timeout: { type: "number", description: "Timeout in seconds (default 30, max 45)" },
+        },
+        required: ["notebook_id", "code"],
+      },
+      async execute(_id, params) {
+        return run(
+          "probe_warm_runtime",
+          () =>
+            callStudioApi(studioApi, "POST", "/api/runtime/probe", {
+              notebook_id: params.notebook_id,
+              code: params.code,
+              timeout: params.timeout || 30,
+            }),
+          params.notebook_id
+        );
+      },
+    },
+    {
       name: "get_runtime_status",
       label: "Get Runtime Status",
       description: "Inspect warm Colab GPU runtime, active Google Colab assignments, keep-alive state, and recovery errors.",

@@ -1478,3 +1478,92 @@ def run_phase(
             _raise_if_remote_error(outputs, phase, extra_secrets=extra_secrets)
             result = _parse_colab_result(outputs, phase, extra_secrets)
             return rt.kernel_id, result
+
+
+def probe_kernel(
+    connection: dict,
+    code: str,
+    *,
+    kernel_id: str | None = None,
+    timeout: float = 30.0,
+    runtime_factory=ColabRuntime,
+) -> tuple[str | None, dict]:
+    """Run a short diagnostic Python snippet inside an already-warm Colab kernel."""
+    extra_secrets = tuple(
+        s for s in (connection.get("token"),) if isinstance(s, str) and len(s) >= 8
+    )
+    effective_timeout = max(5.0, min(float(timeout or 30.0), 45.0))
+    wrapped = (
+        "_ps = globals().get('_PANEL_STATE')\n"
+        "_probe_ns = {\n"
+        "    'STATE': (_ps.get('state') if isinstance(_ps, dict) and isinstance(_ps.get('state'), dict) else {}),\n"
+        "    'PANEL_STATE_KEYS': (sorted(_ps.keys()) if isinstance(_ps, dict) else []),\n"
+        "}\n"
+        f"exec(compile({code!r}, '<probe>', 'exec'), _probe_ns)\n"
+    )
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    def _collect(item):
+        if not isinstance(item, dict) or item.get("output_type") not in (None, "stream"):
+            return
+        txt = item.get("text")
+        if not isinstance(txt, str) or not txt:
+            return
+        cleaned = _redact(_strip_ansi(txt), extra_secrets)
+        if item.get("name") == "stderr":
+            stderr_lines.append(cleaned)
+        else:
+            stdout_lines.append(cleaned)
+
+    with _managed_runtime(
+        connection,
+        kernel_id=kernel_id,
+        runtime_factory=runtime_factory,
+        extra_secrets=extra_secrets,
+    ) as (rt, _stop_once):
+        try:
+            outputs = rt.execute_code(wrapped, output_hook=_collect, timeout=effective_timeout)
+        except TimeoutError as exc:
+            interrupt_kernel(
+                connection,
+                getattr(rt, "kernel_id", None) or kernel_id,
+                rt=rt,
+                allow_http=(runtime_factory is ColabRuntime),
+                timeout=6.0,
+                extra_secrets=extra_secrets,
+            )
+            return getattr(rt, "kernel_id", None) or kernel_id, {
+                "ok": False,
+                "stdout": "".join(stdout_lines)[:16000],
+                "stderr": "".join(stderr_lines)[:8000],
+                "error": f"Probe timed out after {int(effective_timeout)}s: {_redact(exc, extra_secrets)}",
+                "traceback": None,
+            }
+        except Exception as exc:
+            return getattr(rt, "kernel_id", None) or kernel_id, {
+                "ok": False,
+                "stdout": "".join(stdout_lines)[:16000],
+                "stderr": "".join(stderr_lines)[:8000],
+                "error": f"{type(exc).__name__}: {_redact(exc, extra_secrets)}",
+                "traceback": None,
+            }
+
+        next_kid = getattr(rt, "kernel_id", None) or kernel_id
+        for item in outputs or []:
+            if isinstance(item, dict) and item.get("output_type") == "error":
+                prob = _extract_error_problem(item, "probe", extra_secrets=extra_secrets)
+                return next_kid, {
+                    "ok": False,
+                    "stdout": "".join(stdout_lines)[:16000],
+                    "stderr": "".join(stderr_lines)[:8000],
+                    "error": str(prob),
+                    "traceback": prob.detail,
+                }
+        return next_kid, {
+            "ok": True,
+            "stdout": "".join(stdout_lines)[:16000],
+            "stderr": "".join(stderr_lines)[:8000],
+            "error": None,
+            "traceback": None,
+        }

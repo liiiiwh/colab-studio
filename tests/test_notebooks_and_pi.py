@@ -1769,6 +1769,94 @@ RESULT = {"pipe": STATE["pipe"]}
         with self.assertRaises(hub.HubError):
             hub.inspect_repo_file("Org/Src", "../etc/passwd")
 
+    def test_universal_preflight_pipeline_antipatterns_and_github_inspector(self):
+        import hub
+
+        # 1. Detect silent_core_input_drop, unbatched_video_encode, and unused_file_input
+        nb = self.store.create(
+            {
+                "title": "Video I2V",
+                "model": "org/vid",
+                "runner": "custom",
+                "recommended_gpu": "AUTO",
+                "min_vram_gb": 24,
+                "load_code": '''
+import inspect
+def call_pipe(pipe, kwargs):
+    params = inspect.signature(pipe.__call__).parameters
+    for k in list(kwargs):
+        if k not in params:
+            kwargs.pop(k)
+    return pipe(**kwargs)
+
+def run_vid(pipe, prompt):
+    out = pipe(prompt=prompt, output_type="np")
+    from diffusers.utils import export_to_video
+    export_to_video(out[0], "a.mp4")
+STATE["pipe"] = None
+''',
+                "run_code": 'RESULT = {"ok": bool(STATE["pipe"])}\n',
+                "ui_schema": {
+                    "inputs": [
+                        {"name": "prompt", "label": "Prompt", "type": "textarea", "target": "prompt"},
+                        {"name": "first_frame", "label": "First Frame", "type": "file", "target": "files"},
+                    ],
+                    "hud": [],
+                    "output_type": "video",
+                },
+            }
+        )
+        rep = notebooks.static_preflight_check(nb)
+        warn_codes = {w["code"] for w in rep["warnings"]}
+        self.assertIn("silent_core_input_drop", warn_codes)
+        self.assertIn("unbatched_video_encode", warn_codes)
+        self.assertIn("unused_file_input", warn_codes)
+
+        # 2. inspect_github_file supports file search and line slicing and rejects traversal
+        class FakeResp:
+            def __init__(self, status_code, body_bytes):
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self._body = body_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def iter_content(self, chunk_size):
+                yield self._body
+
+            def json(self):
+                return json.loads(self._body.decode("utf-8"))
+
+        sample_src = b"line1\nclass LTX2ImageToVideoPipeline:\n    def __call__(self, image=None):\n        pass\nline5\n"
+        with mock.patch("requests.Session.get", return_value=FakeResp(200, sample_src)):
+            found = hub.inspect_github_file(
+                "huggingface/diffusers",
+                "src/diffusers/pipelines/ltx2/pipeline_ltx2_image2video.py",
+                ref="v0.43.0",
+                search="def __call__",
+            )
+            self.assertEqual(found["kind"], "file_search")
+            self.assertEqual(found["match_count"], 1)
+            self.assertIn("image=None", found["content"])
+
+            sliced = hub.inspect_github_file(
+                "huggingface/diffusers",
+                "src/diffusers/pipelines/ltx2/pipeline_ltx2_image2video.py",
+                start_line=2,
+                end_line=3,
+            )
+            self.assertEqual(sliced["kind"], "file")
+            self.assertIn("L2: class LTX2ImageToVideoPipeline:", sliced["content"])
+
+        with self.assertRaises(hub.HubError):
+            hub.inspect_github_file("bad-repo-no-slash", "README.md")
+        with self.assertRaises(hub.HubError):
+            hub.inspect_github_file("huggingface/diffusers", "../secret")
+
 
 if __name__ == "__main__":
     unittest.main()

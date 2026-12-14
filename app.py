@@ -485,6 +485,19 @@ class Handler(BaseHTTPRequestHandler):
                     limit=body.get("limit") or 30,
                 ),
             )
+        if path == "/api/github/inspect" and method == "POST":
+            body = self.body(8192)
+            return self.send(
+                200,
+                hub_client.inspect_github_file(
+                    body.get("repo"),
+                    body.get("path") or "",
+                    ref=body.get("ref"),
+                    search=body.get("search"),
+                    start_line=body.get("start_line"),
+                    end_line=body.get("end_line"),
+                ),
+            )
         if path == "/api/models/token" and method == "POST":
             tok = self.body(2048).get("token")
             hub_client.save_token(tok)
@@ -503,6 +516,17 @@ class Handler(BaseHTTPRequestHandler):
                 sync_res = drive_mgr.sync_best_effort(backend, drive_mgr.push_settings)
                 return self.send(200, {"settings": drive_mgr.get_settings(), "drive_sync": sync_res})
 
+        if path == "/api/runtime/probe" and method == "POST":
+            body = self.body(16384)
+            return self.send(
+                200,
+                s.jobs.probe_warm_runtime(
+                    body.get("code"),
+                    notebook_id=body.get("notebook_id"),
+                    endpoint=body.get("endpoint"),
+                    timeout=body.get("timeout") or 30.0,
+                ),
+            )
         if path == "/api/drive/pull" and method == "POST":
             session = backend.credentials()
             try:
