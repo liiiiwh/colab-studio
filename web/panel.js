@@ -2372,7 +2372,7 @@
       }
     }
 
-    function renderFileSlotList(fieldKey, listEl) {
+    function renderFileSlotList(fieldKey, listEl, onChange = null) {
       const items = Array.isArray(filesByField[fieldKey]) ? filesByField[fieldKey] : [];
       listEl.replaceChildren(
         ...items.map((item) => {
@@ -2390,7 +2390,8 @@
           removeBtn.type = "button";
           removeBtn.addEventListener("click", () => {
             filesByField[fieldKey] = (filesByField[fieldKey] || []).filter((f) => f.id !== item.id);
-            renderFileSlotList(fieldKey, listEl);
+            renderFileSlotList(fieldKey, listEl, onChange);
+            if (typeof onChange === "function") onChange();
             updateApiDrawer();
           });
           li.append(left, removeBtn);
@@ -2457,8 +2458,24 @@
           const fileInput = document.createElement("input");
           fileInput.type = "file";
           fileInput.id = inputId;
+          fileInput.className = "file-input-hidden";
           fileInput.accept = field.accept || FILE_ACCEPT_MAP[type] || "*/*";
           if (field.multiple) fileInput.multiple = true;
+          const pickerRow = makeEl("div", "", "file-picker-row");
+          const pickBtn = makeEl("button", L("Choose File", "选择文件"), "quiet small");
+          pickBtn.type = "button";
+          const pickHint = makeEl("span", "", "file-picker-hint");
+          const syncHint = () => {
+            const cnt = (filesByField[key] || []).length;
+            pickHint.textContent =
+              cnt === 0
+                ? L("No file chosen", "未选择文件")
+                : cnt === 1
+                  ? filesByField[key][0].name
+                  : L(`${cnt} files selected`, `已选 ${cnt} 个文件`);
+          };
+          pickBtn.addEventListener("click", () => fileInput.click());
+          pickerRow.append(pickBtn, pickHint, fileInput);
           const listEl = makeEl("ul", "", "file-slot-list");
           listEl.hidden = filesByField[key].length === 0;
 
@@ -2483,7 +2500,8 @@
                 });
               }
               filesByField[key] = nextList;
-              renderFileSlotList(key, listEl);
+              renderFileSlotList(key, listEl, syncHint);
+              syncHint();
               updateApiDrawer();
             } catch (err) {
               notice(formatError(err), true);
@@ -2492,8 +2510,9 @@
             }
           });
 
-          renderFileSlotList(key, listEl);
-          wrap.append(fileInput, listEl);
+          renderFileSlotList(key, listEl, syncHint);
+          syncHint();
+          wrap.append(pickerRow, listEl);
           nodes.push(wrap);
           continue;
         }
