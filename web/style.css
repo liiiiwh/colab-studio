@@ -1383,11 +1383,41 @@ input[type="file"] {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 0.55rem;
+  gap: 0.45rem;
+}
+
+.file-drop-zone {
+  padding: 0.42rem 0.55rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: 0.45rem;
+  background: var(--surface-subtle);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.file-drop-zone:hover,
+.file-drop-zone:focus,
+.file-drop-zone:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.file-drop-zone:focus {
+  outline: 2px solid var(--accent-soft);
+}
+
+.file-drop-zone.drop-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.file-drop-zone button {
+  flex-shrink: 0;
 }
 
 .file-picker-hint {
-  font-size: 0.82rem;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.8rem;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;

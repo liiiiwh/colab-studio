@@ -1336,6 +1336,8 @@
     let globalPopupNotebookId = null;
     let fieldControls = new Map();
     let filesByField = {};
+    let fileFieldsMeta = [];
+    let lastActiveFileFieldKey = null;
     let fileSeq = 0;
     let onFixWithPi = null;
     let piCatalog = null;
@@ -1390,6 +1392,139 @@
       window.addEventListener("message", onPreviewMessage);
     }
 
+    const EXT_MIME_MAP = {
+      png: "image/png",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      webp: "image/webp",
+      gif: "image/gif",
+      bmp: "image/bmp",
+      svg: "image/svg+xml",
+      avif: "image/avif",
+      heic: "image/heic",
+      mp4: "video/mp4",
+      mov: "video/quicktime",
+      webm: "video/webm",
+      mkv: "video/x-matroska",
+      avi: "video/x-msvideo",
+      mp3: "audio/mpeg",
+      wav: "audio/wav",
+      flac: "audio/flac",
+      ogg: "audio/ogg",
+      m4a: "audio/mp4",
+      aac: "audio/aac",
+      json: "application/json",
+      txt: "text/plain",
+      csv: "text/csv",
+      pdf: "application/pdf",
+      glb: "model/gltf-binary",
+      gltf: "model/gltf+json",
+    };
+
+    const MIME_EXT_MAP = {
+      "image/png": "png",
+      "image/jpeg": "jpg",
+      "image/webp": "webp",
+      "image/gif": "gif",
+      "image/bmp": "bmp",
+      "image/svg+xml": "svg",
+      "image/avif": "avif",
+      "image/heic": "heic",
+      "video/mp4": "mp4",
+      "video/quicktime": "mov",
+      "video/webm": "webm",
+      "audio/mpeg": "mp3",
+      "audio/wav": "wav",
+      "audio/x-wav": "wav",
+      "audio/flac": "flac",
+      "audio/ogg": "ogg",
+      "audio/mp4": "m4a",
+      "audio/aac": "aac",
+      "text/plain": "txt",
+      "application/json": "json",
+      "application/pdf": "pdf",
+      "model/gltf-binary": "glb",
+      "model/gltf+json": "gltf",
+    };
+
+    function inferMimeFromName(name) {
+      const m = String(name || "").toLowerCase().match(/\.([a-z0-9]+)$/);
+      return m && EXT_MIME_MAP[m[1]] ? EXT_MIME_MAP[m[1]] : "";
+    }
+
+    function extFromMime(mime, fallback = "bin") {
+      const clean = String(mime || "").split(";")[0].trim().toLowerCase();
+      if (MIME_EXT_MAP[clean]) return MIME_EXT_MAP[clean];
+      if (clean.includes("/")) {
+        const sub = clean.split("/")[1].replace(/^x-/, "").replace(/\+.*$/, "").replace(/[^a-z0-9]/g, "");
+        if (sub && sub !== "octetstream") return sub.slice(0, 8);
+      }
+      return fallback;
+    }
+
+    function fileMatchesAccept(file, accept, fieldType = "file") {
+      const rawAccept = String(accept || FILE_ACCEPT_MAP[fieldType] || "*/*").trim();
+      if (!rawAccept || rawAccept === "*/*") return true;
+      const tokens = rawAccept
+        .split(",")
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      if (tokens.length === 0 || tokens.includes("*/*")) return true;
+      const fileName = String(file?.name || "").toLowerCase();
+      const rawType = String(file?.type || "").split(";")[0].trim().toLowerCase();
+      const mime = rawType && rawType !== "application/octet-stream" ? rawType : inferMimeFromName(fileName);
+      for (const tok of tokens) {
+        if (tok === "*/*") return true;
+        if (tok.startsWith(".")) {
+          if (fileName.endsWith(tok)) return true;
+          const tokMime = EXT_MIME_MAP[tok.slice(1)];
+          if (tokMime && mime === tokMime) return true;
+        } else if (tok.endsWith("/*")) {
+          const prefix = tok.slice(0, -1);
+          if (mime && mime.startsWith(prefix)) return true;
+        } else if (mime && mime === tok) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function normalizeIncomingFileName(file, existingNames, fieldType = "file") {
+      const rawName = String(file?.name || "").trim();
+      const rawMime =
+        String(file?.type || "").split(";")[0].trim() ||
+        inferMimeFromName(rawName) ||
+        "application/octet-stream";
+      const isGenericName =
+        !rawName ||
+        rawName === "blob" ||
+        rawName === "file.bin" ||
+        /^(image|pasted|clipboard|screenshot)\.[a-z0-9]+$/i.test(rawName);
+      let name = rawName;
+      if (!name || name === "blob" || (isGenericName && existingNames.has(name))) {
+        const prefix = rawMime.startsWith("image/")
+          ? "image"
+          : rawMime.startsWith("video/")
+            ? "video"
+            : rawMime.startsWith("audio/")
+              ? "audio"
+              : FILE_FIELD_TYPES.has(fieldType) && fieldType !== "file"
+                ? fieldType
+                : "file";
+        const ext = extFromMime(rawMime, prefix === "image" ? "png" : "bin");
+        name = `pasted-${prefix}-${++fileSeq}.${ext}`;
+      } else if (existingNames.has(name)) {
+        const dot = name.lastIndexOf(".");
+        const stem = dot > 0 ? name.slice(0, dot) : name;
+        const ext = dot > 0 ? name.slice(dot) : "";
+        let idx = 2;
+        while (existingNames.has(`${stem}-${idx}${ext}`)) idx += 1;
+        name = `${stem}-${idx}${ext}`;
+      }
+      existingNames.add(name);
+      return { name, mime: rawMime };
+    }
+
     function extractFilesFromClipboard(clipboardData) {
       if (!clipboardData) return [];
       const found = [];
@@ -1407,6 +1542,103 @@
         }
       }
       return found;
+    }
+
+    async function readFilesFromClipboardApi() {
+      const readFn = navigator?.clipboard?.read;
+      if (typeof readFn !== "function") {
+        return { supported: false, files: [] };
+      }
+      const items = await readFn.call(navigator.clipboard);
+      const files = [];
+      for (const item of Array.from(items || [])) {
+        const types = Array.from(item?.types || []);
+        if (types.length === 0) continue;
+        const preferred =
+          types.find((t) => /^image\/(png|jpeg|webp|gif|bmp|avif)$/i.test(t)) ||
+          types.find((t) => t.startsWith("image/")) ||
+          types.find((t) => t.startsWith("video/") || t.startsWith("audio/")) ||
+          types.find((t) => !t.startsWith("text/"));
+        if (!preferred || typeof item.getType !== "function") continue;
+        const blob = await item.getType(preferred);
+        if (!blob) continue;
+        const mime = blob.type || preferred;
+        const ext = extFromMime(mime, mime.startsWith("image/") ? "png" : "bin");
+        const prefix = mime.startsWith("image/")
+          ? "image"
+          : mime.startsWith("video/")
+            ? "video"
+            : mime.startsWith("audio/")
+              ? "audio"
+              : "file";
+        files.push({
+          name: `pasted-${prefix}-${++fileSeq}.${ext}`,
+          type: mime,
+          size: Number(blob.size || 0),
+          arrayBuffer: () => blob.arrayBuffer(),
+        });
+      }
+      return { supported: true, files };
+    }
+
+    function isNodeInside(node, container) {
+      if (!node || !container) return false;
+      let cur = node;
+      while (cur) {
+        if (cur === container) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+
+    function findAncestorFileFieldKey(node) {
+      let cur = node;
+      while (cur) {
+        const key =
+          cur.dataset?.fileFieldKey ||
+          (typeof cur.getAttribute === "function" ? cur.getAttribute("data-file-field-key") : null);
+        if (key) return key;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+
+    function pickTargetFileField(incomingFiles, eventTarget = null) {
+      if (fileFieldsMeta.length === 0) return null;
+      const files = Array.from(incomingFiles || []).filter(Boolean);
+      if (files.length === 0) return null;
+
+      const directKey =
+        findAncestorFileFieldKey(eventTarget) ||
+        findAncestorFileFieldKey(document?.activeElement);
+      if (directKey) {
+        const directMeta = fileFieldsMeta.find((m) => m.key === directKey);
+        if (directMeta) {
+          const matched = files.filter((f) => fileMatchesAccept(f, directMeta.accept, directMeta.type));
+          if (matched.length > 0) return { meta: directMeta, files: matched };
+        }
+      }
+
+      const candidates = [];
+      for (let idx = 0; idx < fileFieldsMeta.length; idx += 1) {
+        const meta = fileFieldsMeta[idx];
+        const matched = files.filter((f) => fileMatchesAccept(f, meta.accept, meta.type));
+        if (matched.length === 0) continue;
+        const isGeneric = !meta.accept || meta.accept === "*/*";
+        const specificity = isGeneric ? 1 : 2;
+        const isEmpty = (filesByField[meta.key] || []).length === 0;
+        const isLastActive = meta.key === lastActiveFileFieldKey;
+        candidates.push({ meta, files: matched, specificity, isEmpty, isLastActive, idx });
+      }
+      if (candidates.length === 0) return null;
+
+      candidates.sort((a, b) => {
+        if (b.specificity !== a.specificity) return b.specificity - a.specificity;
+        if (a.isEmpty !== b.isEmpty) return a.isEmpty ? -1 : 1;
+        if (a.isLastActive !== b.isLastActive) return a.isLastActive ? -1 : 1;
+        return a.idx - b.idx;
+      });
+      return { meta: candidates[0].meta, files: candidates[0].files };
     }
 
     async function addPiAttachments(targetList, incomingFiles) {
@@ -2879,8 +3111,11 @@
         }
       }
       const prevFiles = preserveValues ? { ...filesByField } : {};
+      const prevActiveFileKey = preserveValues ? lastActiveFileFieldKey : null;
       fieldControls = new Map();
       filesByField = {};
+      fileFieldsMeta = [];
+      lastActiveFileFieldKey = null;
 
       const notesEl = $("schema-notes");
       const notesText = nb?.ui_schema?.notes;
@@ -2930,64 +3165,214 @@
 
         if (FILE_FIELD_TYPES.has(type)) {
           filesByField[key] = Array.isArray(prevFiles[key]) ? prevFiles[key] : [];
+          const acceptSpec = field.accept || FILE_ACCEPT_MAP[type] || "*/*";
+          wrap.dataset.fileFieldKey = key;
           const fileInput = document.createElement("input");
           fileInput.type = "file";
           fileInput.id = inputId;
           fileInput.className = "file-input-hidden";
-          fileInput.accept = field.accept || FILE_ACCEPT_MAP[type] || "*/*";
+          fileInput.accept = acceptSpec;
           if (field.multiple) fileInput.multiple = true;
-          const pickerRow = makeEl("div", "", "file-picker-row");
+          const pickerRow = makeEl("div", "", "file-picker-row file-drop-zone");
+          pickerRow.setAttribute("tabindex", "0");
+          pickerRow.dataset.fileFieldKey = key;
           const pickBtn = makeEl("button", L("Choose File", "选择文件"), "quiet small");
           pickBtn.type = "button";
+          const pasteBtn = makeEl("button", L("Paste", "粘贴"), "quiet small file-paste-btn");
+          pasteBtn.type = "button";
+          pasteBtn.title = L(
+            "Paste image or file from clipboard (or press Ctrl/Cmd+V)",
+            "从剪贴板粘贴图片或文件（也可直接按 Ctrl/Cmd+V）"
+          );
           const pickHint = makeEl("span", "", "file-picker-hint");
           const syncHint = () => {
             const cnt = (filesByField[key] || []).length;
             pickHint.textContent =
               cnt === 0
-                ? L("No file chosen", "未选择文件")
+                ? L("Paste (Ctrl/Cmd+V), drop, or choose file", "支持粘贴 (Ctrl/Cmd+V)、拖拽或选择文件")
                 : cnt === 1
                   ? filesByField[key][0].name
                   : L(`${cnt} files selected`, `已选 ${cnt} 个文件`);
           };
-          pickBtn.addEventListener("click", () => fileInput.click());
-          pickerRow.append(pickBtn, pickHint, fileInput);
           const listEl = makeEl("ul", "", "file-slot-list");
           listEl.hidden = filesByField[key].length === 0;
 
-          fileInput.addEventListener("change", async (e) => {
-            const picked = Array.from(e.target.files || []);
-            if (picked.length === 0) return;
+          const attachFiles = async (incoming, { source = "pick" } = {}) => {
+            const rawList = Array.from(incoming || []).filter(Boolean);
+            if (rawList.length === 0) return false;
+            const filtered =
+              source === "pick"
+                ? rawList
+                : rawList.filter((f) => fileMatchesAccept(f, acceptSpec, type));
+            if (filtered.length === 0) {
+              notice(
+                L(
+                  `${labelText} expects ${acceptSpec} files`,
+                  `「${labelText}」需要 ${acceptSpec} 类型的文件`
+                ),
+                true
+              );
+              return false;
+            }
+            const picked = field.multiple ? filtered : [filtered[0]];
             try {
               const otherFiles = getAllAttachedFiles().filter(
                 (f) => field.multiple || f.fieldKey !== key
               );
               validateAttachmentBounds(otherFiles, picked);
               const nextList = field.multiple ? [...(filesByField[key] || [])] : [];
+              const existingNames = new Set([
+                ...otherFiles.map((item) => item.name),
+                ...nextList.map((item) => item.name),
+              ]);
+              const addedNames = [];
               for (const file of picked) {
                 const buf = new Uint8Array(await file.arrayBuffer());
+                const { name, mime } = normalizeIncomingFileName(file, existingNames, type);
+                addedNames.push(name);
                 nextList.push({
                   id: ++fileSeq,
                   fieldKey: key,
-                  name: file.name || "file.bin",
-                  mime: file.type || "application/octet-stream",
-                  size: file.size,
+                  name,
+                  mime,
+                  size: Number(file.size || buf.length),
                   base64: bytesToBase64(buf),
                 });
               }
               filesByField[key] = nextList;
+              lastActiveFileFieldKey = key;
               renderFileSlotList(key, listEl, syncHint);
               syncHint();
               updateApiDrawer();
+              if (source === "paste") {
+                notice(
+                  addedNames.length === 1
+                    ? L(`Pasted ${addedNames[0]} into ${labelText}`, `已粘贴 ${addedNames[0]} 到「${labelText}」`)
+                    : L(
+                        `Pasted ${addedNames.length} files into ${labelText}`,
+                        `已粘贴 ${addedNames.length} 个文件到「${labelText}」`
+                      )
+                );
+              } else if (source === "drop") {
+                notice(
+                  addedNames.length === 1
+                    ? L(`Added ${addedNames[0]} to ${labelText}`, `已拖入 ${addedNames[0]} 到「${labelText}」`)
+                    : L(
+                        `Added ${addedNames.length} files to ${labelText}`,
+                        `已拖入 ${addedNames.length} 个文件到「${labelText}」`
+                      )
+                );
+              }
+              return true;
             } catch (err) {
               notice(formatError(err), true);
+              return false;
+            }
+          };
+
+          pickBtn.addEventListener("click", () => {
+            lastActiveFileFieldKey = key;
+            fileInput.click();
+          });
+
+          pasteBtn.addEventListener("click", async () => {
+            lastActiveFileFieldKey = key;
+            if (typeof pickerRow.focus === "function") pickerRow.focus();
+            try {
+              const res = await readFilesFromClipboardApi();
+              if (!res.supported) {
+                notice(
+                  L(
+                    `Press Ctrl/Cmd+V to paste directly into ${labelText}`,
+                    `请直接按 Ctrl/Cmd+V 粘贴到「${labelText}」`
+                  )
+                );
+                return;
+              }
+              if (res.files.length === 0) {
+                notice(
+                  L(
+                    `No image in clipboard — press Ctrl/Cmd+V to paste a copied file into ${labelText}`,
+                    `剪贴板中未检测到图片；如已复制本地文件，请直接按 Ctrl/Cmd+V 粘贴到「${labelText}」`
+                  )
+                );
+                return;
+              }
+              await attachFiles(res.files, { source: "paste" });
+            } catch {
+              notice(
+                L(
+                  `Clipboard read unavailable — press Ctrl/Cmd+V to paste into ${labelText}`,
+                  `无法直接读取剪贴板，请直接按 Ctrl/Cmd+V 粘贴到「${labelText}」`
+                )
+              );
+            }
+          });
+
+          pickerRow.addEventListener("focus", () => {
+            lastActiveFileFieldKey = key;
+          });
+          pickerRow.addEventListener("click", () => {
+            lastActiveFileFieldKey = key;
+          });
+
+          const onFieldPaste = async (e) => {
+            if (e.defaultPrevented) return;
+            const pasted = extractFilesFromClipboard(e.clipboardData);
+            if (pasted.length === 0) return;
+            e.preventDefault();
+            if (typeof e.stopPropagation === "function") e.stopPropagation();
+            await attachFiles(pasted, { source: "paste" });
+          };
+          pickerRow.addEventListener("paste", onFieldPaste);
+          wrap.addEventListener("paste", onFieldPaste);
+
+          wrap.addEventListener("dragover", (e) => {
+            const types = Array.from(e.dataTransfer?.types || []);
+            if (types.length > 0 && !types.includes("Files")) return;
+            e.preventDefault();
+            if (typeof e.stopPropagation === "function") e.stopPropagation();
+            pickerRow.classList.add("drop-active");
+          });
+          wrap.addEventListener("dragleave", () => {
+            pickerRow.classList.remove("drop-active");
+          });
+          wrap.addEventListener("drop", async (e) => {
+            const dropped = extractFilesFromClipboard(e.dataTransfer);
+            pickerRow.classList.remove("drop-active");
+            if (dropped.length === 0) return;
+            e.preventDefault();
+            if (typeof e.stopPropagation === "function") e.stopPropagation();
+            await attachFiles(dropped, { source: "drop" });
+          });
+
+          fileInput.addEventListener("change", async (e) => {
+            const picked = Array.from(e.target.files || []);
+            if (picked.length === 0) return;
+            try {
+              await attachFiles(picked, { source: "pick" });
             } finally {
               fileInput.value = "";
             }
           });
 
+          pickerRow.append(pickBtn, pasteBtn, pickHint, fileInput);
           renderFileSlotList(key, listEl, syncHint);
           syncHint();
           wrap.append(pickerRow, listEl);
+          fileFieldsMeta.push({
+            key,
+            type,
+            label: labelText,
+            accept: acceptSpec,
+            multiple: Boolean(field.multiple),
+            pickerRow,
+            wrap,
+            attachFiles,
+          });
+          if (prevActiveFileKey && prevActiveFileKey === key) {
+            lastActiveFileFieldKey = key;
+          }
           nodes.push(wrap);
           continue;
         }
@@ -5476,6 +5861,7 @@
     }
 
     $("quick-input").addEventListener("paste", async (e) => {
+      if (e.defaultPrevented) return;
       const files = extractFilesFromClipboard(e.clipboardData);
       if (files.length === 0) return;
       e.preventDefault();
@@ -5483,6 +5869,13 @@
     });
 
     if ($("quick-create-box")) {
+      $("quick-create-box").addEventListener("paste", async (e) => {
+        if (e.defaultPrevented) return;
+        const files = extractFilesFromClipboard(e.clipboardData);
+        if (files.length === 0) return;
+        e.preventDefault();
+        await handleQuickFiles(files);
+      });
       $("quick-create-box").addEventListener("dragover", (e) => {
         e.preventDefault();
         $("quick-create-box").classList.add("drop-active");
@@ -5493,8 +5886,8 @@
       $("quick-create-box").addEventListener("drop", async (e) => {
         e.preventDefault();
         $("quick-create-box").classList.remove("drop-active");
-        const files = e.dataTransfer?.files;
-        if (files && files.length > 0) {
+        const files = extractFilesFromClipboard(e.dataTransfer);
+        if (files.length > 0) {
           await handleQuickFiles(files);
         }
       });
@@ -5894,6 +6287,75 @@
       if (rolled) updateApiDrawer();
     }
 
+    const onDocumentPaste = async (e) => {
+      if (destroyed || !e || e.defaultPrevented) return;
+      const target = e.target || document?.activeElement || null;
+      if (
+        isNodeInside(target, $("chat-form")) ||
+        isNodeInside(target, $("quick-create-box")) ||
+        isNodeInside(target, $("script-drawer")) ||
+        isNodeInside(target, $("settings-panel")) ||
+        isNodeInside(target, $("pi-config-panel")) ||
+        isNodeInside(target, $("unlock"))
+      ) {
+        return;
+      }
+      if (!activeNotebook || $("workbench-active")?.hidden || fileFieldsMeta.length === 0) {
+        return;
+      }
+      const files = extractFilesFromClipboard(e.clipboardData);
+      if (files.length === 0) return;
+      const picked = pickTargetFileField(files, target);
+      if (!picked) {
+        e.preventDefault();
+        notice(
+          L(
+            "Clipboard file type does not match any input on this Notebook",
+            "剪贴板中的文件类型与当前 Notebook 的输入控件不匹配"
+          ),
+          true
+        );
+        return;
+      }
+      e.preventDefault();
+      await picked.meta.attachFiles(picked.files, { source: "paste" });
+    };
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("paste", onDocumentPaste);
+    }
+
+    $("run-form").addEventListener("dragover", (e) => {
+      if (fileFieldsMeta.length === 0) return;
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (types.length > 0 && !types.includes("Files")) return;
+      e.preventDefault();
+      $("run-form").classList.add("drop-active");
+    });
+
+    $("run-form").addEventListener("dragleave", () => {
+      $("run-form").classList.remove("drop-active");
+    });
+
+    $("run-form").addEventListener("drop", async (e) => {
+      $("run-form").classList.remove("drop-active");
+      if (fileFieldsMeta.length === 0) return;
+      const dropped = extractFilesFromClipboard(e.dataTransfer);
+      if (dropped.length === 0) return;
+      e.preventDefault();
+      const picked = pickTargetFileField(dropped, e.target);
+      if (!picked) {
+        notice(
+          L(
+            "Dropped file type does not match any input on this Notebook",
+            "拖入的文件类型与当前 Notebook 的输入控件不匹配"
+          ),
+          true
+        );
+        return;
+      }
+      await picked.meta.attachFiles(picked.files, { source: "drop" });
+    });
+
     $("run-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!activeNotebook?.id) return;
@@ -6244,6 +6706,15 @@
     }
 
     $("chat-input").addEventListener("paste", async (e) => {
+      if (e.defaultPrevented) return;
+      const files = extractFilesFromClipboard(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      await handleChatFiles(files);
+    });
+
+    $("chat-form").addEventListener("paste", async (e) => {
+      if (e.defaultPrevented) return;
       const files = extractFilesFromClipboard(e.clipboardData);
       if (files.length === 0) return;
       e.preventDefault();
@@ -6262,8 +6733,8 @@
     $("chat-form").addEventListener("drop", async (e) => {
       e.preventDefault();
       $("chat-form").classList.remove("drop-active");
-      const files = e.dataTransfer?.files;
-      if (files && files.length > 0) {
+      const files = extractFilesFromClipboard(e.dataTransfer);
+      if (files.length > 0) {
         await handleChatFiles(files);
       }
     });
@@ -6441,6 +6912,7 @@
       destroyed = true;
       if (typeof document.removeEventListener === "function") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
+        document.removeEventListener("paste", onDocumentPaste);
       }
       if (typeof window.removeEventListener === "function") {
         window.removeEventListener("focus", onWindowFocus);

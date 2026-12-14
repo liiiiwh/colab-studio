@@ -4493,6 +4493,220 @@ test("Slice 33: Drive Weight Cache defaults to unchecked while Save Outputs to D
   h.app.destroy();
 });
 
+test("Slice 34: Dynamic image/file inputs support clipboard paste, Paste button, drag-and-drop, and smart workspace paste routing", async () => {
+  const nb = {
+    id: "nb-i2v",
+    title: "Image to Video",
+    kind: "inference",
+    model: "org/ltx-i2v",
+    runner: "custom",
+    recommended_gpu: "AUTO",
+    ui_schema: {
+      inputs: [
+        { name: "prompt", label: "Prompt", type: "textarea", default: "a cinematic shot" },
+        { name: "first_frame", label: "First Frame", type: "image" },
+        { name: "last_frame", label: "Last Frame", type: "image" },
+        { name: "audio_ref", label: "Audio Prompt", type: "audio" },
+        { name: "extra_files", label: "Attachments", type: "file", multiple: true },
+      ],
+      hud: [],
+      output_type: "video",
+    },
+    chat_history: [],
+  };
+
+  const runBodies = [];
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "POST /api/notebooks/nb-i2v/run": (req) => {
+        runBodies.push(req.body);
+        return {
+          status: 200,
+          data: { id: "job-paste-1", notebook_id: "nb-i2v", status: "succeeded", logs: ["ok"], result: { artifacts: [] } },
+        };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  const zones = h.$("dynamic-inputs").querySelectorAll(".file-drop-zone");
+  assert.equal(zones.length, 4, "expected 4 interactive file drop zones");
+  const firstZone = zones[0];
+  const lastZone = zones[1];
+  const audioZone = zones[2];
+  const extraZone = zones[3];
+
+  const makeFakeFile = (name, type, bytes) => ({
+    name,
+    type,
+    size: bytes.length,
+    async arrayBuffer() {
+      return new Uint8Array(bytes).buffer;
+    },
+  });
+
+  const pngBytesA = [137, 80, 78, 71, 13, 10, 26, 10, 1];
+  const pngBytesB = [137, 80, 78, 71, 13, 10, 26, 10, 2];
+  const wavBytes = [82, 73, 70, 70, 36, 0, 0, 0];
+  const txtBytes = Array.from(new TextEncoder().encode("notes"));
+
+  // 1. Workspace-level paste while focused on Prompt textarea routes a screenshot (via clipboardData.items) into first empty image field
+  const promptEl = h.$("dyn-prompt");
+  assert.ok(promptEl, "prompt textarea should exist");
+  let ev1Prevented = false;
+  await h.document.dispatchEvent({
+    type: "paste",
+    target: promptEl,
+    defaultPrevented: false,
+    preventDefault() {
+      ev1Prevented = true;
+      this.defaultPrevented = true;
+    },
+    clipboardData: {
+      files: [],
+      items: [
+        { kind: "string", type: "text/html" },
+        {
+          kind: "file",
+          type: "image/png",
+          getAsFile: () => makeFakeFile("image.png", "image/png", pngBytesA),
+        },
+      ],
+    },
+  });
+  assert.equal(ev1Prevented, true, "pasting an image from prompt must preventDefault");
+  const firstThumbs = firstZone.parentNode.querySelectorAll("img.file-thumb");
+  assert.equal(firstThumbs.length, 1, "First Frame should render image thumbnail preview");
+  assert.match(firstThumbs[0].src, /^data:image\/png;base64,/);
+
+  // 2. Second workspace-level paste of another screenshot named "image.png" routes to next empty image field (Last Frame) with collision-free filename
+  let ev2Prevented = false;
+  await h.document.dispatchEvent({
+    type: "paste",
+    target: promptEl,
+    defaultPrevented: false,
+    preventDefault() {
+      ev2Prevented = true;
+      this.defaultPrevented = true;
+    },
+    clipboardData: {
+      files: [makeFakeFile("image.png", "image/png", pngBytesB)],
+    },
+  });
+  assert.equal(ev2Prevented, true);
+  const lastThumbs = lastZone.parentNode.querySelectorAll("img.file-thumb");
+  assert.equal(lastThumbs.length, 1, "Last Frame should receive the second pasted screenshot");
+  const firstHintText = firstZone.querySelector(".file-picker-hint").textContent;
+  const lastHintText = lastZone.querySelector(".file-picker-hint").textContent;
+  assert.notEqual(firstHintText, lastHintText, "duplicate clipboard image.png across fields must get distinct filenames");
+
+  // 3. Plain text paste into Prompt is NOT intercepted
+  let textPrevented = false;
+  await h.document.dispatchEvent({
+    type: "paste",
+    target: promptEl,
+    defaultPrevented: false,
+    preventDefault() {
+      textPrevented = true;
+      this.defaultPrevented = true;
+    },
+    clipboardData: { files: [], items: [{ kind: "string", type: "text/plain" }] },
+  });
+  assert.equal(textPrevented, false, "plain text paste must never be hijacked");
+
+  // 4. Pasting audio routes specifically to Audio Prompt field (higher specificity than catch-all Attachments)
+  let evAudioPrevented = false;
+  await h.document.dispatchEvent({
+    type: "paste",
+    target: promptEl,
+    defaultPrevented: false,
+    preventDefault() {
+      evAudioPrevented = true;
+      this.defaultPrevented = true;
+    },
+    clipboardData: {
+      files: [makeFakeFile("voice.wav", "audio/wav", wavBytes)],
+    },
+  });
+  assert.equal(evAudioPrevented, true);
+  assert.equal(audioZone.querySelector(".file-picker-hint").textContent, "voice.wav");
+
+  // 5. Drag-and-drop onto a specific file field attaches to that field
+  await extraZone.parentNode.dispatchEvent({
+    type: "drop",
+    dataTransfer: {
+      files: [makeFakeFile("guide.txt", "text/plain", txtBytes)],
+    },
+  });
+  assert.equal(extraZone.querySelector(".file-picker-hint").textContent, "guide.txt");
+
+  // 6. Clicking the Paste button reads from navigator.clipboard.read() and replaces the targeted field
+  h.env.navigator.clipboard.read = async () => [
+    {
+      types: ["text/html", "image/webp"],
+      async getType(mime) {
+        assert.equal(mime, "image/webp");
+        return {
+          type: "image/webp",
+          size: 4,
+          async arrayBuffer() {
+            return new Uint8Array([82, 73, 70, 70]).buffer;
+          },
+        };
+      },
+    },
+  ];
+  const pasteBtnFirst = firstZone.querySelector(".file-paste-btn");
+  assert.ok(pasteBtnFirst, "each file field should expose a Paste button");
+  await pasteBtnFirst.click();
+  assert.match(firstZone.querySelector(".file-picker-hint").textContent, /^pasted-image-\d+\.webp$/);
+
+  // 7. Pasting inside #chat-input still routes ONLY to Pi Chat, NOT into Notebook form
+  await h.$("chat-input").dispatchEvent({
+    type: "paste",
+    clipboardData: { files: [makeFakeFile("chat-only.png", "image/png", pngBytesA)] },
+  });
+  assert.equal(h.$("chat-attachments").hidden, false);
+  let chatDocPrevented = false;
+  await h.document.dispatchEvent({
+    type: "paste",
+    target: h.$("chat-input"),
+    defaultPrevented: false,
+    preventDefault() {
+      chatDocPrevented = true;
+      this.defaultPrevented = true;
+    },
+    clipboardData: { files: [makeFakeFile("chat-ignored.png", "image/png", pngBytesA)] },
+  });
+  assert.equal(chatDocPrevented, false, "workbench document paste must ignore events inside #chat-form");
+
+  // 8. Submitting Run Test includes all pasted & dropped files in POST /api/notebooks/nb-i2v/run
+  await h.$("run-form").dispatchEvent({ type: "submit" });
+  assert.equal(runBodies.length, 1);
+  assert.equal(runBodies[0].files.length, 4, "expected 4 uploaded files from paste/drop");
+  const uploadedMimes = runBodies[0].files.map((f) => f.mime);
+  assert.deepEqual(uploadedMimes, ["image/webp", "image/png", "audio/wav", "text/plain"]);
+  const uploadedNames = new Set(runBodies[0].files.map((f) => f.name));
+  assert.equal(uploadedNames.size, 4, "all uploaded filenames must be unique");
+
+  // 9. destroy() removes the document paste listener cleanly
+  h.app.destroy();
+  let afterDestroyPrevented = false;
+  await h.document.dispatchEvent({
+    type: "paste",
+    target: promptEl,
+    defaultPrevented: false,
+    preventDefault() {
+      afterDestroyPrevented = true;
+      this.defaultPrevented = true;
+    },
+    clipboardData: { files: [makeFakeFile("after.png", "image/png", pngBytesA)] },
+  });
+  assert.equal(afterDestroyPrevented, false, "document paste listener must be removed on destroy()");
+});
+
 
 
 
