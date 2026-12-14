@@ -233,7 +233,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(done["resource_state"], "released")
         self.assertEqual(done["runner"], "transformers")
         self.assertEqual(done["output_tokens"], 12)
-        self.assertTrue(any("正在向 Colab 申请 L4" in line for line in done["logs"]))
+        self.assertTrue(any("Requesting Colab L4 runtime" in line for line in done["logs"]))
         self.assertIn("Loaded Qwen/Qwen3-8B on L4", done["logs"])
         self.assertEqual(len(done["result"]["artifacts"]), 1)
         art = done["result"]["artifacts"][0]
@@ -315,7 +315,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         second = self._wait(self.queue.submit(self._body(keep_alive_seconds=0)))
         self.assertEqual(second["status"], "succeeded")
         self.assertEqual(len(self.backend.assign_calls), 2)
-        self.assertTrue(any("已被 Colab 回收" in line for line in second["logs"]))
+        self.assertTrue(any("reclaimed by Colab" in line for line in second["logs"]))
         self.assertFalse(self.backend.active)
 
     def test_drive_cache_mount_reused_and_drive_auth_required_retains_warm_vm(self):
@@ -557,7 +557,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(call_res["status"], "succeeded")
         self.assertTrue(call_res["stages"]["allocate"]["reused"])
         self.assertEqual(len(self.notifications), 1)
-        self.assertIn("可以进行测试了", self.notifications[0][1])
+        self.assertIn("Service ready for testing", self.notifications[0][1])
 
     def test_load_only_queues_through_503_until_allocated_supports_mid_run_keep_alive_and_notifies_on_ready(self):
         attempts = {"n": 0}
@@ -586,9 +586,9 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(done["status"], "succeeded")
         self.assertEqual(attempts["n"], 3)
         self.assertEqual(done["keep_alive_seconds"], 600)
-        self.assertTrue(any("排队等待" in line for line in done["logs"]))
+        self.assertTrue(any("queue retry" in line for line in done["logs"]))
         self.assertEqual(len(self.notifications), 1)
-        self.assertIn("可以进行测试了", self.notifications[0][1])
+        self.assertIn("Service ready for testing", self.notifications[0][1])
 
     def test_load_only_503_queue_cancels_promptly_when_user_stops(self):
         entered = threading.Event()
@@ -668,7 +668,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertNotEqual(calls[0][2], calls[1][2], "distinct GPU specs must have distinct notebook_hashes")
         self.assertEqual(done["spec"], g4)
         self.assertEqual(self.queue.runtime_status()["warm"]["spec"], g4)
-        self.assertTrue(any("自动切换尝试 H100" in line for line in done["logs"]))
+        self.assertTrue(any("switching to H100" in line for line in done["logs"]))
 
     def test_failed_inference_on_reused_warm_runtime_retains_warm_gpu_instead_of_releasing(self):
         # 1. Start and warm up service
@@ -737,7 +737,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         )
         self.assertEqual(done["status"], "succeeded")
         self.assertTrue(
-            any("Google Drive 授权" in sub for _title, sub, _msg in self.notifications),
+            any("Google Drive Authorization Required" in sub for _title, sub, _msg in self.notifications),
             f"expected Drive auth notification, got {self.notifications!r}",
         )
 
@@ -791,7 +791,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         )
         self.assertEqual(recovered["status"], "succeeded")
         self.assertEqual(infer_calls["n"], 2)
-        self.assertTrue(any("保活内核已重置" in line for line in recovered["logs"]))
+        self.assertTrue(any("Warm kernel was reset" in line for line in recovered["logs"]))
         self.assertIn("load", [p[0] for p in self.executor.phases])
         self.assertEqual(len(self.backend.assign_calls), 1, "must reuse warm GPU without allocating a new one")
 

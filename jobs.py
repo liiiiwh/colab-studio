@@ -346,6 +346,10 @@ def _prompt_preview(body):
     return "[任务]"
 
 
+def _loc(locale, en_text: str, zh_text: str) -> str:
+    return zh_text if str(locale or "en").strip().lower().startswith("zh") else en_text
+
+
 class Jobs:
     def __init__(
         self,
@@ -360,6 +364,7 @@ class Jobs:
         desktop_notifier=None,
         kernel_pinger=None,
         max_concurrent_runtimes=DEFAULT_MAX_CONCURRENT_RUNTIMES,
+        locale_getter=None,
     ):
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -377,6 +382,7 @@ class Jobs:
         self._desktop_notifier = _default_desktop_notify if desktop_notifier is None else desktop_notifier
         self._last_ui_poll_monotonic = 0.0
         self.max_concurrent_runtimes = max(1, int(max_concurrent_runtimes))
+        self.locale_getter = locale_getter
 
         self.changed = Condition()
         self.rows = {}
@@ -408,6 +414,18 @@ class Jobs:
         self.warm_runtimes.clear()
         if isinstance(val, dict) and val.get("endpoint"):
             self.warm_runtimes[val["endpoint"]] = val
+
+    def _job_locale(self, row=None) -> str:
+        if isinstance(row, dict) and isinstance(row.get("locale"), str) and row["locale"].strip():
+            return "zh" if row["locale"].strip().lower().startswith("zh") else "en"
+        if callable(self.locale_getter):
+            try:
+                raw = self.locale_getter()
+                if isinstance(raw, str) and raw.strip():
+                    return "zh" if raw.strip().lower().startswith("zh") else "en"
+            except Exception:
+                pass
+        return "en"
 
     def mark_ui_active(self):
         self._last_ui_poll_monotonic = time.monotonic()
@@ -734,6 +752,7 @@ class Jobs:
                 "file_names": [f["name"] for f in body["files"]],
                 "notebook_id": body.get("notebook_id"),
                 "load_only": bool(body.get("load_only", False)),
+                "locale": self._job_locale(),
                 "drive_output_dir": None,
                 "drive_auth_url": None,
                 "hud": {},
@@ -902,7 +921,14 @@ class Jobs:
                     warm["expires_at"] = refreshed["expires_at"]
                 except Problem as exc:
                     if exc.status == 404 or exc.code == "runtime_not_found":
-                        self.append_log(row, f"保活运行时 {endpoint} 已被 Colab 回收，正在重新申请新实例…")
+                        self.append_log(
+                            row,
+                            _loc(
+                                self._job_locale(row),
+                                f"Warm runtime {endpoint} was reclaimed by Colab; allocating a new instance…",
+                                f"保活运行时 {endpoint} 已被 Colab 回收，正在重新申请新实例…",
+                            ),
+                        )
                         with self.changed:
                             self.warm_runtimes.pop(endpoint, None)
                             self._persist_runtime_state()
@@ -927,7 +953,14 @@ class Jobs:
 
         if switch_warm is not None:
             old_ep = switch_warm["endpoint"]
-            self.append_log(row, f"切换规格，先释放旧保活运行时 {old_ep}…")
+            self.append_log(
+                row,
+                _loc(
+                    self._job_locale(row),
+                    f"Switching GPU spec; releasing previous warm runtime {old_ep}…",
+                    f"切换规格，先释放旧保活运行时 {old_ep}…",
+                ),
+            )
             try:
                 self.backend.release_runtime(session, old_ep)
             except Exception as exc:
@@ -948,15 +981,31 @@ class Jobs:
                     code="runtime_limit_reached",
                 )
             self._allocating_count += 1
+        alloc_slot_held = True
 
         self.update(row, resource_state="allocating")
+        job_loc = self._job_locale(row)
         multi_gpu = len(candidates) > 1
         if multi_gpu:
             names = " / ".join(self._format_spec_short(c) for c in candidates)
-            self.append_log(row, f"正在自动轮询申请可用 GPU：{names}（冷启动通常需要 30~120 秒）…")
+            self.append_log(
+                row,
+                _loc(
+                    job_loc,
+                    f"Auto-rotating eligible GPUs: {names} (cold start typically takes 30–120s)…",
+                    f"正在自动轮询申请可用 GPU：{names}（冷启动通常需要 30~120 秒）…",
+                ),
+            )
         else:
             acc_label = self._format_spec_short(candidates[0])
-            self.append_log(row, f"正在向 Colab 申请 {acc_label} 运行时（冷启动通常需要 30~120 秒）…")
+            self.append_log(
+                row,
+                _loc(
+                    job_loc,
+                    f"Requesting Colab {acc_label} runtime (cold start typically takes 30–120s)…",
+                    f"正在向 Colab 申请 {acc_label} 运行时（冷启动通常需要 30~120 秒）…",
+                ),
+            )
         queue_for_capacity = bool(row.get("load_only"))
         nbh_by_spec = {}
         attempt = 0
@@ -973,7 +1022,16 @@ class Jobs:
                 if row.get("spec") != current_spec:
                     self.update(row, spec=dict(current_spec))
                 if multi_gpu:
-                    self.update_hud(row, {"stage": f"尝试申请 {acc_label} (#{attempt + 1})"})
+                    self.update_hud(
+                        row,
+                        {
+                            "stage": _loc(
+                                job_loc,
+                                f"Requesting {acc_label} (#{attempt + 1})",
+                                f"尝试申请 {acc_label} (#{attempt + 1})",
+                            )
+                        },
+                    )
                 try:
                     handle = self._call_assign_runtime(session, current_spec, nbh)
                     winning_spec = dict(current_spec)
@@ -996,24 +1054,63 @@ class Jobs:
                         delay = min(3.0, self._assign_retry_delays[0])
                         self.append_log(
                             row,
-                            f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），{delay:g} 秒后自动切换尝试 {next_label}…",
+                            _loc(
+                                job_loc,
+                                f"Colab {acc_label} pool busy (HTTP {exc.status}); switching to {next_label} in {delay:g}s…",
+                                f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），{delay:g} 秒后自动切换尝试 {next_label}…",
+                            ),
                         )
-                        self.update_hud(row, {"stage": f"轮询排队 · 下一个 {next_label} (#{attempt})"})
+                        self.update_hud(
+                            row,
+                            {
+                                "stage": _loc(
+                                    job_loc,
+                                    f"Rotating · next {next_label} (#{attempt})",
+                                    f"轮询排队 · 下一个 {next_label} (#{attempt})",
+                                )
+                            },
+                        )
                     else:
                         round_num = attempt // len(candidates) if multi_gpu else attempt
                         delay = self._assign_retry_delays[min(round_num - 1, len(self._assign_retry_delays) - 1)]
                         if multi_gpu:
                             self.append_log(
                                 row,
-                                f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {round_num} 轮均繁忙，{delay:g} 秒后继续轮询 {next_label}…",
+                                _loc(
+                                    job_loc,
+                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); round {round_num} full, retrying {next_label} in {delay:g}s…",
+                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {round_num} 轮均繁忙，{delay:g} 秒后继续轮询 {next_label}…",
+                                ),
                             )
-                            self.update_hud(row, {"stage": f"第 {round_num} 轮排队 · 下一个 {next_label}"})
+                            self.update_hud(
+                                row,
+                                {
+                                    "stage": _loc(
+                                        job_loc,
+                                        f"Round {round_num} · next {next_label}",
+                                        f"第 {round_num} 轮排队 · 下一个 {next_label}",
+                                    )
+                                },
+                            )
                         else:
                             self.append_log(
                                 row,
-                                f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {attempt} 次排队等待，{delay:g} 秒后继续申请…",
+                                _loc(
+                                    job_loc,
+                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); queue retry #{attempt} in {delay:g}s…",
+                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {attempt} 次排队等待，{delay:g} 秒后继续申请…",
+                                ),
                             )
-                            self.update_hud(row, {"stage": f"排队申请 {acc_label} (#{attempt})"})
+                            self.update_hud(
+                                row,
+                                {
+                                    "stage": _loc(
+                                        job_loc,
+                                        f"Queued {acc_label} (#{attempt})",
+                                        f"排队申请 {acc_label} (#{attempt})",
+                                    )
+                                },
+                            )
                     wait_until = time.monotonic() + delay
                     while time.monotonic() < wait_until:
                         if cancel_event is not None and cancel_event.is_set():
@@ -1044,12 +1141,16 @@ class Jobs:
                     "keep_alive_seconds": row["keep_alive_seconds"],
                     "idle_deadline_epoch": None,
                 }
+                if alloc_slot_held:
+                    self._allocating_count = max(0, self._allocating_count - 1)
+                    alloc_slot_held = False
                 self._persist_runtime_state()
                 row.update(spec=dict(winning_spec), endpoint=endpoint, runtime=f"runtimes/{endpoint}", resource_state="allocated")
                 self.save(row)
         finally:
-            with self.changed:
-                self._allocating_count = max(0, self._allocating_count - 1)
+            if alloc_slot_held:
+                with self.changed:
+                    self._allocating_count = max(0, self._allocating_count - 1)
         return {
             "endpoint": endpoint,
             "url": handle["url"],
@@ -1161,6 +1262,8 @@ class Jobs:
                             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                             if drive_api_auth is not None and ("drive_api_auth" in sig.parameters or has_var_kw):
                                 mount_kwargs["drive_api_auth"] = drive_api_auth
+                            if "locale" in sig.parameters or has_var_kw:
+                                mount_kwargs["locale"] = self._job_locale(row)
                             if "on_drive_auth" in sig.parameters or has_var_kw:
                                 notified_auth = {"sent": False}
 
@@ -1173,12 +1276,17 @@ class Jobs:
                                             and (time.monotonic() - self._last_ui_poll_monotonic) <= 8.0
                                         )
                                         if not ui_open:
-                                            label = row.get("model_label") or row.get("model") or "Colab 服务"
+                                            loc = self._job_locale(row)
+                                            label = row.get("model_label") or row.get("model") or _loc(loc, "Colab Service", "Colab 服务")
                                             try:
                                                 self.notify_desktop(
                                                     "Colab Studio",
-                                                    "需要完成 Google Drive 授权",
-                                                    f"{label} 已分配到 GPU，请返回控制台完成 Google Drive 授权。",
+                                                    _loc(loc, "Google Drive Authorization Required", "需要完成 Google Drive 授权"),
+                                                    _loc(
+                                                        loc,
+                                                        f"{label} allocated a GPU; return to authorize Google Drive.",
+                                                        f"{label} 已分配到 GPU，请返回控制台完成 Google Drive 授权。",
+                                                    ),
                                                 )
                                             except Exception as notify_exc:
                                                 logger.debug("Drive auth desktop notification error: %s", notify_exc)
@@ -1274,21 +1382,23 @@ class Jobs:
                         "on_log": lambda line: self.append_log(row, line),
                         "on_hud": lambda metrics: self.update_hud(row, metrics),
                     }
-                    if row["use_drive_cache"] and p in ("load", "return"):
-                        if p == "return" and callable(getattr(self.backend, "drive_api_credentials", None)):
-                            try:
-                                drive_api_auth = self.backend.drive_api_credentials(session)
-                            except Exception:
-                                pass
-                        if drive_api_auth is not None:
-                            try:
-                                sig = inspect.signature(executor.run_phase)
-                                if "drive_api_auth" in sig.parameters or any(
-                                    param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-                                ):
-                                    run_kwargs["drive_api_auth"] = drive_api_auth
-                            except (TypeError, ValueError):
-                                pass
+                    try:
+                        sig = inspect.signature(executor.run_phase)
+                        has_var_kw = any(
+                            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                        )
+                        if "locale" in sig.parameters or has_var_kw:
+                            run_kwargs["locale"] = self._job_locale(row)
+                        if row["use_drive_cache"] and p in ("load", "return"):
+                            if p == "return" and callable(getattr(self.backend, "drive_api_credentials", None)):
+                                try:
+                                    drive_api_auth = self.backend.drive_api_credentials(session)
+                                except Exception:
+                                    pass
+                            if drive_api_auth is not None and ("drive_api_auth" in sig.parameters or has_var_kw):
+                                run_kwargs["drive_api_auth"] = drive_api_auth
+                    except (TypeError, ValueError):
+                        pass
                     kernel_id, val = executor.run_phase(conn, **run_kwargs)
                     return val
 
@@ -1315,12 +1425,17 @@ class Jobs:
                     )
                     if row.get("load_only"):
                         gpu_label = val.get("gpu") or row["spec"]["accelerator"]
+                        loc = self._job_locale(row)
                         output = {
                             "kind": "service",
                             "runner": row["runner"],
                             "mock": False,
                             "ready": True,
-                            "text": f"服务已就绪（{gpu_label} · {row['model_label']}）",
+                            "text": _loc(
+                                loc,
+                                f"Service ready ({gpu_label} · {row['model_label']})",
+                                f"服务已就绪（{gpu_label} · {row['model_label']}）",
+                            ),
                             "value": {
                                 "ready": True,
                                 "gpu": gpu_label,
@@ -1369,7 +1484,14 @@ class Jobs:
                 except Problem as infer_exc:
                     if event.is_set() or not _is_dead_kernel_state_error(infer_exc):
                         raise
-                    self.append_log(row, "检测到保活内核已重置，正在自动刷新连接并重新加载模型…")
+                    self.append_log(
+                        row,
+                        _loc(
+                            self._job_locale(row),
+                            "Warm kernel was reset; refreshing connection and reloading model…",
+                            "检测到保活内核已重置，正在自动刷新连接并重新加载模型…",
+                        ),
+                    )
                     try:
                         refreshed = self.backend.refresh_runtime_connection(session, endpoint)
                         conn["url"] = refreshed["url"]
@@ -1504,12 +1626,13 @@ class Jobs:
             )
             if status == "succeeded" and row.get("load_only") and not ui_actively_open:
                 gpu_name = row.get("gpu") or (row.get("spec") or {}).get("accelerator") or "GPU"
-                label = row.get("model_label") or row.get("model") or "Colab 服务"
+                loc = self._job_locale(row)
+                label = row.get("model_label") or row.get("model") or _loc(loc, "Colab Service", "Colab 服务")
                 try:
                     self.notify_desktop(
                         "Colab Studio",
-                        "服务启动完成，可以进行测试了",
-                        f"{label} 已在 {gpu_name} 上加载就绪。",
+                        _loc(loc, "Service ready for testing", "服务启动完成，可以进行测试了"),
+                        _loc(loc, f"{label} is ready on {gpu_name}.", f"{label} 已在 {gpu_name} 上加载就绪。"),
                     )
                 except Exception as notify_exc:
                     logger.debug("Desktop notification callback error: %s", notify_exc)

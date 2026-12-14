@@ -1216,7 +1216,7 @@ class ErrorVisibilityTests(unittest.TestCase):
         self.assertEqual(attempts["n"], 2)
         self.assertEqual(kid, "k1")
         self.assertEqual(res, {"done": True})
-        self.assertTrue(any("自动重连" in line for line in logs))
+        self.assertTrue(any("reconnecting" in line for line in logs))
 
     def test_mount_drive_auto_recovers_after_broken_pipe_following_browser_auth(self):
         attempts = {"n": 0}
@@ -1263,7 +1263,7 @@ class ErrorVisibilityTests(unittest.TestCase):
         self.assertEqual(kid, "kern-fresh")
         self.assertTrue(res["mounted"])
         self.assertEqual(auth_events, [auth_url, None])
-        self.assertTrue(any("自动重连完成挂载" in line for line in logs))
+        self.assertTrue(any("reconnecting to finish mount" in line for line in logs))
 
     def test_mount_drive_retries_transient_ws_handshake_error_before_hook(self):
         attempts = {"n": 0}
@@ -1288,7 +1288,7 @@ class ErrorVisibilityTests(unittest.TestCase):
             )
         self.assertEqual(attempts["n"], 2)
         self.assertTrue(res["mounted"])
-        self.assertTrue(any("mount_drive 内核 WebSocket 连接抖动" in line for line in logs))
+        self.assertTrue(any("mount_drive kernel WebSocket blip" in line for line in logs))
 
     def test_mount_drive_with_drive_api_auth_injects_via_stdin_without_drive_mount_or_token_leak(self):
         seen_calls = []
@@ -1509,7 +1509,31 @@ class ErrorVisibilityTests(unittest.TestCase):
             )
         t.join(timeout=2.0)
         self.assertTrue(interrupted.is_set(), "cancel MUST send interrupt_kernel to stop remote GPU execution")
-        self.assertTrue(any("中断" in line for line in logs), f"expected interrupt log, got {logs!r}")
+        self.assertTrue(any("interrupt signal" in line for line in logs), f"expected interrupt log, got {logs!r}")
+
+    def test_kernel_step_logs_follow_zh_locale_when_requested(self):
+        logs_zh: list[str] = []
+        kernel_step.mount_drive(
+            _conn(),
+            kernel_id="kern-zh",
+            drive_cache_dir=runners.DEFAULT_DRIVE_CACHE_DIR,
+            session=object(),
+            cancel_event=threading.Event(),
+            on_log=logs_zh.append,
+            drive_api_auth={"access_token": "ya29.test_zh_token", "quota_project": ""},
+            locale="zh",
+            runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                u,
+                t,
+                kernel_id=kernel_id,
+                handler=lambda rt, call: (
+                    []
+                    if call["allow_stdin"]
+                    else [{"output_type": "stream", "name": "stdout", "text": 'COLAB_RESULT {"mounted": true, "mode": "drive_api"}\n'}]
+                ),
+            ),
+        )
+        self.assertTrue(any("正在直连 Google Drive API 缓存" in line for line in logs_zh), logs_zh)
 
 
 if __name__ == "__main__":

@@ -407,6 +407,10 @@ def _kernel_execution_state(
     return None
 
 
+def _loc(locale: str | None, en_text: str, zh_text: str) -> str:
+    return zh_text if str(locale or "en").strip().lower().startswith("zh") else en_text
+
+
 def _ensure_kernel_idle(
     connection: dict | None,
     kernel_id: str | None,
@@ -415,13 +419,20 @@ def _ensure_kernel_idle(
     on_log=None,
     extra_secrets: tuple[str, ...] = (),
     max_wait: float = 12.0,
+    locale: str = "en",
 ) -> None:
     """If a reused Colab kernel is still busy from a cancelled run, interrupt and wait for idle."""
     state = _kernel_execution_state(connection, kernel_id, timeout=4.0, extra_secrets=extra_secrets)
     if state != "busy":
         return
     if on_log is not None:
-        on_log("检测到远端 GPU 内核仍有残留任务，正在发送中断信号…")
+        on_log(
+            _loc(
+                locale,
+                "Detected leftover task on remote GPU kernel; sending interrupt signal…",
+                "检测到远端 GPU 内核仍有残留任务，正在发送中断信号…",
+            )
+        )
     interrupt_kernel(connection, kernel_id, allow_http=True, timeout=8.0, extra_secrets=extra_secrets)
     deadline = time.monotonic() + max_wait
     re_sent = False
@@ -558,11 +569,15 @@ def _build_drive_api_setup_script(
     drive_segments: list[str],
     local_subdirs: dict[str, str],
     drive_cache_dir: str,
+    *,
+    locale: str = "en",
 ) -> str:
+    is_zh = str(locale or "en").strip().lower().startswith("zh")
     return (
         "def _panel_setup_drive_api():\n"
         "    import json, os, time\n"
         "    import requests\n"
+        f"    is_zh = {is_zh!r}\n"
         f"    segments = {drive_segments!r}\n"
         f"    local_subdirs = {local_subdirs!r}\n"
         f"    drive_cache_dir = {drive_cache_dir!r}\n"
@@ -653,9 +668,15 @@ def _build_drive_api_setup_script(
         "        with open(meta_path, 'w', encoding='utf-8') as mf:\n"
         "            json.dump(meta, mf, ensure_ascii=False)\n"
         "        if cached_repos:\n"
-        "            print(f\"[drive-api] 已直连 Google Drive 缓存（免浏览器授权），已有模型：{'、'.join(sorted(cached_repos)[:8])}\", flush=True)\n"
+        "            if is_zh:\n"
+        "                print(f\"[drive-api] 已直连 Google Drive 缓存（免浏览器授权），已有模型：{'、'.join(sorted(cached_repos)[:8])}\", flush=True)\n"
+        "            else:\n"
+        "                print(f\"[drive-api] Connected to Google Drive cache (zero OAuth), cached models: {', '.join(sorted(cached_repos)[:8])}\", flush=True)\n"
         "        else:\n"
-        "            print('[drive-api] 已直连 Google Drive 缓存（免浏览器授权），尚无模型缓存，将按需从远端下载并同步到 Drive', flush=True)\n"
+        "            if is_zh:\n"
+        "                print('[drive-api] 已直连 Google Drive 缓存（免浏览器授权），尚无模型缓存，将按需从远端下载并同步到 Drive', flush=True)\n"
+        "            else:\n"
+        "                print('[drive-api] Connected to Google Drive cache (zero OAuth), no cached models yet; will download and sync to Drive', flush=True)\n"
         "        print(\n"
         "            'COLAB_RESULT '\n"
         "            + json.dumps(\n"
@@ -805,6 +826,7 @@ def mount_drive(
     timeout=180.0,
     auth_wait_timeout=300.0,
     auth_poll_interval=2.5,
+    locale="en",
 ) -> tuple[str | None, dict]:
     runtime_factory = ColabRuntime if runtime_factory is None else runtime_factory
     drive_propagator = colab_backend.propagate_drive_credentials if drive_propagator is None else drive_propagator
@@ -827,10 +849,16 @@ def mount_drive(
             on_log(_redact(msg, extra_secrets))
 
     if drive_token:
-        _log("正在直连 Google Drive API 缓存（免浏览器授权）…")
+        _log(
+            _loc(
+                locale,
+                "Connecting to Google Drive API cache (no browser auth needed)…",
+                "正在直连 Google Drive API 缓存（免浏览器授权）…",
+            )
+        )
         drive_segments = runners.drive_folder_segments(drive_cache_dir)
         local_subdirs = runners.local_drive_cache_subdirs(drive_cache_dir)
-        api_script = _build_drive_api_setup_script(drive_segments, local_subdirs, subdirs["root"])
+        api_script = _build_drive_api_setup_script(drive_segments, local_subdirs, subdirs["root"], locale=locale)
         auth_json = json.dumps(
             {
                 "access_token": drive_token,
@@ -895,7 +923,11 @@ def mount_drive(
                         raise Cancelled() from exc
                     if not received_any and attempt + 1 < max_attempts and _is_retryable_ws_connect_error(exc):
                         _log(
-                            f"Colab mount_drive 内核 WebSocket 连接抖动（{type(exc).__name__}），正在自动重连（第 {attempt + 1}/{max_attempts - 1} 次）…"
+                            _loc(
+                                locale,
+                                f"Colab mount_drive kernel WebSocket blip ({type(exc).__name__}); reconnecting ({attempt + 1}/{max_attempts - 1})…",
+                                f"Colab mount_drive 内核 WebSocket 连接抖动（{type(exc).__name__}），正在自动重连（第 {attempt + 1}/{max_attempts - 1} 次）…",
+                            )
                         )
                         if _sleep_cancelable(1.5, cancel_event):
                             raise Cancelled() from exc
@@ -952,7 +984,7 @@ def mount_drive(
                 hook_triggered = True
                 metadata = deserialize_msg.get("metadata")
                 msg_id = metadata.get("colab_msg_id") if isinstance(metadata, dict) else None
-                _log("正在向 Colab VM 传递 Google Drive 挂载凭据...")
+                _log(_loc(locale, "Propagating Google Drive credentials to Colab VM…", "正在向 Colab VM 传递 Google Drive 挂载凭据..."))
                 should_stop = False
                 try:
                     endpoint = connection.get("endpoint")
@@ -967,7 +999,7 @@ def mount_drive(
                         outcome = drive_propagator(session, endpoint)
                         if isinstance(outcome, dict) and outcome.get("authorized") is True:
                             authorized_in_hook = True
-                            _log("Google Drive 凭据传递成功，正在完成挂载...")
+                            _log(_loc(locale, "Google Drive credentials propagated; finishing mount…", "Google Drive 凭据传递成功，正在完成挂载..."))
                         elif (
                             isinstance(outcome, dict)
                             and outcome.get("authorized") is False
@@ -977,7 +1009,13 @@ def mount_drive(
                             latest_url = outcome["auth_url"]
                             if on_drive_auth is not None and auth_wait_timeout > 0:
                                 _notify_drive_auth(latest_url)
-                                _log("请在浏览器完成 Google Drive 授权，授权后系统会自动继续挂载…")
+                                _log(
+                                    _loc(
+                                        locale,
+                                        "Complete Google Drive authorization in your browser; mounting will resume automatically…",
+                                        "请在浏览器完成 Google Drive 授权，授权后系统会自动继续挂载…",
+                                    )
+                                )
                                 deadline = time.monotonic() + float(auth_wait_timeout)
                                 poll_step = max(0.05, float(auth_poll_interval))
                                 authorized_after_wait = False
@@ -1015,7 +1053,7 @@ def mount_drive(
                                         authorized_after_wait = True
                                         authorized_in_hook = True
                                         _notify_drive_auth(None)
-                                        _log("Google Drive 授权已完成，正在完成挂载...")
+                                        _log(_loc(locale, "Google Drive authorization completed; finishing mount…", "Google Drive 授权已完成，正在完成挂载..."))
                                         break
                                     if (
                                         isinstance(retry_out, dict)
@@ -1026,13 +1064,13 @@ def mount_drive(
                                 if not authorized_after_wait and not should_stop:
                                     _notify_drive_auth(None)
                                     auth_needed = latest_url
-                                    _log("等待 Google Drive 授权超时。")
+                                    _log(_loc(locale, "Timed out waiting for Google Drive authorization.", "等待 Google Drive 授权超时。"))
                                     should_stop = True
                                 elif should_stop:
                                     _notify_drive_auth(None)
                             else:
                                 auth_needed = latest_url
-                                _log("首次使用 Google Drive 缓存需要授权访问权限。")
+                                _log(_loc(locale, "Google Drive authorization required on first use.", "首次使用 Google Drive 缓存需要授权访问权限。"))
                                 should_stop = True
                         else:
                             hook_error = colab_backend.Problem(
@@ -1101,11 +1139,21 @@ def mount_drive(
             )
             if (ws_dropped_after_auth or ws_dropped_before_work) and attempt + 1 < max_attempts:
                 if ws_dropped_after_auth:
-                    _log("Google Drive 授权已完成，检测到内核连接已断开，正在自动重连完成挂载…")
+                    _log(
+                        _loc(
+                            locale,
+                            "Google Drive authorized; kernel socket disconnected, reconnecting to finish mount…",
+                            "Google Drive 授权已完成，检测到内核连接已断开，正在自动重连完成挂载…",
+                        )
+                    )
                     active_kernel_id = None
                 else:
                     _log(
-                        f"Colab mount_drive 内核 WebSocket 连接抖动（{type(exec_exc).__name__}），正在自动重连（第 {attempt + 1}/{max_attempts - 1} 次）…"
+                        _loc(
+                            locale,
+                            f"Colab mount_drive kernel WebSocket blip ({type(exec_exc).__name__}); reconnecting ({attempt + 1}/{max_attempts - 1})…",
+                            f"Colab mount_drive 内核 WebSocket 连接抖动（{type(exec_exc).__name__}），正在自动重连（第 {attempt + 1}/{max_attempts - 1} 次）…",
+                        )
                     )
                 if _sleep_cancelable(1.5, cancel_event):
                     raise Cancelled()
@@ -1177,6 +1225,7 @@ def run_phase(
     on_hud=None,
     runtime_factory=None,
     timeout=None,
+    locale="en",
 ) -> tuple[str | None, dict]:
     runtime_factory = ColabRuntime if runtime_factory is None else runtime_factory
     if phase not in _PHASE_TIMEOUTS:
@@ -1198,11 +1247,12 @@ def run_phase(
                 has_hf_token=bool(hf_token),
                 custom_load_code=custom_load_code,
                 load_parameters=payload_dict.get("load_parameters"),
+                locale=locale,
             )
         elif phase == "infer":
             script = _prepare_infer_script(runner, payload_dict, custom_infer_code)
         else:
-            script = runners.build_return_script()
+            script = runners.build_return_script(locale=locale)
     except ValueError as exc:
         raise colab_backend.Problem(400, str(exc), code="invalid_phase_input") from exc
 
@@ -1229,6 +1279,7 @@ def run_phase(
             cancel_event=cancel_event,
             on_log=on_log,
             extra_secrets=extra_secrets,
+            locale=locale,
         )
     max_connect_attempts = 3
     for attempt in range(max_connect_attempts):
@@ -1247,7 +1298,15 @@ def run_phase(
             runtime_factory=runtime_factory,
             extra_secrets=extra_secrets,
             on_cancel_interrupt=(
-                (lambda: on_log("已向 Colab GPU 内核发送中断信号，正在停止远端任务…"))
+                (
+                    lambda: on_log(
+                        _loc(
+                            locale,
+                            "Sent interrupt signal to Colab GPU kernel; stopping remote task…",
+                            "已向 Colab GPU 内核发送中断信号，正在停止远端任务…",
+                        )
+                    )
+                )
                 if on_log is not None
                 else None
             ),
@@ -1337,7 +1396,11 @@ def run_phase(
                         )
                     if on_log is not None:
                         on_log(
-                            f"Colab {phase} 内核 WebSocket 连接抖动（{type(exc).__name__}），正在自动重连（第 {attempt + 1}/{max_connect_attempts - 1} 次）…"
+                            _loc(
+                                locale,
+                                f"Colab {phase} kernel WebSocket blip ({type(exc).__name__}); reconnecting ({attempt + 1}/{max_connect_attempts - 1})…",
+                                f"Colab {phase} 内核 WebSocket 连接抖动（{type(exc).__name__}），正在自动重连（第 {attempt + 1}/{max_connect_attempts - 1} 次）…",
+                            )
                         )
                     if _sleep_cancelable(1.5, cancel_event):
                         raise Cancelled() from exc

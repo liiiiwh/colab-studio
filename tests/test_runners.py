@@ -1935,9 +1935,9 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
                 ("org/base", True),
             ],
         )
-        self.assertIn("命中 Google Drive 缓存：org/model/weights.gguf", stdout)
-        self.assertIn("Google Drive 未缓存 org/model/missing.gguf", stdout)
-        self.assertIn("命中 Google Drive 完整模型缓存：org/base", stdout)
+        self.assertIn("Cache hit in Google Drive: org/model/weights.gguf", stdout)
+        self.assertIn("org/model/missing.gguf not cached in Google Drive", stdout)
+        self.assertIn("Complete model cache hit in Google Drive: org/base", stdout)
 
     def test_drive_api_mode_pulls_and_pushes_via_drive_api_to_local_nvme_without_fuse_or_token_leak(self):
         script = runners.build_load_script(
@@ -2083,7 +2083,7 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
             self.assertEqual(res1["cache_source"], "hub")
             self.assertEqual(hf_online_downloads, [("org/tiny", "w.gguf")])
             self.assertNotIn("_drive_api_auth_json", ns1, "Drive token must be scrubbed after load")
-            self.assertIn("Google Drive 备份完成：org/tiny", out1)
+            self.assertIn("Google Drive backup complete: org/tiny", out1)
 
             # Wipe Colab local NVMe completely (simulates a BRAND NEW Colab VM!)
             shutil.rmtree(local_dirs["root"], ignore_errors=True)
@@ -2252,7 +2252,7 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
             self.assertEqual(ret_res["value"]["cache"], local_dirs["hf"])
             self.assertEqual(ret_res["value"]["lp"], {"lora_r": 8})
             self.assertEqual(ret_res["drive_output_dir"], f"{drive_dir}/outputs/aabbccdd01")
-            self.assertIn("已同步 3 个输出文件到 Google Drive", ret_out)
+            self.assertIn("Synced 3 output file(s) to Google Drive", ret_out)
 
             # Verify nested lora_adapter subfolder & files uploaded with Content-Range while .ignored.tmp skipped
             outputs_fid = ns["_PANEL_STATE"]["drive_meta"]["outputs_folder_id"]
@@ -2392,7 +2392,7 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
             ):
                 out, _ = _exec_script(script, ns, "<drive_resume>")
 
-            self.assertIn("复用 Drive 已有断点文件：org/big", out)
+            self.assertIn("Resumed existing files on Drive: org/big", out)
             uploaded_names = [e[1] for e in upload_events]
             # a.bin matched size on Drive -> skipped completely!
             self.assertNotIn("snapshots__rev1__a.bin", uploaded_names)
@@ -2589,7 +2589,7 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
             self.assertEqual(ns["_PANEL_STATE"]["state"]["p1"], "1" * 24)
             self.assertEqual(ns["_PANEL_STATE"]["state"]["p2"], "2" * 32)
             self.assertEqual(res["cache_source"], "drive")
-            self.assertIn("已转入后台异步备份到 Google Drive", out)
+            self.assertIn("moved to background thread", out)
             self.assertNotIn("_drive_api_auth_json", ns)
             # Manifest updated by background sync thread with complete_markers
             mf = json.loads(drive_files["f-mf"]["bytes"].decode("utf-8"))
@@ -2597,6 +2597,17 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
             self.assertTrue(len(mf["complete_markers"]) >= 1)
         finally:
             shutil.rmtree(local_dirs["root"], ignore_errors=True)
+        # Verify zh locale builds localized Drive logs as well
+        zh_ret = runners.build_return_script(locale="zh")
+        self.assertIn("_is_zh = True", zh_ret)
+        zh_load = runners.build_load_script(
+            "custom",
+            selection={"repo": "org/huge", "kind": "custom"},
+            use_drive_cache=True,
+            custom_load_code="STATE['ok'] = True",
+            locale="zh",
+        )
+        self.assertIn("_is_zh = True", zh_load)
 
 
 if __name__ == "__main__":

@@ -1021,6 +1021,7 @@ def main():
     server.pi_agent_dir = DATA / "pi-agent"
     server.pi = pi_agent.PiAssistant(server.notebooks, server.pi_agent_dir, doc_fetcher=hub.fetch_repo_docs)
     server.drive_state = drive_state.DriveStateManager(DATA, server.pi_agent_dir, DATA / "notebooks")
+    server.jobs.locale_getter = lambda: server.drive_state.get_settings().get("ui_locale", "en")
     server.tokens = {}
     server.tokens_lock = Lock()
     server.next_open = 0

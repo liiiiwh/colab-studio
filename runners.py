@@ -668,6 +668,7 @@ def build_load_script(
     custom_load_code: str = "",
     parameters: dict | None = None,
     load_parameters: dict | None = None,
+    locale: str = "en",
 ) -> str:
     """Build a self-contained remote Colab kernel script for loading a model."""
     runner = _validate_concrete_runner(runner)
@@ -730,6 +731,7 @@ def build_load_script(
     runner_body = body_builders[runner]()
 
     indented_body = textwrap.indent(runner_body.rstrip(), "        ")
+    is_zh = str(locale or "en").strip().lower().startswith("zh")
     script = f"""\
 def _panel_run_load():
     import gc
@@ -746,6 +748,10 @@ def _panel_run_load():
     import tempfile
     import time
     import urllib.request
+
+    _is_zh = {is_zh!r}
+    def _l(en, zh):
+        return zh if _is_zh else en
 
     runner = {runner!r}
     model_name = {model_name!r}
@@ -918,7 +924,10 @@ def _panel_run_load():
                 large_file = st.st_size >= 50 * 1024 * 1024
                 if large_file:
                     print(
-                        f"[drive-cache] 正在从 Google Drive 读取权重到本机高速盘：{{os.path.basename(raw_path)}} ({{st.st_size / (1024 ** 3):.2f}} GB)…",
+                        _l(
+                            f"[drive-cache] Staging weights from Google Drive to local SSD: {{os.path.basename(raw_path)}} ({{st.st_size / (1024 ** 3):.2f}} GB)…",
+                            f"[drive-cache] 正在从 Google Drive 读取权重到本机高速盘：{{os.path.basename(raw_path)}} ({{st.st_size / (1024 ** 3):.2f}} GB)…",
+                        ),
                         flush=True,
                     )
                 t0 = time.monotonic()
@@ -929,7 +938,10 @@ def _panel_run_load():
                     dt = max(0.01, time.monotonic() - t0)
                     mbps = (st.st_size / (1024 * 1024)) / dt
                     print(
-                        f"[drive-cache] Drive 读取完成：{{os.path.basename(raw_path)}}（{{dt:.1f}}s，{{mbps:.0f}} MB/s）",
+                        _l(
+                            f"[drive-cache] Drive read complete: {{os.path.basename(raw_path)}} ({{dt:.1f}}s, {{mbps:.0f}} MB/s)",
+                            f"[drive-cache] Drive 读取完成：{{os.path.basename(raw_path)}}（{{dt:.1f}}s，{{mbps:.0f}} MB/s）",
+                        ),
                         flush=True,
                     )
                 return local_path
@@ -1026,7 +1038,10 @@ def _panel_run_load():
                     if hit_key not in _seen_hits and (sz >= 1024 * 1024 or str(filename).endswith((".gguf", ".safetensors", ".bin", ".pt"))):
                         _seen_hits.add(hit_key)
                         print(
-                            f"[drive-cache] 命中 Google Drive 缓存：{{repo_id}}/{{filename}}（{{_fmt_size(sz)}}，直接加载免下载）",
+                            _l(
+                                f"[drive-cache] Cache hit in Google Drive: {{repo_id}}/{{filename}} ({{_fmt_size(sz)}}, loading locally)",
+                                f"[drive-cache] 命中 Google Drive 缓存：{{repo_id}}/{{filename}}（{{_fmt_size(sz)}}，直接加载免下载）",
+                            ),
                             flush=True,
                         )
                     return cached
@@ -1034,7 +1049,10 @@ def _panel_run_load():
                 pass
             if repo_id and filename and str(filename).endswith((".gguf", ".safetensors", ".bin", ".pt", ".onnx")):
                 print(
-                    f"[drive-cache] Google Drive 未缓存 {{repo_id}}/{{filename}}，正在从远端下载并保存到 Google Drive…",
+                    _l(
+                        f"[drive-cache] {{repo_id}}/{{filename}} not cached in Google Drive; downloading and saving to Drive…",
+                        f"[drive-cache] Google Drive 未缓存 {{repo_id}}/{{filename}}，正在从远端下载并保存到 Google Drive…",
+                    ),
                     flush=True,
                 )
             return _orig_hf_dl(*args, **kwargs)
@@ -1068,14 +1086,20 @@ def _panel_run_load():
                     local_dir = _orig_snap_dl(*args, **local_kw)
                     if isinstance(local_dir, str) and os.path.isfile(os.path.join(local_dir, marker_name)):
                         print(
-                            f"[drive-cache] 命中 Google Drive 完整模型缓存：{{repo_id}}（直接从 Drive 加载，跳过远端检查）",
+                            _l(
+                                f"[drive-cache] Complete model cache hit in Google Drive: {{repo_id}} (loading locally)",
+                                f"[drive-cache] 命中 Google Drive 完整模型缓存：{{repo_id}}（直接从 Drive 加载，跳过远端检查）",
+                            ),
                             flush=True,
                         )
                         return local_dir
                 except Exception:
                     pass
                 print(
-                    f"[drive-cache] 检查/补齐 Google Drive 模型缓存：{{repo_id}}（已有文件自动复用，仅下载缺失文件）…",
+                    _l(
+                        f"[drive-cache] Checking/completing Google Drive model cache: {{repo_id}} (reusing cached files)…",
+                        f"[drive-cache] 检查/补齐 Google Drive 模型缓存：{{repo_id}}（已有文件自动复用，仅下载缺失文件）…",
+                    ),
                     flush=True,
                 )
                 result_dir = _orig_snap_dl(*args, **kwargs)
@@ -1130,12 +1154,18 @@ def _panel_run_load():
                 found.append(f"{{pretty}} ({{sz_str}})")
         if found:
             print(
-                f"[drive-cache] 已挂载 Google Drive 缓存（{{hf_dir}}），检测到已有模型：{{'、'.join(found[:6])}}；将优先从 Drive 加载",
+                _l(
+                    f"[drive-cache] Google Drive cache mounted ({{hf_dir}}), cached models: {{', '.join(found[:6])}}",
+                    f"[drive-cache] 已挂载 Google Drive 缓存（{{hf_dir}}），检测到已有模型：{{'、'.join(found[:6])}}；将优先从 Drive 加载",
+                ),
                 flush=True,
             )
         else:
             print(
-                f"[drive-cache] 已挂载 Google Drive 缓存（{{hf_dir}}），尚无已有模型，将首次从远端下载并保存到 Drive",
+                _l(
+                    f"[drive-cache] Google Drive cache mounted ({{hf_dir}}), no cached models yet; will download and cache to Drive",
+                    f"[drive-cache] 已挂载 Google Drive 缓存（{{hf_dir}}），尚无已有模型，将首次从远端下载并保存到 Drive",
+                ),
                 flush=True,
             )
 
@@ -1505,7 +1535,13 @@ def _panel_run_load():
                     if large and label:
                         dt = max(0.01, time.monotonic() - t0)
                         mbps = (written / (1024 * 1024)) / dt
-                        print(f"[drive-api] 已拉取 {{label}}（{{self._fmt_sz(written)}} · {{dt:.1f}}s · {{mbps:.0f}} MB/s）", flush=True)
+                        print(
+                            _l(
+                                f"[drive-api] Pulled {{label}} ({{self._fmt_sz(written)}} · {{dt:.1f}}s · {{mbps:.0f}} MB/s)",
+                                f"[drive-api] 已拉取 {{label}}（{{self._fmt_sz(written)}} · {{dt:.1f}}s · {{mbps:.0f}} MB/s）",
+                            ),
+                            flush=True,
+                        )
                     return written
                 except Exception as exc:
                     try:
@@ -1639,7 +1675,10 @@ def _panel_run_load():
             if pending:
                 if total_need >= 1024 * 1024:
                     print(
-                        f"[drive-api] 命中 Google Drive 缓存：{{repo_id}}/{{rel_target}}（{{self._fmt_sz(total_need)}}），正在拉取到 Colab 高速盘…",
+                        _l(
+                            f"[drive-api] Cache hit in Google Drive: {{repo_id}}/{{rel_target}} ({{self._fmt_sz(total_need)}}), pulling to Colab SSD…",
+                            f"[drive-api] 命中 Google Drive 缓存：{{repo_id}}/{{rel_target}}（{{self._fmt_sz(total_need)}}），正在拉取到 Colab 高速盘…",
+                        ),
                         flush=True,
                     )
                 for rel, info, dst in pending:
@@ -1689,7 +1728,10 @@ def _panel_run_load():
             if pending:
                 t0 = time.monotonic()
                 print(
-                    f"[drive-api] 命中 Google Drive 缓存：{{repo_id}}（待拉取 {{len(pending)}} 个文件，{{self._fmt_sz(total_bytes)}}），正在多线程拉取到 Colab 高速盘…",
+                    _l(
+                        f"[drive-api] Cache hit in Google Drive: {{repo_id}} ({{len(pending)}} files, {{self._fmt_sz(total_bytes)}}), pulling in parallel to Colab SSD…",
+                        f"[drive-api] 命中 Google Drive 缓存：{{repo_id}}（待拉取 {{len(pending)}} 个文件，{{self._fmt_sz(total_bytes)}}），正在多线程拉取到 Colab 高速盘…",
+                    ),
                     flush=True,
                 )
                 with _cf.ThreadPoolExecutor(max_workers=6) as pool:
@@ -1702,7 +1744,10 @@ def _panel_run_load():
                 dt = max(0.01, time.monotonic() - t0)
                 mbps = (total_bytes / (1024 * 1024)) / dt
                 print(
-                    f"[drive-api] Google Drive 缓存拉取完成：{{repo_id}}（{{self._fmt_sz(total_bytes)}}，总耗时 {{dt:.1f}}s，{{mbps:.0f}} MB/s）",
+                    _l(
+                        f"[drive-api] Pulled cache from Google Drive: {{repo_id}} ({{self._fmt_sz(total_bytes)}} in {{dt:.1f}}s, {{mbps:.0f}} MB/s)",
+                        f"[drive-api] Google Drive 缓存拉取完成：{{repo_id}}（{{self._fmt_sz(total_bytes)}}，总耗时 {{dt:.1f}}s，{{mbps:.0f}} MB/s）",
+                    ),
                     flush=True,
                 )
             if files_map:
@@ -1765,7 +1810,10 @@ def _panel_run_load():
 
             t0 = time.monotonic()
             _emit(
-                f"[drive-api] 正在将新下载的模型文件备份到 Google Drive：{{repo_id}}（{{len(to_upload)}} 个文件，{{self._fmt_sz(total_up_bytes)}}）…"
+                _l(
+                    f"[drive-api] Backing up newly downloaded weights to Google Drive: {{repo_id}} ({{len(to_upload)}} files, {{self._fmt_sz(total_up_bytes)}})…",
+                    f"[drive-api] 正在将新下载的模型文件备份到 Google Drive：{{repo_id}}（{{len(to_upload)}} 个文件，{{self._fmt_sz(total_up_bytes)}}）…",
+                )
             )
 
             def _up_one(item):
@@ -1775,7 +1823,10 @@ def _panel_run_load():
                 if sz >= 50 * 1024 * 1024:
                     dt_f = max(0.01, time.monotonic() - t_f)
                     _emit(
-                        f"[drive-api] 已备份 {{os.path.basename(rel)}} 到 Drive（{{self._fmt_sz(sz)}} · {{dt_f:.1f}}s · {{(sz / (1024*1024)) / dt_f:.0f}} MB/s）"
+                        _l(
+                            f"[drive-api] Backed up {{os.path.basename(rel)}} to Drive ({{self._fmt_sz(sz)}} · {{dt_f:.1f}}s · {{(sz / (1024*1024)) / dt_f:.0f}} MB/s)",
+                            f"[drive-api] 已备份 {{os.path.basename(rel)}} 到 Drive（{{self._fmt_sz(sz)}} · {{dt_f:.1f}}s · {{(sz / (1024*1024)) / dt_f:.0f}} MB/s）",
+                        )
                     )
                 return rel, fid, sz
 
@@ -1806,13 +1857,21 @@ def _panel_run_load():
                                 uploaded_since_flush = 0
                                 bytes_since_flush = 0
                             except Exception as mf_exc:
-                                _emit(f"[warn] 写入断点 manifest 失败（{{repo_id}}）：{{mf_exc}}")
+                                _emit(
+                                    _l(
+                                        f"[warn] Failed to flush checkpoint manifest ({{repo_id}}): {{mf_exc}}",
+                                        f"[warn] 写入断点 manifest 失败（{{repo_id}}）：{{mf_exc}}",
+                                    )
+                                )
                 if first_exc is not None:
                     raise first_exc
                 all_ok = True
                 dt = max(0.01, time.monotonic() - t0)
                 _emit(
-                    f"[drive-api] Google Drive 备份完成：{{repo_id}}（{{self._fmt_sz(total_up_bytes)}}，总耗时 {{dt:.1f}}s）"
+                    _l(
+                        f"[drive-api] Google Drive backup complete: {{repo_id}} ({{self._fmt_sz(total_up_bytes)}} in {{dt:.1f}}s)",
+                        f"[drive-api] Google Drive 备份完成：{{repo_id}}（{{self._fmt_sz(total_up_bytes)}}，总耗时 {{dt:.1f}}s）",
+                    )
                 )
             finally:
                 if all_ok:
@@ -1896,7 +1955,10 @@ def _panel_run_load():
                     markers_changed = bool(new_markers - markers)
                     if adopted_count > 0:
                         print(
-                            f"[drive-api] 复用 Drive 已有断点文件：{{repo_id}}（{{adopted_count}} 个文件，{{self._fmt_sz(adopted_bytes)}}，跳过重复上传）",
+                            _l(
+                                f"[drive-api] Resumed existing files on Drive: {{repo_id}} ({{adopted_count}} files, {{self._fmt_sz(adopted_bytes)}}, skipped re-upload)",
+                                f"[drive-api] 复用 Drive 已有断点文件：{{repo_id}}（{{adopted_count}} 个文件，{{self._fmt_sz(adopted_bytes)}}，跳过重复上传）",
+                            ),
                             flush=True,
                         )
                     if not to_upload and not markers_changed and adopted_count == 0:
@@ -1916,13 +1978,25 @@ def _panel_run_load():
                     else:
                         sync_plans.append(plan)
                 except Exception as plan_exc:
-                    print(f"[warn] 准备备份 {{repo_id}} 到 Google Drive 失败（不影响本次推理）：{{plan_exc}}", flush=True)
+                    print(
+                        _l(
+                            f"[warn] Failed to prepare Drive backup for {{repo_id}} (non-fatal): {{plan_exc}}",
+                            f"[warn] 准备备份 {{repo_id}} 到 Google Drive 失败（不影响本次推理）：{{plan_exc}}",
+                        ),
+                        flush=True,
+                    )
 
             for plan in sync_plans:
                 try:
                     self._execute_repo_sync(plan, background=False)
                 except Exception as sync_exc:
-                    print(f"[warn] 备份 {{plan['repo_id']}} 到 Google Drive 失败（不影响本次推理）：{{sync_exc}}", flush=True)
+                    print(
+                        _l(
+                            f"[warn] Failed to back up {{plan['repo_id']}} to Google Drive (non-fatal): {{sync_exc}}",
+                            f"[warn] 备份 {{plan['repo_id']}} 到 Google Drive 失败（不影响本次推理）：{{sync_exc}}",
+                        ),
+                        flush=True,
+                    )
 
             if not bg_plans:
                 return None
@@ -1930,12 +2004,19 @@ def _panel_run_load():
             bg_repo_ids = [p["repo_id"] for p in bg_plans]
             for rid in bg_repo_ids:
                 inflight_repos.add(rid)
-            summary = "、".join(
-                f"{{p['repo_id']}}（{{len(p['to_upload'])}} 个文件，{{self._fmt_sz(p['total_up_bytes'])}}）"
+            summary = (", " if not _is_zh else "、").join(
+                (
+                    f"{{p['repo_id']}} ({{len(p['to_upload'])}} files, {{self._fmt_sz(p['total_up_bytes'])}})"
+                    if not _is_zh
+                    else f"{{p['repo_id']}}（{{len(p['to_upload'])}} 个文件，{{self._fmt_sz(p['total_up_bytes'])}}）"
+                )
                 for p in bg_plans
             )
             print(
-                f"[drive-api] 模型体量较大（{{summary}}），已转入后台异步备份到 Google Drive，推理服务立即就绪（中途中断下次会自动断点续传）。",
+                _l(
+                    f"[drive-api] Large model backup ({{summary}}) moved to background thread; service is ready now (resumable on next run).",
+                    f"[drive-api] 模型体量较大（{{summary}}），已转入后台异步备份到 Google Drive，推理服务立即就绪（中途中断下次会自动断点续传）。",
+                ),
                 flush=True,
             )
 
@@ -1945,7 +2026,12 @@ def _panel_run_load():
                         try:
                             self._execute_repo_sync(plan, background=True)
                         except Exception as bg_exc:
-                            self._bg_log(f"[warn] 后台备份 {{plan['repo_id']}} 失败：{{bg_exc}}")
+                            self._bg_log(
+                                _l(
+                                    f"[warn] Background backup failed for {{plan['repo_id']}}: {{bg_exc}}",
+                                    f"[warn] 后台备份 {{plan['repo_id']}} 失败：{{bg_exc}}",
+                                )
+                            )
                 finally:
                     for rid in bg_repo_ids:
                         inflight_repos.discard(rid)
@@ -1985,10 +2071,22 @@ def _panel_run_load():
             if found and found.get("size") and int(found["size"]) == sz:
                 return
             try:
-                print(f"[drive-api] 正在备份权重 {{fname}}（{{self._fmt_sz(sz)}}）到 Google Drive…", flush=True)
+                print(
+                    _l(
+                        f"[drive-api] Backing up weight {{fname}} ({{self._fmt_sz(sz)}}) to Google Drive…",
+                        f"[drive-api] 正在备份权重 {{fname}}（{{self._fmt_sz(sz)}}）到 Google Drive…",
+                    ),
+                    flush=True,
+                )
                 self._upload_file_resumable(ul_id, fname, local_path, existing_file_id=found["id"] if found else None)
             except Exception as exc:
-                print(f"[warn] 备份 {{fname}} 到 Google Drive 失败：{{exc}}", flush=True)
+                print(
+                    _l(
+                        f"[warn] Failed to back up {{fname}} to Google Drive: {{exc}}",
+                        f"[warn] 备份 {{fname}} 到 Google Drive 失败：{{exc}}",
+                    ),
+                    flush=True,
+                )
 
     def _install_drive_api_hf_shim(client):
         try:
@@ -2044,9 +2142,21 @@ def _panel_run_load():
                         if hit_drive and os.path.isfile(hit_drive) and os.path.getsize(hit_drive) > 0:
                             return hit_drive
                 except Exception as pull_exc:
-                    print(f"[warn] 从 Google Drive 拉取 {{repo_id}}/{{filename}} 失败，回退远端下载：{{pull_exc}}", flush=True)
+                    print(
+                        _l(
+                            f"[warn] Failed to pull {{repo_id}}/{{filename}} from Google Drive; falling back to remote download: {{pull_exc}}",
+                            f"[warn] 从 Google Drive 拉取 {{repo_id}}/{{filename}} 失败，回退远端下载：{{pull_exc}}",
+                        ),
+                        flush=True,
+                    )
                 if str(filename).endswith((".gguf", ".safetensors", ".bin", ".pt", ".onnx")):
-                    print(f"[drive-api] Google Drive 未缓存 {{repo_id}}/{{filename}}，正在从远端下载并同步到 Drive…", flush=True)
+                    print(
+                        _l(
+                            f"[drive-api] {{repo_id}}/{{filename}} not cached in Google Drive; downloading and syncing to Drive…",
+                            f"[drive-api] Google Drive 未缓存 {{repo_id}}/{{filename}}，正在从远端下载并同步到 Drive…",
+                        ),
+                        flush=True,
+                    )
                 active.mark_touched(repo_id)
             return _orig_hf_dl(*args, **kwargs)
 
@@ -2076,8 +2186,20 @@ def _panel_run_load():
                         if is_complete:
                             return _orig_snap_dl(*args, **local_kw)
                     except Exception as pull_exc:
-                        print(f"[warn] 从 Google Drive 拉取 {{repo_id}} 失败，回退远端下载：{{pull_exc}}", flush=True)
-                    print(f"[drive-api] Google Drive 尚未完整缓存 {{repo_id}}，正在从远端补齐并同步到 Drive…", flush=True)
+                        print(
+                            _l(
+                                f"[warn] Failed to pull {{repo_id}} from Google Drive; falling back to remote download: {{pull_exc}}",
+                                f"[warn] 从 Google Drive 拉取 {{repo_id}} 失败，回退远端下载：{{pull_exc}}",
+                            ),
+                            flush=True,
+                        )
+                    print(
+                        _l(
+                            f"[drive-api] {{repo_id}} not fully cached in Google Drive; downloading missing files and syncing to Drive…",
+                            f"[drive-api] Google Drive 尚未完整缓存 {{repo_id}}，正在从远端补齐并同步到 Drive…",
+                        ),
+                        flush=True,
+                    )
                     active.mark_touched(repo_id, marker_name=marker)
                 return _orig_snap_dl(*args, **kwargs)
 
@@ -2220,7 +2342,13 @@ def _panel_run_load():
                 try:
                     _drive_client.pull_snapshot(model_name, "sglang")
                 except Exception as _sg_exc:
-                    print(f"[warn] sglang 预拉取 Google Drive 缓存失败：{{_sg_exc}}", flush=True)
+                    print(
+                        _l(
+                            f"[warn] sglang Google Drive cache prefetch failed: {{_sg_exc}}",
+                            f"[warn] sglang 预拉取 Google Drive 缓存失败：{{_sg_exc}}",
+                        ),
+                        flush=True,
+                    )
             cache_source = "drive" if (_drive_client.hit_any or _has_preexisting_drive_cache()) else "hub"
         else:
             cache_source = "drive" if _has_preexisting_drive_cache() else "hub"
@@ -2947,6 +3075,7 @@ def build_return_script(
     max_json_bytes: int = 8 * 1024 * 1024,
     max_artifact_bytes: int = 64 * 1024 * 1024,
     chunk_bytes: int = 65536,
+    locale: str = "en",
 ) -> str:
     """Build a self-contained remote script to serialize _PANEL_OUTPUT and artifacts."""
     if isinstance(max_json_bytes, bool) or not isinstance(max_json_bytes, int) or max_json_bytes <= 0:
@@ -2956,6 +3085,7 @@ def build_return_script(
     if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes <= 0:
         raise ValueError("chunk_bytes must be a positive integer.")
     guess_kind_indented = textwrap.indent(_GUESS_KIND_SNIPPET, "    ")
+    is_zh = str(locale or "en").strip().lower().startswith("zh")
 
     return f"""\
 def _panel_run_return():
@@ -2968,6 +3098,7 @@ def _panel_run_return():
     import time
     import uuid
 
+    _is_zh = {is_zh!r}
     max_json_bytes = {max_json_bytes!r}
     max_artifact_bytes = {max_artifact_bytes!r}
     chunk_bytes = {chunk_bytes!r}
@@ -3175,9 +3306,23 @@ def _panel_run_return():
                                 _out_dir = f"{{_disp_root}}/outputs/{{_job_folder_name}}"
                             if _uploaded_cnt:
                                 out["_drive_synced_dir"] = _out_dir
-                                print(f"[drive-api] 已同步 {{_uploaded_cnt}} 个输出文件到 Google Drive：{{_out_dir}}", flush=True)
+                                print(
+                                    (
+                                        f"[drive-api] 已同步 {{_uploaded_cnt}} 个输出文件到 Google Drive：{{_out_dir}}"
+                                        if _is_zh
+                                        else f"[drive-api] Synced {{_uploaded_cnt}} output file(s) to Google Drive: {{_out_dir}}"
+                                    ),
+                                    flush=True,
+                                )
                 except Exception as _up_err:
-                    print(f"[warn] 同步输出产物到 Google Drive 失败：{{_up_err}}", flush=True)
+                    print(
+                        (
+                            f"[warn] 同步输出产物到 Google Drive 失败：{{_up_err}}"
+                            if _is_zh
+                            else f"[warn] Failed to sync output artifacts to Google Drive: {{_up_err}}"
+                        ),
+                        flush=True,
+                    )
         finally:
             _raw_da = None
             globals().pop("_drive_api_auth_json", None)

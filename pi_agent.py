@@ -653,6 +653,7 @@ class PiAssistant:
         self.bridge_runner = bridge_runner or _run_embedded_bridge
         self.timeout = float(timeout)
         self._activity_lock = threading.Lock()
+        self._activity_locale: str = "en"
         self._activity: dict = {
             "running": False,
             "target_id": None,
@@ -677,9 +678,11 @@ class PiAssistant:
                 "error": self._activity["error"],
             }
 
-    def _begin_activity(self, target_id: str | None, label: str) -> None:
+    def _begin_activity(self, target_id: str | None, label: str, *, locale: str = "en") -> None:
         now = datetime.now().strftime("%H:%M:%S")
+        lang = normalize_locale(locale)
         with self._activity_lock:
+            self._activity_locale = lang
             self._activity = {
                 "running": True,
                 "target_id": target_id,
@@ -704,6 +707,7 @@ class PiAssistant:
 
     def _handle_bridge_event(self, ev: dict) -> None:
         etype = ev.get("type")
+        lang = self._activity_locale
         if etype == "delta":
             chunk = str(ev.get("text") or "")
             if not chunk:
@@ -714,28 +718,45 @@ class PiAssistant:
         elif etype == "tool_start":
             tool = str(ev.get("tool") or "")
             detail = str(ev.get("detail") or "").strip()
-            msg = f"调用 {tool}：{detail}" if detail else f"调用 {tool}"
+            if lang == "zh":
+                msg = f"调用 {tool}：{detail}" if detail else f"调用 {tool}"
+            else:
+                msg = f"Calling {tool}: {detail}" if detail else f"Calling {tool}"
             self._push_activity("tool_start", msg)
         elif etype == "tool_end":
             tool = str(ev.get("tool") or "")
             if ev.get("ok") is False:
-                err = str(ev.get("error") or "失败")
-                self._push_activity("tool_error", f"{tool} 失败：{err}")
+                err = str(ev.get("error") or ("失败" if lang == "zh" else "failed"))
+                msg = f"{tool} 失败：{err}" if lang == "zh" else f"{tool} failed: {err}"
+                self._push_activity("tool_error", msg)
             else:
-                self._push_activity("tool_end", f"{tool} 完成")
+                msg = f"{tool} 完成" if lang == "zh" else f"{tool} done"
+                self._push_activity("tool_end", msg)
         elif etype == "status":
-            self._push_activity("status", str(ev.get("text") or ""))
+            code = ev.get("code")
+            if code == "model_connected" and ev.get("model"):
+                model_ref = str(ev.get("model"))
+                msg = f"已连接模型 {model_ref}" if lang == "zh" else f"Connected to {model_ref}"
+                self._push_activity("status", msg)
+            elif code == "retry" and ev.get("attempt") is not None:
+                att = ev.get("attempt")
+                mx = ev.get("max_attempts")
+                msg = f"请求重试 {att}/{mx}" if lang == "zh" else f"Retrying request {att}/{mx}"
+                self._push_activity("status", msg)
+            else:
+                self._push_activity("status", str(ev.get("text") or ""))
 
     def _end_activity(self, *, error: str | None = None) -> None:
         now = datetime.now().strftime("%H:%M:%S")
         with self._activity_lock:
+            lang = self._activity_locale
             self._activity["running"] = False
             self._activity["finished_at"] = now
             if error:
                 self._activity["error"] = _redact(error)[:400]
                 self._activity["events"].append({"kind": "error", "text": _redact(error)[:300], "time": now})
             else:
-                self._activity["events"].append({"kind": "done", "text": "完成", "time": now})
+                self._activity["events"].append({"kind": "done", "text": "完成" if lang == "zh" else "Done", "time": now})
 
     def _call_bridge(self, payload: dict, *, timeout: float | None = None, on_event=None) -> dict:
         effective_timeout = self.timeout if timeout is None else float(timeout)
@@ -796,6 +817,7 @@ class PiAssistant:
         thinking_level: str | None = None,
         studio_api: dict | None = None,
         images: list[dict] | None = None,
+        locale: str = "en",
     ) -> tuple[str, dict]:
         payload: dict = {
             "cmd": "chat",
@@ -803,6 +825,7 @@ class PiAssistant:
             "session_id": session_id,
             "system_prompt": sys_prompt,
             "message": message,
+            "locale": normalize_locale(locale),
         }
         if images:
             payload["images"] = images
@@ -856,7 +879,11 @@ class PiAssistant:
         parts.append("User Message:\n" + cleaned_message)
         user_prompt = "\n\n".join(parts)
 
-        self._begin_activity(None, f"Handling: {cleaned_message[:60]}" if lang == "en" else f"处理请求：{cleaned_message[:60]}")
+        self._begin_activity(
+            None,
+            f"Handling: {cleaned_message[:60]}" if lang == "en" else f"处理请求：{cleaned_message[:60]}",
+            locale=lang,
+        )
         try:
             raw_text, res = self._invoke_chat(
                 "studio-global",
@@ -867,6 +894,7 @@ class PiAssistant:
                 thinking_level=thinking_level,
                 studio_api=studio_api,
                 images=images or None,
+                locale=lang,
             )
         except Exception as exc:
             self._end_activity(error=str(exc))
@@ -924,7 +952,11 @@ class PiAssistant:
             raise Problem(400, "对话内容不能超过 32 KiB。", code="message_too_large")
 
         nb = self.store.get(nb_id)
-        self._begin_activity(nb_id, f"Processing: {cleaned_message[:60]}" if lang == "en" else f"处理：{cleaned_message[:60]}")
+        self._begin_activity(
+            nb_id,
+            f"Processing: {cleaned_message[:60]}" if lang == "en" else f"处理：{cleaned_message[:60]}",
+            locale=lang,
+        )
         try:
             resolved_docs = model_docs
             doc_warning: str | None = None
@@ -967,6 +999,7 @@ class PiAssistant:
                 thinking_level=thinking_level,
                 studio_api=studio_api,
                 images=images or None,
+                locale=lang,
             )
             try:
                 assistant_msg, patch = extract_notebook_json(raw_text)
@@ -990,6 +1023,7 @@ class PiAssistant:
                     model=model,
                     thinking_level=thinking_level,
                     studio_api=studio_api,
+                    locale=lang,
                 )
                 try:
                     assistant_msg, patch = extract_notebook_json(repair_text)
@@ -1015,7 +1049,7 @@ class PiAssistant:
             if patch is not None and nb_id not in deleted_ids:
                 self.store.update(nb_id, patch)
                 if not assistant_msg:
-                    assistant_msg = "已更新 Notebook 配置。"
+                    assistant_msg = "Updated Notebook configuration." if lang == "en" else "已更新 Notebook 配置。"
 
             if nb_id not in deleted_ids:
                 effective_nb_id = nb_id

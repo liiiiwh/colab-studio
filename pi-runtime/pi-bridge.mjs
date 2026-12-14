@@ -659,6 +659,7 @@ function buildStudioTools(studioApi, tracker) {
 }
 
 async function handleChat(req) {
+  const isZh = String(req.locale || "en").trim().toLowerCase().startsWith("zh");
   const agentDir = ensureAgentDir(req.agent_dir);
   const authPath = path.join(agentDir, "auth.json");
   const modelsPath = path.join(agentDir, "models.json");
@@ -691,7 +692,9 @@ async function handleChat(req) {
       return {
         ok: false,
         code: "pi_model_not_found",
-        error: `未找到模型 ${defProvider}/${defModel}，请检查模型配置。`,
+        error: isZh
+          ? `未找到模型 ${defProvider}/${defModel}，请检查模型配置。`
+          : `Model ${defProvider}/${defModel} not found; check Model Settings.`,
       };
     }
     const auth = await modelRuntime.getAuth(candidate);
@@ -699,7 +702,9 @@ async function handleChat(req) {
       return {
         ok: false,
         code: "pi_model_not_configured",
-        error: `提供商 ${defProvider} 未配置 API Key，请在模型配置中填写密钥。`,
+        error: isZh
+          ? `提供商 ${defProvider} 未配置 API Key，请在模型配置中填写密钥。`
+          : `Provider ${defProvider} has no API key configured; add one in Model Settings.`,
       };
     }
     resolvedModel = candidate;
@@ -714,7 +719,9 @@ async function handleChat(req) {
     return {
       ok: false,
       code: "pi_model_not_configured",
-      error: "未配置可用模型，请先在设置中配置提供商与 API Key。",
+      error: isZh
+        ? "未配置可用模型，请先在设置中配置提供商与 API Key。"
+        : "No available model configured; set a provider and API key in Model Settings.",
     };
   }
 
@@ -766,9 +773,12 @@ async function handleChat(req) {
     sessionManager,
   });
 
+  const modelRef = `${resolvedModel.provider}/${resolvedModel.id}`;
   emitEvent({
     type: "status",
-    text: `已连接模型 ${resolvedModel.provider}/${resolvedModel.id}`,
+    code: "model_connected",
+    model: modelRef,
+    text: isZh ? `已连接模型 ${modelRef}` : `Connected to ${modelRef}`,
   });
 
   const unsubscribe = session.subscribe((ev) => {
@@ -778,7 +788,13 @@ async function handleChat(req) {
         emitEvent({ type: "delta", text: ev.assistantMessageEvent.delta });
       }
     } else if (ev.type === "auto_retry_start") {
-      emitEvent({ type: "status", text: `请求重试 ${ev.attempt}/${ev.maxAttempts}` });
+      emitEvent({
+        type: "status",
+        code: "retry",
+        attempt: ev.attempt,
+        max_attempts: ev.maxAttempts,
+        text: isZh ? `请求重试 ${ev.attempt}/${ev.maxAttempts}` : `Retrying request ${ev.attempt}/${ev.maxAttempts}`,
+      });
     }
   });
 
@@ -803,7 +819,7 @@ async function handleChat(req) {
       return {
         ok: false,
         code: "pi_failed",
-        error: lastAssistant.errorMessage || "模型调用返回错误。",
+        error: lastAssistant.errorMessage || (isZh ? "模型调用返回错误。" : "Model returned an error."),
       };
     }
     const text = (session.getLastAssistantText() || "").trim();
@@ -811,7 +827,7 @@ async function handleChat(req) {
       return {
         ok: false,
         code: "pi_empty_response",
-        error: "模型未返回文本内容。",
+        error: isZh ? "模型未返回文本内容。" : "Model returned an empty response.",
       };
     }
     return {

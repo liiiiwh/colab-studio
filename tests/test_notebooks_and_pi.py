@@ -919,7 +919,7 @@ class TestPiParsingAndAssistant(unittest.TestCase):
         self.assertEqual(len(calls_json), 2)
         self.assertTrue(res2["updated"])
         self.assertEqual(res2["notebook"]["title"], "修复后的标题")
-        self.assertEqual(res2["assistant_message"], "已更新 Notebook 配置。")
+        self.assertEqual(res2["assistant_message"], "Updated Notebook configuration.")
 
     def test_chat_repair_failure_preserves_prior_notebook_intact(self):
         before = self.store.update(self.nb["id"], {"title": "稳定版本", "runner": "custom", "run_code": "RESULT = 42\n"})
@@ -1393,6 +1393,37 @@ class TestPiParsingAndAssistant(unittest.TestCase):
         self.assertIn("print('hello')", captured[0]["message"])
         self.assertNotIn("hf_SECRETTOKEN999999", captured[0]["message"])
         self.assertIn("[Attachments: shot.png, demo.py]", res["chat_history"][-2]["content"])
+
+    def test_pi_activity_events_follow_active_locale_en_and_zh(self):
+        def fake_bridge(payload, timeout=180.0, on_event=None):
+            if on_event:
+                on_event({"type": "status", "code": "model_connected", "model": "deepseek/deepseek-flash", "text": "Connected"})
+                on_event({"type": "tool_start", "tool": "list_jobs", "detail": ""})
+                on_event({"type": "tool_end", "tool": "list_jobs", "ok": True})
+                on_event({"type": "tool_start", "tool": "update_notebook", "detail": "nb-1"})
+                on_event({"type": "tool_end", "tool": "update_notebook", "ok": False, "error": "boom"})
+            return {"ok": True, "text": "Done.", "tool_calls": []}
+
+        nb = self.store.create({"title": "Locale Activity"})
+        pi = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-loc", bridge_runner=fake_bridge)
+
+        pi.chat(nb["id"], "Optimize preview", locale="en")
+        en_texts = [e["text"] for e in pi.get_activity()["events"]]
+        self.assertIn("Connected to deepseek/deepseek-flash", en_texts)
+        self.assertIn("Calling list_jobs", en_texts)
+        self.assertIn("list_jobs done", en_texts)
+        self.assertIn("Calling update_notebook: nb-1", en_texts)
+        self.assertIn("update_notebook failed: boom", en_texts)
+        self.assertIn("Done", en_texts)
+
+        pi.chat(nb["id"], "优化预览", locale="zh")
+        zh_texts = [e["text"] for e in pi.get_activity()["events"]]
+        self.assertIn("已连接模型 deepseek/deepseek-flash", zh_texts)
+        self.assertIn("调用 list_jobs", zh_texts)
+        self.assertIn("list_jobs 完成", zh_texts)
+        self.assertIn("调用 update_notebook：nb-1", zh_texts)
+        self.assertIn("update_notebook 失败：boom", zh_texts)
+        self.assertIn("完成", zh_texts)
 
 
 if __name__ == "__main__":
