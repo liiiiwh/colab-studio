@@ -961,10 +961,7 @@ summary {
   flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 0.35rem;
-  padding: 0.55rem 0.75rem;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-subtle);
+  gap: 0.3rem;
 }
 
 .pi-session-bar {
@@ -974,8 +971,6 @@ summary {
   background: var(--surface-subtle);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
   min-width: 0;
 }
 
@@ -990,7 +985,7 @@ summary {
 
 .pi-auto-test-check {
   flex-shrink: 0;
-  font-size: 0.74rem;
+  font-size: 0.76rem;
   color: var(--text-secondary);
   gap: 0.3rem;
   white-space: nowrap;
@@ -1083,7 +1078,7 @@ summary {
 
 .chat-composer {
   flex-shrink: 0;
-  padding: 0.65rem 0.75rem;
+  padding: 0.6rem 0.75rem 0.65rem;
   border-top: 1px solid var(--border);
   background: var(--surface);
   display: flex;
@@ -1091,16 +1086,26 @@ summary {
   gap: 0.45rem;
 }
 
-.chat-composer-row {
+.chat-composer-footer {
   display: flex;
-  align-items: flex-end;
-  gap: 0.4rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
   width: 100%;
 }
 
+.chat-composer-tools {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .chat-composer textarea {
-  flex: 1;
-  min-height: 2.6rem;
+  width: 100%;
+  min-height: 3rem;
   max-height: 9rem;
   resize: vertical;
   font-family: var(--font-sans);

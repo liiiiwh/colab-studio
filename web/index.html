@@ -373,10 +373,6 @@
         </div>
         <div class="pi-session-bar">
           <span id="pi-session-badge" class="pi-session-badge" data-i18n="pi.globalSession">Global Session</span>
-          <label class="check-inline pi-auto-test-check" id="pi-auto-gpu-test-label">
-            <input id="pi-auto-gpu-test" type="checkbox" checked>
-            <span data-i18n="pi.autoGpuTest">Auto GPU Test</span>
-          </label>
         </div>
 
         <section id="pi-config-panel" class="pi-config-panel" hidden>
@@ -462,22 +458,27 @@
           </details>
         </section>
 
-        <div id="chat-chips" class="chip-row">
-          <button type="button" class="chip" data-chip="adapt" data-i18n="chip.adapt">Adapt Model</button>
-          <button type="button" class="chip" data-chip="controls" data-i18n="chip.controls">Add Controls</button>
-          <button type="button" class="chip" data-chip="train" data-i18n="chip.train">Switch to Train</button>
-          <button type="button" class="chip" data-chip="fix" data-i18n="chip.fix">Fix Error</button>
-        </div>
-
         <div id="chat-thread" class="chat-thread"></div>
         <div id="chat-loading" class="chat-loading" hidden data-i18n="pi.thinkingNow">Pi is working…</div>
 
         <form id="chat-form" class="chat-composer">
+          <div id="chat-chips" class="chip-row">
+            <button type="button" class="chip" data-chip="adapt" data-i18n="chip.adapt">Adapt Model</button>
+            <button type="button" class="chip" data-chip="controls" data-i18n="chip.controls">Add Controls</button>
+            <button type="button" class="chip" data-chip="train" data-i18n="chip.train">Switch to Train</button>
+            <button type="button" class="chip" data-chip="fix" data-i18n="chip.fix">Fix Error</button>
+          </div>
           <div id="chat-attachments" class="attach-strip" hidden></div>
-          <div class="chat-composer-row">
-            <input id="chat-attach-input" type="file" multiple hidden>
-            <button id="btn-chat-attach" type="button" class="quiet small" data-i18n="btn.attach" title="Attach image or file">Attach</button>
-            <textarea id="chat-input" rows="2" placeholder="Ask Pi, or paste text/image/file…" data-i18n-placeholder="chat.placeholder"></textarea>
+          <textarea id="chat-input" rows="2" placeholder="Ask Pi, or paste text/image/file…" data-i18n-placeholder="chat.placeholder"></textarea>
+          <div class="chat-composer-footer">
+            <div class="chat-composer-tools">
+              <input id="chat-attach-input" type="file" multiple hidden>
+              <button id="btn-chat-attach" type="button" class="quiet small" data-i18n="btn.attach" title="Attach image or file">Attach</button>
+              <label class="check-inline pi-auto-test-check" id="pi-auto-gpu-test-label">
+                <input id="pi-auto-gpu-test" type="checkbox" checked>
+                <span data-i18n="pi.autoGpuTest">Auto GPU Test</span>
+              </label>
+            </div>
             <button id="btn-chat-send" type="submit" class="small" data-i18n="btn.send">Send</button>
           </div>
         </form>
