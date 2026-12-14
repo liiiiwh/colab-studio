@@ -234,6 +234,7 @@
               <div id="hud-grid" class="hud-grid"></div>
             </div>
 
+            <div id="pi-autofix-banner" class="banner banner-info" role="status" hidden></div>
             <div id="drive-auth-slot"></div>
             <div id="job-error-slot"></div>
             <div id="job-output-slot"></div>
@@ -372,6 +373,10 @@
         </div>
         <div class="pi-session-bar">
           <span id="pi-session-badge" class="pi-session-badge" data-i18n="pi.globalSession">Global Session</span>
+          <label class="check-inline pi-auto-test-check" id="pi-auto-gpu-test-label">
+            <input id="pi-auto-gpu-test" type="checkbox" checked>
+            <span data-i18n="pi.autoGpuTest">Auto GPU Test</span>
+          </label>
         </div>
 
         <section id="pi-config-panel" class="pi-config-panel" hidden>
@@ -399,6 +404,11 @@
                 <option value="high">high</option>
                 <option value="xhigh">xhigh</option>
               </select>
+            </div>
+
+            <div class="pi-field">
+              <label for="pi-timeout" data-i18n="pi.timeout">Timeout (s, 0 = Unlimited)</label>
+              <input id="pi-timeout" type="number" min="0" max="86400" step="1" value="0" placeholder="0 (unlimited)" data-i18n-placeholder="pi.timeoutPlaceholder">
             </div>
 
             <div class="pi-field">

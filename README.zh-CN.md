@@ -10,7 +10,7 @@
 | --- | --- |
 | **多 GPU 并发与跨 Notebook 复用已有 GPU** | 支持同时运行多个 Notebook 与多台 Colab GPU（`T4`、`L4`、`A100`、`H100`、`G4`，刷新自动同步 Colab 新增可用 GPU）。内置显存预检、`AUTO` 自动轮询换卡、HTTP 503 自动排队、默认一直保活、实时 CU 剩余可用时长；当已有显存足够的运行中 GPU 时，可在其他 Notebook 直接选择**复用现有 GPU**（仅重启远程内核清显存、不释放 VM，避免释放后重新排队抢不到卡）。 |
 | **Google Drive 持久化模型缓存（免逐机弹窗授权）** | 通过 Drive API v3 直接在 Google Drive 与 Colab 高速 NVMe 盘之间拉取/备份 Hugging Face 权重，免每次开机浏览器授权，支持断点扫描跳过重传、增量 manifest 落盘，以及大权重（> 2 GB）后台异步上传。 |
-| **内置 Pi Agent 自动适配与零 CU 预检自查** | 支持粘贴或拖拽图片、代码文件、Hugging Face 仓库地址或需求描述。Pi 可免下载直读 `.safetensors` 权重头与 `model_index.json`，在开卡前**零 CU 干跑比对权重键名**并校验 PyPI 依赖、HF 可达性、FP32 显存 OOM 与缓存写入陷阱，自动生成 `load_code`/`run_code`、输入表单、实时 HUD 与交互式输出预览，并支持在暖机上自动实测修复。 |
+| **内置 Pi Agent 自动适配、预检自查与测试自修复** | 支持粘贴或拖拽图片、代码文件、Hugging Face 仓库地址或需求描述。Pi 可直读 `.safetensors` 权重头、`model_index.json` 与 GitHub 源码，在开卡前**零 CU 预检**权重映射、PyPI/HF 依赖与常见脚本陷阱；暖机上可 1 秒只读探针诊断，在你点击**执行测试**出现报错或日志异常时自动读取日志、更新 Notebook 并弹窗提醒，支持会话栏一键开关**自动 GPU 实测**及模型配置中自定义超时（默认 `0` 不限时）。 |
 | **富媒体沙箱交互预览** | 独立沙箱预览画布，支持 Agent 自定义 HTML/CSS/JS、Canvas、SVG、音视频、图片、折叠代码/JSON 预览以及内置 3D `.glb` 交互式模型查看器。 |
 | **脚本热修改与纯业务 API** | 支持在 Web 界面直接查看和修改 Notebook 脚本并复用当前暖 GPU 热重载；外部业务应用可通过 `POST /api/notebooks/{id}/run` 或 OpenAI 兼容接口 `/v1/chat/completions` 直接调用，无需传入 GPU/Drive/保活配置。 |
 | **跨设备自动同步与中英文切换** | 设置、Notebooks 与每个项目的 Pi 会话自动同步到你的 Google Drive；右上角一键切换英文（默认）与简体中文，Pi Agent 回复与运行日志同步跟随当前语言。 |

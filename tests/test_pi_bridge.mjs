@@ -50,16 +50,18 @@ test("pi-bridge configure persists native auth.json, settings.json, and custom m
       default_provider: "openai",
       default_model: "gpt-4o-mini",
       default_thinking_level: "low",
+      chat_timeout_seconds: 900,
     });
     assert.equal(res1.ok, true);
     assert.equal(res1.settings.defaultProvider, "openai");
     assert.equal(res1.settings.defaultModel, "gpt-4o-mini");
     assert.equal(res1.settings.defaultThinkingLevel, "low");
+    assert.equal(res1.settings.chatTimeoutSeconds, 900);
     assert.ok(res1.configured_providers.includes("openai"));
     // Secret key must NEVER be echoed back in catalog JSON
     assert.ok(!JSON.stringify(res1).includes("sk-secret-key-987654"));
 
-    // Custom OpenAI-compatible provider persisted in native models.json
+    // Custom OpenAI-compatible provider persisted in native models.json (and preserves chatTimeoutSeconds)
     const res2 = runBridge({
       cmd: "configure",
       agent_dir: tmp,
@@ -75,6 +77,16 @@ test("pi-bridge configure persists native auth.json, settings.json, and custom m
       default_model: "deepseek-r1",
     });
     assert.equal(res2.ok, true);
+    assert.equal(res2.settings.chatTimeoutSeconds, 900);
+
+    // Reset timeout to 0 (unlimited)
+    const resResetTo = runBridge({
+      cmd: "configure",
+      agent_dir: tmp,
+      chat_timeout_seconds: 0,
+    });
+    assert.equal(resResetTo.ok, true);
+    assert.equal(resResetTo.settings.chatTimeoutSeconds, 0);
     assert.ok(!JSON.stringify(res2).includes("sk-proxy-secret-111"));
     const customProv = res2.providers.find((p) => p.id === "my-proxy");
     assert.ok(customProv);

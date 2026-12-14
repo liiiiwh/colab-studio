@@ -950,6 +950,47 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(st_pr, 200, pr_raw.decode())
         self.assertEqual(json.loads(pr_raw)["stdout"], "probed\n")
 
+        # Verify pi_auto_gpu_test setting persists and defaults auto_gpu_test on /api/notebooks/<id>/chat
+        st_set0, _, set0 = self._req("/api/settings", headers=auth)
+        self.assertEqual(st_set0, 200)
+        self.assertTrue(json.loads(set0)["pi_auto_gpu_test"])
+
+        st_set1, _, set1 = self._req(
+            "/api/settings",
+            method="PUT",
+            headers=auth,
+            body={"pi_auto_gpu_test": False},
+        )
+        self.assertEqual(st_set1, 200)
+        self.assertFalse(json.loads(set1)["settings"]["pi_auto_gpu_test"])
+
+        seen_chat_flags = []
+        orig_chat = self.server.pi.chat
+
+        def fake_chat(nb_id, msg, **kw):
+            seen_chat_flags.append(kw.get("auto_gpu_test"))
+            return {"notebook": self.server.notebooks.get(nb_id), "assistant_message": "ok", "updated": False}
+
+        self.server.pi.chat = fake_chat
+        try:
+            st_c1, _, _ = self._req(
+                f"/api/notebooks/{nb_c}/chat",
+                method="POST",
+                headers=auth,
+                body={"message": "check"},
+            )
+            self.assertEqual(st_c1, 200)
+            st_c2, _, _ = self._req(
+                f"/api/notebooks/{nb_c}/chat",
+                method="POST",
+                headers=auth,
+                body={"message": "test", "auto_gpu_test": True},
+            )
+            self.assertEqual(st_c2, 200)
+            self.assertEqual(seen_chat_flags, [False, True])
+        finally:
+            self.server.pi.chat = orig_chat
+
 
 if __name__ == "__main__":
     unittest.main()

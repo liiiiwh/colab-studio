@@ -1535,6 +1535,39 @@ class ErrorVisibilityTests(unittest.TestCase):
         )
         self.assertTrue(any("正在直连 Google Drive API 缓存" in line for line in logs_zh), logs_zh)
 
+    def test_wait_ws_handshake_handles_slow_connect_and_dead_thread(self):
+        # 1. Slow handshake finishes while connection_thread is still alive -> returns True promptly
+        ready = threading.Event()
+
+        def _slow_open():
+            time.sleep(0.08)
+            ready.set()
+
+        t_live = threading.Thread(target=_slow_open, daemon=True)
+        t_live.start()
+
+        class _SlowWs:
+            connection_ready = ready
+            connection_thread = t_live
+            shutting_down = False
+
+        self.assertTrue(kernel_step._wait_ws_handshake(_SlowWs(), max_wait=2.0))
+        t_live.join(timeout=1.0)
+
+        # 2. Dead connection_thread exits immediately without waiting for max_wait
+        t_dead = threading.Thread(target=lambda: None, daemon=True)
+        t_dead.start()
+        t_dead.join(timeout=1.0)
+
+        class _DeadWs:
+            connection_ready = threading.Event()
+            connection_thread = t_dead
+            shutting_down = False
+
+        t0 = time.monotonic()
+        self.assertFalse(kernel_step._wait_ws_handshake(_DeadWs(), max_wait=5.0))
+        self.assertLess(time.monotonic() - t0, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

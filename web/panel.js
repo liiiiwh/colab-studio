@@ -384,10 +384,13 @@
     "btn.modelConfig": ["Model", "模型配置"],
     "btn.clear": ["Clear", "清空"],
     "pi.globalSession": ["Global Session", "全局会话"],
+    "pi.autoGpuTest": ["Auto GPU Test", "自动 GPU 实测"],
     "pi.provider": ["Provider", "提供商"],
     "pi.model": ["Model", "模型"],
     "pi.modelCustomPlaceholder": ["Or enter model ID", "或输入模型 ID"],
     "pi.thinking": ["Thinking", "思考强度"],
+    "pi.timeout": ["Timeout (s, 0 = Unlimited)", "超时限制（秒，0 不限时）"],
+    "pi.timeoutPlaceholder": ["0 (unlimited)", "0（不限时）"],
     "pi.apiKeyPlaceholder": ["Enter API Key", "输入 API Key"],
     "btn.saveConfig": ["Save Config", "保存配置"],
     "btn.clearKey": ["Clear Key", "清除密钥"],
@@ -490,7 +493,7 @@
         ? rawValues[key]
         : field.default;
 
-      if (type === "number" || type === "slider" || type === "range") {
+      if (type === "number" || type === "slider" || type === "range" || type === "seed") {
         const str = rawVal === undefined || rawVal === null ? "" : String(rawVal).trim();
         if (!str) {
           if (field.required) throw new Error(L(`Please enter ${label}`, `请填写 ${label}`));
@@ -1094,6 +1097,105 @@
     };
   }
 
+  const AUTO_DIAGNOSE_SKIP_ERROR_CODES = new Set([
+    "drive_auth_required",
+    "insufficient_vram",
+    "runtime_limit_reached",
+    "no_warm_runtime",
+    "cleanup_pending",
+    "reuse_runtime_busy",
+    "reuse_runtime_not_found",
+    "reuse_runtime_reclaimed",
+    "auth_required",
+    "cancelled",
+  ]);
+  const MEDIA_OUTPUT_TYPES = new Set(["image", "video", "audio", "3d"]);
+  const LOG_ANOMALY_RULES = [
+    {
+      re: /dropped unsupported pipeline args?:\s*(\[[^\]]+\])/i,
+      describe: (m) => L(`pipeline dropped args ${m[1]}`, `Pipeline 丢弃了不支持的参数 ${m[1]}`),
+    },
+    {
+      re: /audio written:\s*(?:0|1)\s*hz\b/i,
+      describe: () => L("audio sample rate corrupted (0/1 Hz)", "音频采样率异常（0/1 Hz）"),
+    },
+    {
+      re: /encode_video via [^\n]+ failed:/i,
+      describe: () => L("video encoding helper failed", "视频编码失败"),
+    },
+    {
+      re: /\bsilent video\b|mux(?:ing)? (?:audio )?failed/i,
+      describe: () => L("audio muxing failed (silent video)", "音视频封装失败（无声视频）"),
+    },
+    {
+      re: /traceback \(most recent call last\)/i,
+      describe: () => L("Python traceback detected in logs", "运行日志中存在 Python Traceback"),
+    },
+    {
+      re: /cuda out of memory/i,
+      describe: () => L("CUDA out of memory", "显存不足 (CUDA OOM)"),
+    },
+    {
+      re: /failed to (?:load|encode|decode|save|mux|export)\b[^\n]*/i,
+      describe: (m) => m[0].slice(0, 120),
+    },
+  ];
+
+  function detectJobRunIssues(job, nb = null) {
+    if (!job || typeof job !== "object") return null;
+    if (job.load_only) return null;
+    if (!["failed", "succeeded"].includes(job.status)) return null;
+    const errCode = String(job.error_code || "").trim();
+    if (errCode && AUTO_DIAGNOSE_SKIP_ERROR_CODES.has(errCode)) return null;
+
+    if (job.status === "failed") {
+      const errMsg = String(job.error || L("Run failed", "执行失败")).trim().slice(0, 180);
+      return { kind: "failed", reasons: [errMsg], summary: errMsg };
+    }
+
+    const reasons = [];
+    const outType = String(nb?.ui_schema?.output_type || "").trim().toLowerCase();
+    const arts = Array.isArray(job.artifacts) ? job.artifacts : [];
+    if (MEDIA_OUTPUT_TYPES.has(outType) && arts.length === 0) {
+      reasons.push(
+        L(
+          `expected ${outType} artifact, but 0 files were produced`,
+          `预期生成 ${outType} 产物，但输出文件数为 0`
+        )
+      );
+    }
+    const logText = Array.isArray(job.logs) ? job.logs.join("\n") : "";
+    if (logText) {
+      for (const rule of LOG_ANOMALY_RULES) {
+        const m = rule.re.exec(logText);
+        if (m) {
+          const desc = rule.describe(m);
+          if (desc && !reasons.includes(desc)) reasons.push(desc);
+        }
+      }
+    }
+    if (reasons.length === 0) return null;
+    return { kind: "anomaly", reasons, summary: reasons.join("; ") };
+  }
+
+  function isSeedField(field) {
+    if (!field || typeof field !== "object") return false;
+    const type = String(field.type || "").toLowerCase();
+    const key = String(field.key || field.name || "").trim();
+    if (type === "seed" || field.randomize === true) return true;
+    return (type === "number" || type === "integer" || type === "text") && /(?:^|_)seed$/i.test(key);
+  }
+
+  function rollRandomSeed(cryptoObj = null) {
+    const c = cryptoObj || (typeof globalThis !== "undefined" ? globalThis.crypto : null);
+    if (c && typeof c.getRandomValues === "function") {
+      const arr = new Uint32Array(1);
+      c.getRandomValues(arr);
+      return arr[0] % 2147483647;
+    }
+    return Math.floor(Math.random() * 2147483647);
+  }
+
   function createPanelApp(env) {
     const {
       document,
@@ -1148,6 +1250,9 @@
           const entry = STATIC_I18N[el.getAttribute("data-i18n-aria-label")];
           if (entry) el.setAttribute("aria-label", entry[idx]);
         }
+      }
+      if (typeof syncPiAutoGpuTestTooltip === "function") {
+        syncPiAutoGpuTestTooltip();
       }
     }
 
@@ -1222,6 +1327,10 @@
     const chatErrorsByNb = new Map();
     let chatAttachments = [];
     let quickAttachments = [];
+    let piAutoGpuTestUserToggled = false;
+    const userInitiatedRunJobIds = new Set();
+    const autoDiagnosedJobIds = new Set();
+    const autofixBannerByNb = new Map();
     let renderedOutputKey = "";
     let previewSeq = 0;
     const previewFrames = new Map();
@@ -1469,6 +1578,67 @@
       }
     }
 
+    function isPiAutoGpuTestEnabled() {
+      const el = $("pi-auto-gpu-test");
+      return el ? Boolean(el.checked) : true;
+    }
+
+    function syncPiAutoGpuTestTooltip() {
+      const lbl = $("pi-auto-gpu-test-label");
+      if (!lbl) return;
+      lbl.title = isPiAutoGpuTestEnabled()
+        ? L(
+            "Enabled: Pi Agent may automatically trigger Start Service / Run Test on GPU to verify fixes",
+            "已开启：Pi Agent 修复或适配后可自动在 GPU 上执行实测验证"
+          )
+        : L(
+            "Disabled: Pi Agent only runs static & read-only checks and will not trigger GPU tests",
+            "已关闭：Pi Agent 仅做静态与只读自检，不会自动发起 GPU 实测"
+          );
+    }
+
+    function renderPiAutofixBanner() {
+      const el = $("pi-autofix-banner");
+      if (!el) return;
+      const nbId = activeNotebook?.id || null;
+      const entry = nbId ? autofixBannerByNb.get(nbId) : null;
+      if (!entry || !entry.text) {
+        el.replaceChildren();
+        el.hidden = true;
+        return;
+      }
+      el.className = `banner banner-${entry.kind || "info"}`;
+      const row = makeEl("div", "", "banner-row");
+      row.append(makeEl("span", entry.text));
+      const actions = makeEl("div", "", "error-actions");
+      if (entry.actionLabel && typeof entry.onAction === "function") {
+        const actBtn = makeEl("button", entry.actionLabel, "small");
+        actBtn.type = "button";
+        actBtn.addEventListener("click", () => entry.onAction());
+        actions.append(actBtn);
+      }
+      const dismissBtn = makeEl("button", L("Dismiss", "知道了"), "quiet small");
+      dismissBtn.type = "button";
+      dismissBtn.addEventListener("click", () => {
+        if (nbId) autofixBannerByNb.delete(nbId);
+        renderPiAutofixBanner();
+      });
+      actions.append(dismissBtn);
+      row.append(actions);
+      el.replaceChildren(row);
+      el.hidden = false;
+    }
+
+    function setPiAutofixBanner(nbId, entry) {
+      if (!nbId) return;
+      if (!entry) {
+        autofixBannerByNb.delete(nbId);
+      } else {
+        autofixBannerByNb.set(nbId, entry);
+      }
+      renderPiAutofixBanner();
+    }
+
     function savePrefs() {
       if (!localStore) return;
       try {
@@ -1476,6 +1646,9 @@
         localStore.setItem("panelDriveCache", $("use-drive-cache").checked ? "1" : "0");
         const dir = $("drive-cache-dir").value.trim() || DEFAULT_DRIVE_CACHE_DIR;
         localStore.setItem("panelDriveCacheDir", dir);
+        if ($("pi-auto-gpu-test")) {
+          localStore.setItem("panelPiAutoGpuTest", $("pi-auto-gpu-test").checked ? "1" : "0");
+        }
       } catch {
         // Storage unavailable
       }
@@ -1496,9 +1669,14 @@
         if (savedDir && savedDir.trim()) {
           $("drive-cache-dir").value = savedDir.trim();
         }
+        const savedAutoGpuTest = localStore.getItem("panelPiAutoGpuTest");
+        if ((savedAutoGpuTest === "0" || savedAutoGpuTest === "1") && $("pi-auto-gpu-test")) {
+          $("pi-auto-gpu-test").checked = savedAutoGpuTest === "1";
+        }
       } catch {
         // Storage unavailable
       }
+      syncPiAutoGpuTestTooltip();
     }
 
     function formatSpecOptionLabel(specItem) {
@@ -1859,6 +2037,12 @@
         const localDir = localStore ? localStore.getItem("panelDriveCacheDir") : null;
         if (isAuthoritative || !localDir) {
           $("drive-cache-dir").value = settings.drive_cache_dir;
+        }
+      }
+      if (typeof settings.pi_auto_gpu_test === "boolean" && $("pi-auto-gpu-test") && !piAutoGpuTestUserToggled) {
+        if (isAuthoritative || localStore?.getItem("panelPiAutoGpuTest") == null) {
+          $("pi-auto-gpu-test").checked = settings.pi_auto_gpu_test;
+          syncPiAutoGpuTestTooltip();
         }
       }
       if (settings.ui_locale && !localeUserToggled) {
@@ -2530,6 +2714,14 @@
 
     function renderDynamicInputs(nb, { preserveValues = false } = {}) {
       const prevValues = preserveValues ? collectRawFieldValues() : {};
+      const prevRandomize = {};
+      if (preserveValues) {
+        for (const [key, meta] of fieldControls.entries()) {
+          if (meta.isSeed && meta.randomCb) {
+            prevRandomize[key] = Boolean(meta.randomCb.checked);
+          }
+        }
+      }
       const prevFiles = preserveValues ? { ...filesByField } : {};
       fieldControls = new Map();
       filesByField = {};
@@ -2693,6 +2885,48 @@
           row.append(inp, readout);
           wrap.append(row);
           fieldControls.set(key, { type, el: inp });
+        } else if (isSeedField(field)) {
+          const row = makeEl("div", "", "seed-input-row");
+          const inp = document.createElement("input");
+          inp.type = "number";
+          inp.id = inputId;
+          inp.step = String(field.step ?? 1);
+          if (field.min !== undefined) inp.min = String(field.min);
+          if (field.max !== undefined) inp.max = String(field.max);
+          inp.placeholder = field.placeholder || L("Random each submit", "每次提交随机");
+          if (field.required) inp.required = true;
+          const numericInit =
+            initialVal !== "" && initialVal !== null && initialVal !== undefined ? Number(initialVal) : NaN;
+          inp.value = Number.isFinite(numericInit) && numericInit >= 0 ? String(numericInit) : "";
+
+          const randLabel = makeEl("label", "", "check-inline seed-random-check");
+          const randCb = document.createElement("input");
+          randCb.type = "checkbox";
+          randCb.className = "seed-random-toggle";
+          randCb.checked = Object.prototype.hasOwnProperty.call(prevRandomize, key)
+            ? prevRandomize[key]
+            : field.randomize !== false;
+          randLabel.append(randCb, makeEl("span", L("Random", "每次随机")));
+
+          const rollBtn = makeEl("button", L("Roll", "随机"), "quiet small seed-roll-btn");
+          rollBtn.type = "button";
+          rollBtn.addEventListener("click", () => {
+            inp.value = String(rollRandomSeed(env.crypto));
+            updateApiDrawer();
+          });
+
+          inp.addEventListener("input", () => {
+            const v = inp.value.trim();
+            if (v !== "" && v !== "-1") {
+              randCb.checked = false;
+            }
+            updateApiDrawer();
+          });
+          randCb.addEventListener("change", updateApiDrawer);
+
+          row.append(inp, randLabel, rollBtn);
+          wrap.append(row);
+          fieldControls.set(key, { type: "seed", el: inp, isSeed: true, randomCb: randCb });
         } else {
           const inp = document.createElement("input");
           inp.type = type === "number" ? "number" : "text";
@@ -2844,6 +3078,15 @@
             notice(L(`Service start failed: ${errSummary}`, `服务启动失败：${errSummary}`), true);
           }
         }
+      }
+
+      if (
+        !job.load_only &&
+        ["succeeded", "failed"].includes(job.status) &&
+        userInitiatedRunJobIds.has(job.id) &&
+        !autoDiagnosedJobIds.has(job.id)
+      ) {
+        Promise.resolve().then(() => maybeAutoDiagnoseRunJob(job));
       }
     }
 
@@ -3764,6 +4007,10 @@
       if (catalog?.settings?.defaultThinkingLevel) {
         $("pi-thinking").value = catalog.settings.defaultThinkingLevel;
       }
+      if ($("pi-timeout")) {
+        const rawTo = Number(catalog?.settings?.chatTimeoutSeconds ?? 0);
+        $("pi-timeout").value = String(Number.isFinite(rawTo) && rawTo >= 0 ? Math.round(rawTo) : 0);
+      }
 
       if (Array.isArray(catalog?.apis) && catalog.apis.length > 0) {
         const apiSel = $("pi-custom-api");
@@ -4062,10 +4309,13 @@
       }
     }
 
-    async function sendChatMessage(rawMessage, { jobId = null, fetchModelDocs = false, attachments = [] } = {}) {
+    async function sendChatMessage(
+      rawMessage,
+      { jobId = null, fetchModelDocs = false, attachments = [], notebookId = undefined } = {}
+    ) {
       const message = String(rawMessage || "").trim();
       const attList = Array.isArray(attachments) ? attachments : [];
-      if ((!message && attList.length === 0) || chatBusy) return;
+      if ((!message && attList.length === 0) || chatBusy) return null;
       pendingAdaptSession = null;
 
       const attNames = attList.map((a) => a.name).filter(Boolean);
@@ -4073,12 +4323,16 @@
         ? (message ? `${message}\n[Attachments: ${attNames.join(", ")}]` : `[Attachments: ${attNames.join(", ")}]`)
         : message;
 
-      const targetId = activeNotebook?.id || null;
+      const targetId = notebookId !== undefined ? notebookId : activeNotebook?.id || null;
       const errKey = targetId || "__global__";
       chatErrorsByNb.delete(errKey);
       startPiActivity(displayMsg, errKey);
       try {
-        const body = { message, locale: getLocale() };
+        const body = {
+          message,
+          locale: getLocale(),
+          auto_gpu_test: isPiAutoGpuTestEnabled(),
+        };
         if (jobId) body.job_id = jobId;
         if (fetchModelDocs) body.fetch_model_docs = true;
         if (attList.length > 0) {
@@ -4125,7 +4379,7 @@
         }
 
         await finishPiActivity(switchedId || errKey);
-        if (switchedId && notebooks.some((n) => n.id === switchedId)) {
+        if (switchedId && notebooks.some((n) => n.id === switchedId) && (notebookId === undefined || activeNotebook?.id === switchedId)) {
           const prevId = activeNotebook?.id;
           const prevGpu = activeNotebook?.recommended_gpu;
           activeNotebook = notebooks.find((n) => n.id === switchedId) || activeNotebook;
@@ -4142,6 +4396,7 @@
           renderNotebookList();
           renderChatThread();
         }
+        return res;
       } catch (err) {
         await finishPiActivity();
         chatErrorsByNb.set(errKey, {
@@ -4150,9 +4405,96 @@
         });
         renderChatThread();
         notice(formatError(err), true);
+        return null;
       } finally {
         stopPiActivityPoll();
         if (chatBusy) setChatBusy(false);
+      }
+    }
+
+    async function maybeAutoDiagnoseRunJob(job) {
+      if (destroyed || !job?.id || !job.notebook_id) return;
+      if (!userInitiatedRunJobIds.has(job.id) || autoDiagnosedJobIds.has(job.id)) return;
+      const targetNb = notebooks.find((n) => n.id === job.notebook_id) || (activeNotebook?.id === job.notebook_id ? activeNotebook : null);
+      const issue = detectJobRunIssues(job, targetNb);
+      if (!issue) return;
+      if (piStatus && piStatus.available === false) return;
+
+      autoDiagnosedJobIds.add(job.id);
+      const nbId = job.notebook_id;
+      const nbTitle = targetNb?.title || job.model_label || job.model || nbId;
+
+      if (chatBusy) {
+        setPiAutofixBanner(nbId, {
+          kind: "warn",
+          text: L(
+            `Run Test issue detected (${issue.summary}). Pi Agent is currently busy — click to diagnose when ready.`,
+            `检测到执行测试异常（${issue.summary}），当前 Pi Agent 正忙，可在空闲后点击自动诊断修复。`
+          ),
+          actionLabel: L("Fix with Pi", "交给 Pi 修复"),
+          onAction: () => onFixWithPi(job),
+        });
+        return;
+      }
+
+      const startBannerText = L(
+        `Run Test issue detected (${issue.summary}). Pi Agent is automatically reading logs and updating the Notebook…`,
+        `检测到执行测试异常（${issue.summary}），Pi Agent 正在自动读取运行日志并更新 Notebook…`
+      );
+      setPiAutofixBanner(nbId, { kind: "info", text: startBannerText });
+      if (activeNotebook?.id === nbId) {
+        notice(startBannerText);
+      }
+
+      const autoGpuEnabled = isPiAutoGpuTestEnabled();
+      const prompt =
+        issue.kind === "failed"
+          ? L(
+              `My Run Test (${job.id}) failed with: ${issue.summary}. Automatically inspect the full logs (get_job_logs) and warm runtime if active, diagnose the root cause, update the Notebook to fix it, and run verify_notebook.`,
+              `我刚才点击执行测试（任务 ${job.id}）失败：${issue.summary}。请自动读取完整运行日志（get_job_logs）并结合当前保活环境排查根因，更新 Notebook 修复问题并完成 verify_notebook 校验。`
+            )
+          : L(
+              `My Run Test (${job.id}) finished with anomalies: ${issue.summary}. Automatically inspect the full logs (get_job_logs) and artifacts, diagnose the root cause, update the Notebook to fix it, and run verify_notebook.`,
+              `我刚才点击执行测试（任务 ${job.id}）虽结束但检测到异常：${issue.summary}。请自动读取完整运行日志（get_job_logs）排查根因，更新 Notebook 修复问题并完成 verify_notebook 校验。`
+            );
+
+      const res = await sendChatMessage(prompt, { jobId: job.id, notebookId: nbId });
+      if (destroyed) return;
+      const hasFocus = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+      const awayFromWindow = Boolean(document.hidden) || !hasFocus;
+      const awayFromNotebook = activeNotebook?.id !== nbId;
+
+      if (res?.updated) {
+        const doneText = autoGpuEnabled
+          ? L(
+              `Pi Agent detected an issue in Run Test and automatically updated "${nbTitle}". Check the Pi Agent reply on the right or re-run Run Test.`,
+              `Pi Agent 已根据本次执行测试日志自动发现问题并更新了「${nbTitle}」，请在右侧查看修复说明或重新执行测试。`
+            )
+          : L(
+              `Pi Agent detected an issue in Run Test and updated "${nbTitle}" (Auto GPU Test is off — click Reload Service / Run Test to verify).`,
+              `Pi Agent 已根据本次执行测试日志自动更新了「${nbTitle}」（已关闭自动 GPU 实测，请手动点击重新加载或执行测试验证）。`
+            );
+        setPiAutofixBanner(nbId, { kind: "ok", text: doneText });
+        notice(doneText);
+        if (awayFromWindow || awayFromNotebook) {
+          showGlobalServicePopup(job, {
+            title: L("Notebook Auto-Updated", "Notebook 已自动更新"),
+            subtitle: L(`${nbTitle} updated by Pi Agent`, `Pi Agent 已自动更新 ${nbTitle}`),
+            bodyText: doneText,
+            awayFromWindow,
+          });
+        }
+      } else if (res) {
+        const infoText = L(
+          "Pi Agent finished inspecting the Run Test logs. See the analysis in the Pi Agent pane.",
+          "Pi Agent 已完成本次执行测试日志分析，请在右侧 Pi 会话窗口查看结论。"
+        );
+        setPiAutofixBanner(nbId, { kind: "info", text: infoText });
+        if (activeNotebook?.id === nbId) {
+          notice(infoText);
+        }
+      } else {
+        setPiAutofixBanner(nbId, null);
       }
     }
 
@@ -4160,7 +4502,7 @@
       if (!job?.id) return;
       return sendChatMessage(
         L("Analyze this Colab run error and fix the script and dependencies.", "分析这次 Colab 运行报错并修复脚本和依赖。"),
-        { jobId: job.id }
+        { jobId: job.id, notebookId: job.notebook_id || activeNotebook?.id || null }
       );
     };
 
@@ -4168,6 +4510,7 @@
       renderActiveNotebookHeader();
       renderDynamicInputs(activeNotebook, { preserveValues });
       syncScriptDrawer(activeNotebook);
+      renderPiAutofixBanner();
       renderJobArea();
       updateApiDrawer();
       renderChatThread();
@@ -4849,8 +5192,8 @@
       startPiActivity(L(`Auto-adapt: ${labelTitle}`, `自动适配：${labelTitle}`), adaptKey);
       try {
         const reqPayload = classified
-          ? { ...classified.payload, locale: getLocale() }
-          : { auto_adapt: true, prompt: "", locale: getLocale() };
+          ? { ...classified.payload, locale: getLocale(), auto_gpu_test: isPiAutoGpuTestEnabled() }
+          : { auto_adapt: true, prompt: "", locale: getLocale(), auto_gpu_test: isPiAutoGpuTestEnabled() };
         if (attList.length > 0) {
           reqPayload.attachments = attList.map(({ name, mime, base64 }) => ({ name, mime, base64 }));
         }
@@ -5204,9 +5547,23 @@
       }
     });
 
+    function rollRandomSeedControls() {
+      let rolled = false;
+      for (const meta of fieldControls.values()) {
+        if (!meta.isSeed) continue;
+        const valStr = String(meta.el.value ?? "").trim();
+        if (Boolean(meta.randomCb?.checked) || valStr === "-1") {
+          meta.el.value = String(rollRandomSeed(env.crypto));
+          rolled = true;
+        }
+      }
+      if (rolled) updateApiDrawer();
+    }
+
     $("run-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!activeNotebook?.id) return;
+      rollRandomSeedControls();
       const matchedWarm = getWarmRuntimeForNotebook(runtimeState, activeNotebook);
       const matchesWarm = Boolean(matchedWarm);
       const autoMode = isAutoGpuSelected();
@@ -5254,9 +5611,11 @@
 
       $("btn-run").disabled = true;
       const targetNbId = activeNotebook.id;
+      setPiAutofixBanner(targetNbId, null);
       try {
         const job = await api(`notebooks/${encodeURIComponent(targetNbId)}/run`, "POST", payload);
         if (!job?.notebook_id) job.notebook_id = targetNbId;
+        if (job?.id) userInitiatedRunJobIds.add(job.id);
         upsertJob(job);
         selectedJobId = job.id;
         renderJobArea();
@@ -5341,6 +5700,16 @@
     $("copy-curl").addEventListener("click", () => copyText($("snippet-curl").textContent, "curl"));
     $("copy-python").addEventListener("click", () => copyText($("snippet-python").textContent, "Python"));
 
+    if ($("pi-auto-gpu-test")) {
+      $("pi-auto-gpu-test").addEventListener("change", () => {
+        piAutoGpuTestUserToggled = true;
+        const enabled = isPiAutoGpuTestEnabled();
+        syncPiAutoGpuTestTooltip();
+        savePrefs();
+        persistStudioSettingsQuiet({ pi_auto_gpu_test: enabled });
+      });
+    }
+
     $("btn-pi-config").addEventListener("click", () => {
       return setPiConfigOpen($("pi-config-panel").hidden);
     });
@@ -5357,10 +5726,16 @@
       const customModel = ($("pi-model-custom").value || "").trim();
       const model = customModel || $("pi-model").value;
       const thinking = $("pi-thinking").value || "medium";
+      const rawTimeout = ($("pi-timeout")?.value ?? "").trim();
+      const timeoutSec = rawTimeout === "" ? 0 : Number(rawTimeout);
       const apiKey = ($("pi-api-key").value || "").trim();
 
       if (!provider || !model) {
         notice(L("Please select a provider and model", "请选择提供商和模型"), true);
+        return;
+      }
+      if (!Number.isFinite(timeoutSec) || timeoutSec < 0 || timeoutSec > 86400) {
+        notice(L("Timeout must be between 0 and 86400 seconds (0 = unlimited)", "超时时间须在 0 到 86400 秒之间（0 表示不限时）"), true);
         return;
       }
 
@@ -5368,6 +5743,7 @@
         default_provider: provider,
         default_model: model,
         default_thinking_level: thinking,
+        chat_timeout_seconds: Math.round(timeoutSec),
       };
       if (apiKey) {
         body.provider_auth = { provider, api_key: apiKey };
@@ -5673,6 +6049,9 @@
     getNotebookMinVramGb,
     formatCuBalance,
     formatCuRemainingTime,
+    detectJobRunIssues,
+    isSeedField,
+    rollRandomSeed,
     getLocale,
     setLocale,
     normalizeLocale,

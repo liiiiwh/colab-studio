@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
 import os
+import random
 import re
 import shlex
 import threading
@@ -36,6 +37,7 @@ UI_FIELD_TYPES: tuple[str, ...] = (
     "textarea",
     "text",
     "number",
+    "seed",
     "slider",
     "select",
     "checkbox",
@@ -451,12 +453,16 @@ def normalize_ui_schema(raw: dict | None) -> dict:
         if default_val is not None:
             if ftype == "checkbox" and not isinstance(default_val, bool):
                 raise Problem(400, f"字段 {name} 的默认值须为布尔值。", code="invalid_ui_schema")
-            if ftype in ("number", "slider") and not _is_number(default_val):
+            if ftype in ("number", "slider", "seed") and not _is_number(default_val):
                 raise Problem(400, f"字段 {name} 的默认值须为数字。", code="invalid_ui_schema")
             if ftype == "select":
                 allowed_vals = [opt["value"] for opt in options]
                 if default_val not in allowed_vals and not any(str(v) == str(default_val) for v in allowed_vals):
                     raise Problem(400, f"字段 {name} 的默认值不在 options 中。", code="invalid_ui_schema")
+
+        raw_randomize = item.get("randomize")
+        if raw_randomize is not None and not isinstance(raw_randomize, bool):
+            raise Problem(400, f"字段 {name} 的 randomize 须为布尔值。", code="invalid_ui_schema")
 
         placeholder = item.get("placeholder", "")
         if placeholder is None:
@@ -470,7 +476,7 @@ def normalize_ui_schema(raw: dict | None) -> dict:
         if not isinstance(help_text, str) or len(help_text) > 512:
             raise Problem(400, f"字段 {name} 的 help 无效。", code="invalid_ui_schema")
 
-        norm_inputs.append({
+        norm_entry = {
             "name": name,
             "label": label,
             "type": ftype,
@@ -483,7 +489,12 @@ def normalize_ui_schema(raw: dict | None) -> dict:
             "options": options,
             "placeholder": placeholder.strip(),
             "help": help_text.strip(),
-        })
+        }
+        if raw_randomize is not None:
+            norm_entry["randomize"] = raw_randomize
+        elif ftype == "seed":
+            norm_entry["randomize"] = True
+        norm_inputs.append(norm_entry)
 
     raw_hud = raw.get("hud", [])
     if raw_hud is None:
@@ -744,7 +755,7 @@ def export_ipynb(nb: dict) -> dict:
 def _coerce_field_value(field: dict, raw_val):
     ftype = field["type"]
     label = field["label"]
-    if ftype in ("number", "slider"):
+    if ftype in ("number", "slider", "seed"):
         if isinstance(raw_val, bool):
             raise Problem(400, f"字段「{label}」须为数字。", code="invalid_field_value")
         if isinstance(raw_val, str):
@@ -761,6 +772,10 @@ def _coerce_field_value(field: dict, raw_val):
             raise Problem(400, f"字段「{label}」须为数字。", code="invalid_field_value")
         if math.isnan(num) or math.isinf(num):
             raise Problem(400, f"字段「{label}」须为有效数字。", code="invalid_field_value")
+        if ftype == "seed":
+            num = int(num)
+            if num < 0:
+                return random.randint(0, 2**31 - 1)
         min_v = field.get("min")
         max_v = field.get("max")
         if min_v is not None and num < min_v:
@@ -1394,6 +1409,11 @@ class NotebookStore:
                 or (isinstance(raw_val, str) and not raw_val.strip())
                 or (isinstance(raw_val, list) and not raw_val)
             )
+            is_random_seed_field = ftype == "seed" or bool(field.get("randomize"))
+            if is_random_seed_field and (is_empty or (isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and raw_val < 0) or (isinstance(raw_val, str) and raw_val.strip() == "-1")):
+                raw_val = random.randint(0, 2**31 - 1)
+                is_empty = False
+
             if field.get("required") and is_empty:
                 if is_file_field and (files or req.get("image_base64")):
                     continue
@@ -1403,7 +1423,7 @@ class NotebookStore:
 
             if raw_val is None or (isinstance(raw_val, list) and not raw_val):
                 continue
-            if (is_file_field or ftype in ("number", "slider")) and isinstance(raw_val, str) and not raw_val.strip():
+            if (is_file_field or ftype in ("number", "slider", "seed")) and isinstance(raw_val, str) and not raw_val.strip():
                 continue
             if is_file_field and files and (isinstance(raw_val, str) or (isinstance(raw_val, list) and all(isinstance(x, str) for x in raw_val))):
                 continue

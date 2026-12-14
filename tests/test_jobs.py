@@ -1106,6 +1106,132 @@ class JobLifecycleSliceTests(unittest.TestCase):
         finally:
             self.hub.resolve_model_target = orig_resolve
 
+    def test_dead_kernel_state_recovery_and_crash_invalidation(self):
+        # 1. Warm up a runtime with Drive cache mounted
+        j0 = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-recover",
+                    model="org/m",
+                    runner="custom",
+                    custom_load_code="STATE['ok'] = True\n",
+                    custom_infer_code="RESULT = 'ok'\n",
+                    spec=self.spec,
+                    load_only=True,
+                    keep_alive_seconds=-1,
+                    use_drive_cache=True,
+                )
+            )
+        )
+        self.assertEqual(j0["status"], "succeeded")
+        ep = j0["endpoint"]
+
+        # 2. Simulate stale blank kernel returning runners.py's exact message:
+        #    "Runner 'custom' is not loaded in kernel state."
+        #    jobs.py MUST auto-refresh, re-mount Drive, re-load, and complete infer + return!
+        orig_run = self.executor.run_phase
+        orig_mount = self.executor.mount_drive
+        calls = []
+        failed_once = {"done": False}
+
+        def wrapped_mount(conn, **kw):
+            calls.append("mount_drive")
+            return orig_mount(conn, **kw)
+
+        def wrapped_run(conn, **kw):
+            phase = kw.get("phase")
+            calls.append(phase)
+            if phase == "infer" and not failed_once["done"]:
+                failed_once["done"] = True
+                raise Problem(
+                    500,
+                    "Colab infer · RuntimeError: Runner 'custom' is not loaded in kernel state.",
+                    code="remote_execution_error",
+                )
+            return orig_run(conn, **kw)
+
+        self.executor.mount_drive = wrapped_mount
+        self.executor.run_phase = wrapped_run
+        try:
+            j1 = self._wait(
+                self.queue.submit(
+                    self._body(
+                        notebook_id="nb-recover",
+                        model="org/m",
+                        runner="custom",
+                        custom_load_code="STATE['ok'] = True\n",
+                        custom_infer_code="RESULT = 'ok'\n",
+                        spec=self.spec,
+                        keep_alive_seconds=-1,
+                        use_drive_cache=True,
+                    )
+                )
+            )
+            self.assertEqual(j1["status"], "succeeded", j1.get("error"))
+            self.assertEqual(j1["endpoint"], ep)
+            self.assertEqual(calls, ["infer", "mount_drive", "load", "infer", "return"])
+
+            # 3. Simulate kernel OOM crash ("Kernel restarting before the code finished.")
+            calls.clear()
+
+            def crash_infer(conn, **kw):
+                phase = kw.get("phase")
+                calls.append(phase)
+                if phase == "infer":
+                    raise Problem(
+                        502,
+                        "Colab infer 远端通信失败：RuntimeError",
+                        code="kernel_transport_error",
+                        detail="Kernel restarting before the code finished.",
+                    )
+                return orig_run(conn, **kw)
+
+            self.executor.run_phase = crash_infer
+            j2 = self._wait(
+                self.queue.submit(
+                    self._body(
+                        notebook_id="nb-recover",
+                        model="org/m",
+                        runner="custom",
+                        custom_load_code="STATE['ok'] = True\n",
+                        custom_infer_code="RESULT = 'ok'\n",
+                        spec=self.spec,
+                        keep_alive_seconds=-1,
+                        use_drive_cache=True,
+                    )
+                )
+            )
+            self.assertEqual(j2["status"], "failed")
+            self.assertEqual(j2["error_code"], "kernel_crashed")
+            # Warm GPU is retained, and loaded/drive state was invalidated so next run reloads cleanly
+            warm_entry = self.queue.warm_runtimes[ep]
+            self.assertEqual(warm_entry["state"], "idle")
+            self.assertIsNone(warm_entry.get("loaded_fingerprint"))
+            self.assertFalse(warm_entry.get("drive_mounted"))
+
+            # 4. Next Run Test automatically re-mounts Drive + reloads without hitting stale kernel error!
+            calls.clear()
+            self.executor.run_phase = lambda conn, **kw: (calls.append(kw.get("phase")), orig_run(conn, **kw))[1]
+            j3 = self._wait(
+                self.queue.submit(
+                    self._body(
+                        notebook_id="nb-recover",
+                        model="org/m",
+                        runner="custom",
+                        custom_load_code="STATE['ok'] = True\n",
+                        custom_infer_code="RESULT = 'ok'\n",
+                        spec=self.spec,
+                        keep_alive_seconds=-1,
+                        use_drive_cache=True,
+                    )
+                )
+            )
+            self.assertEqual(j3["status"], "succeeded", j3.get("error"))
+            self.assertEqual(calls, ["mount_drive", "load", "infer", "return"])
+        finally:
+            self.executor.mount_drive = orig_mount
+            self.executor.run_phase = orig_run
+
 
 if __name__ == "__main__":
     unittest.main()

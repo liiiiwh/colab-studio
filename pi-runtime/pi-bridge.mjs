@@ -137,6 +137,11 @@ async function buildCatalog(agentDir) {
     if (clean) customProvidersView[pid] = clean;
   }
 
+  const rawSettings = readJsonFile(path.join(agentDir, "settings.json"), {});
+  const rawTimeout = Number(rawSettings.chatTimeoutSeconds);
+  const chatTimeoutSeconds =
+    Number.isFinite(rawTimeout) && rawTimeout >= 0 && rawTimeout <= 86400 ? Math.round(rawTimeout) : 0;
+
   return {
     ok: true,
     sdk_version: VERSION,
@@ -144,6 +149,7 @@ async function buildCatalog(agentDir) {
       defaultProvider: settingsManager.getDefaultProvider() || null,
       defaultModel: settingsManager.getDefaultModel() || null,
       defaultThinkingLevel: settingsManager.getDefaultThinkingLevel() || "medium",
+      chatTimeoutSeconds,
     },
     thinking_levels: THINKING_LEVELS,
     apis: SUPPORTED_APIS,
@@ -165,6 +171,7 @@ async function handleStatus(req) {
     default_provider: cat.settings.defaultProvider,
     default_model: cat.settings.defaultModel,
     thinking_level: cat.settings.defaultThinkingLevel,
+    chat_timeout_seconds: cat.settings.chatTimeoutSeconds,
     configured_providers: cat.configured_providers,
     providers_count: cat.providers.length,
     models_error: cat.models_error,
@@ -259,7 +266,18 @@ async function handleConfigure(req) {
     writeJsonAtomic(modelsPath, rawModels, 0o600);
   }
 
-  // 3. Update settings.json via SettingsManager
+  // 3. Update settings.json via SettingsManager (preserving/updating chatTimeoutSeconds)
+  const settingsPath = path.join(agentDir, "settings.json");
+  const prevSettings = readJsonFile(settingsPath, {});
+  const prevTimeout = prevSettings.chatTimeoutSeconds;
+  let nextTimeout = prevTimeout;
+  if (req.chat_timeout_seconds !== undefined && req.chat_timeout_seconds !== null) {
+    const parsedTimeout = Number(req.chat_timeout_seconds);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout < 0 || parsedTimeout > 86400) {
+      return { ok: false, code: "invalid_pi_config", error: "Timeout must be between 0 and 86400 seconds (0 = unlimited)." };
+    }
+    nextTimeout = Math.round(parsedTimeout);
+  }
   const settingsManager = SettingsManager.create(agentDir, agentDir);
   if (
     typeof req.default_provider === "string" &&
@@ -273,6 +291,13 @@ async function handleConfigure(req) {
     settingsManager.setDefaultThinkingLevel(req.default_thinking_level);
   }
   await settingsManager.flush();
+  if (nextTimeout !== undefined) {
+    const flushedSettings = readJsonFile(settingsPath, {});
+    if (flushedSettings.chatTimeoutSeconds !== nextTimeout) {
+      flushedSettings.chatTimeoutSeconds = nextTimeout;
+      writeJsonAtomic(settingsPath, flushedSettings, 0o600);
+    }
+  }
 
   return await buildCatalog(agentDir);
 }
@@ -327,7 +352,7 @@ function emitEvent(obj) {
   }
 }
 
-function buildStudioTools(studioApi, tracker) {
+function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
   const run = async (name, fn, detail = "") => {
     emitEvent({ type: "tool_start", tool: name, detail: String(detail || "").slice(0, 120) });
     try {
@@ -1012,7 +1037,12 @@ async function handleChat(req) {
     typeof req.studio_api === "object" &&
     typeof req.studio_api.base_url === "string" &&
     typeof req.studio_api.token === "string";
-  const customTools = hasStudioApi ? buildStudioTools(req.studio_api, tracker) : [];
+  const allowGpuTest = req.allow_gpu_test !== false;
+  const customTools = hasStudioApi
+    ? buildStudioTools(req.studio_api, tracker, { allowGpuTest }).filter(
+        (t) => allowGpuTest || t.name !== "test_notebook"
+      )
+    : [];
 
   const { session } = await createAgentSession({
     cwd: agentDir,

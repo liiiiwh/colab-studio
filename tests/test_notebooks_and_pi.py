@@ -1430,9 +1430,16 @@ class TestPiParsingAndAssistant(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("COLAB_STUDIO_PI_TIMEOUT", None)
-            default_pi = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-default")
-            self.assertEqual(default_pi.timeout, pi_agent.DEFAULT_CHAT_TIMEOUT)
-            self.assertGreaterEqual(default_pi.timeout, 900.0)
+            default_dir = Path(self._tmp.name) / "pi-to-default"
+            default_pi = pi_agent.PiAssistant(self.store, default_dir)
+            self.assertIsNone(default_pi.timeout)
+            self.assertIsNone(default_pi._effective_chat_timeout())
+
+            # Stored chatTimeoutSeconds in settings.json overrides default dynamically
+            (default_dir / "settings.json").write_text(json.dumps({"chatTimeoutSeconds": 450}), encoding="utf-8")
+            self.assertEqual(default_pi._effective_chat_timeout(), 450.0)
+            (default_dir / "settings.json").write_text(json.dumps({"chatTimeoutSeconds": 0}), encoding="utf-8")
+            self.assertIsNone(default_pi._effective_chat_timeout())
 
         with mock.patch.dict(os.environ, {"COLAB_STUDIO_PI_TIMEOUT": "1500"}):
             env_pi = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-env")
@@ -1539,6 +1546,64 @@ class TestPiParsingAndAssistant(unittest.TestCase):
                     pi_zh.chat(nb["id"], "复杂任务", locale="zh")
                 self.assertEqual(ctx_zh.exception.code, "pi_timeout")
                 self.assertIn("20 分钟", str(ctx_zh.exception))
+
+        # Validation of chat_timeout_seconds in configure()
+        cfg_seen = []
+        pi_cfg = pi_agent.PiAssistant(
+            self.store,
+            Path(self._tmp.name) / "pi-to-cfg",
+            bridge_runner=lambda p, timeout=None, on_event=None: (cfg_seen.append(p), {"ok": True, "settings": {}})[1],
+        )
+        pi_cfg.configure({"chat_timeout_seconds": 300})
+        self.assertEqual(cfg_seen[-1]["chat_timeout_seconds"], 300)
+        pi_cfg.configure({"chat_timeout_seconds": 0})
+        self.assertEqual(cfg_seen[-1]["chat_timeout_seconds"], 0)
+        with self.assertRaises(Problem) as ctx_bad_to:
+            pi_cfg.configure({"chat_timeout_seconds": -5})
+        self.assertEqual(ctx_bad_to.exception.code, "invalid_pi_config")
+
+    def test_auto_gpu_test_flag_and_random_seed_schema(self):
+        captured = []
+
+        def fake_bridge(payload, timeout=None, on_event=None):
+            captured.append(payload)
+            return {"ok": True, "text": "Checked without running GPU.", "tool_calls": []}
+
+        nb = self.store.create({
+            "title": "Seed Demo",
+            "model": "org/gen",
+            "runner": "custom",
+            "load_code": "STATE['m'] = 1\n",
+            "run_code": "RESULT = PARAMETERS.get('seed')\n",
+            "ui_schema": {
+                "inputs": [
+                    {"name": "prompt", "label": "Prompt", "type": "textarea", "required": False},
+                    {"name": "seed", "label": "Seed", "type": "seed", "default": -1, "randomize": True},
+                ],
+                "hud": [{"key": "seed", "label": "Seed"}],
+                "output_type": "image",
+            },
+        })
+        pi = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-auto-gpu", bridge_runner=fake_bridge)
+        pi.chat(nb["id"], "Fix bug", auto_gpu_test=False)
+        self.assertEqual(captured[-1]["allow_gpu_test"], False)
+        self.assertIn("Auto GPU Test is DISABLED", captured[-1]["system_prompt"])
+
+        pi.chat(nb["id"], "Fix and verify", auto_gpu_test=True)
+        self.assertEqual(captured[-1]["allow_gpu_test"], True)
+        self.assertIn("Auto GPU Test is ENABLED", captured[-1]["system_prompt"])
+
+        # Seed input with -1 or omitted auto-generates positive random int; explicit positive seed is locked
+        run1 = self.store.build_run_payload(nb, {"values": {"prompt": "cat", "seed": -1}})
+        run2 = self.store.build_run_payload(nb, {"values": {"prompt": "cat"}})
+        s1 = run1["parameters"]["seed"]
+        s2 = run2["parameters"]["seed"]
+        self.assertIsInstance(s1, int)
+        self.assertGreaterEqual(s1, 0)
+        self.assertIsInstance(s2, int)
+        self.assertGreaterEqual(s2, 0)
+        run_locked = self.store.build_run_payload(nb, {"values": {"prompt": "cat", "seed": 777}})
+        self.assertEqual(run_locked["parameters"]["seed"], 777)
 
     def test_preflight_static_and_network_self_check_catches_real_bugs(self):
         # 1. Embedded module with meta->to_empty fp32 OOM + HF cache mutation + STATE mismatch + undefined global

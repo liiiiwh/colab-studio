@@ -1428,7 +1428,7 @@ test("Slice 5: Notebook library lists, filters, auto-adapts with cache hit notic
   // Quick Auto-Adapt hits cache -> shows reuse message
   h.$("quick-input").value = "https://huggingface.co/Qwen/Qwen3-8B";
   await h.$("btn-auto-adapt").click();
-  assert.deepEqual(createdPayloads[0], { model: "Qwen/Qwen3-8B", auto_adapt: true, locale: "en" });
+  assert.deepEqual(createdPayloads[0], { model: "Qwen/Qwen3-8B", auto_adapt: true, locale: "en", auto_gpu_test: true });
   assert.equal(h.$("nb-title").textContent, "Qwen3 8B 推理");
   assert.equal(h.$("quick-status").hidden, false);
   assert.match(h.$("quick-status").textContent, /cache|reused/i);
@@ -2081,14 +2081,17 @@ test("Slice 8b: Native Pi Model Config UI loads /api/pi/catalog, cascades provid
   assert.equal(h.$("pi-model").value, "claude-sonnet-4-5");
   assert.match(h.$("pi-api-key").placeholder, /Enter API Key/);
 
-  // Save provider + model + thinking + API key
+  // Save provider + model + thinking + timeout + API key
+  assert.equal(h.$("pi-timeout").value, "0");
   h.$("pi-thinking").value = "high";
+  h.$("pi-timeout").value = "600";
   h.$("pi-api-key").value = "sk-ant-test-123";
   await h.$("pi-config-form").dispatchEvent({ type: "submit" });
   assert.deepEqual(configCalls[0], {
     default_provider: "anthropic",
     default_model: "claude-sonnet-4-5",
     default_thinking_level: "high",
+    chat_timeout_seconds: 600,
     provider_auth: { provider: "anthropic", api_key: "sk-ant-test-123" },
   });
   assert.equal(h.$("pi-api-key").value, "");
@@ -3926,6 +3929,150 @@ test("GPU dropdown lists qualifying existing warm GPUs to reuse without overwrit
   assert.equal(startBodies[0].reuse_endpoint, "ep-a100");
   assert.equal(startBodies[0].auto_gpu, undefined);
   assert.equal(startBodies[0].spec.accelerator, "A100");
+
+  h.app.destroy();
+});
+
+test("Auto GPU Test toggle, Run Test auto-diagnosis + reminder banner, and random-on-submit seed controls", async () => {
+  const mod = loadPanelModule();
+
+  // 1. Unit checks for detectJobRunIssues
+  assert.equal(
+    mod.detectJobRunIssues({ status: "succeeded", artifacts: [{ name: "a.mp4" }], logs: ["all good"] }, { ui_schema: { output_type: "video" } }),
+    null
+  );
+  assert.equal(
+    mod.detectJobRunIssues({ status: "failed", error_code: "drive_auth_required", error: "auth" }),
+    null
+  );
+  assert.equal(
+    mod.detectJobRunIssues({ status: "failed", load_only: true, error: "load err" }),
+    null
+  );
+  const anom1 = mod.detectJobRunIssues(
+    { status: "succeeded", artifacts: [], logs: ["done"] },
+    { ui_schema: { output_type: "video" } }
+  );
+  assert.equal(anom1?.kind, "anomaly");
+  const anom2 = mod.detectJobRunIssues(
+    { status: "succeeded", artifacts: [{ name: "out.mp4" }], logs: ["[ltx25] dropped unsupported pipeline args: [\"image\"]", "[ltx25] audio written: 1 Hz, 2.00s"] },
+    { ui_schema: { output_type: "video" } }
+  );
+  assert.equal(anom2?.kind, "anomaly");
+  assert.equal(anom2.reasons.length, 2);
+
+  // 2. End-to-end UI flow: Auto GPU Test toggle, seed randomization on submit, and Run Test auto-fix reminder
+  const settingsPutCalls = [];
+  const chatCalls = [];
+  const runBodies = [];
+  let pollCount = 0;
+
+  const nbGen = {
+    id: "nb-gen",
+    title: "Video Gen",
+    kind: "inference",
+    runner: "custom",
+    model: "org/video",
+    recommended_gpu: "A100",
+    ui_schema: {
+      inputs: [
+        { name: "prompt", label: "Prompt", type: "textarea", default: "a sunset" },
+        { name: "seed", label: "Seed", type: "seed", default: -1, randomize: true },
+      ],
+      hud: [{ key: "seed", label: "Seed" }],
+      output_type: "video",
+    },
+    chat_history: [],
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbGen] } },
+      "PUT /api/settings": (req) => {
+        settingsPutCalls.push(req.body);
+        return { status: 200, data: { settings: { pi_auto_gpu_test: req.body.pi_auto_gpu_test } } };
+      },
+      "POST /api/notebooks/nb-gen/run": (req) => {
+        runBodies.push(req.body);
+        const id = `job-run-${runBodies.length}`;
+        if (runBodies.length === 1) {
+          return { status: 202, data: { id, notebook_id: "nb-gen", status: "running", load_only: false } };
+        }
+        return {
+          status: 200,
+          data: { id, notebook_id: "nb-gen", status: "succeeded", load_only: false, artifacts: [{ name: "ok.mp4", url: "/api/jobs/x/artifacts/ok.mp4" }], logs: [] },
+        };
+      },
+      "GET /api/jobs/job-run-1": () => {
+        pollCount += 1;
+        return {
+          status: 200,
+          data: {
+            id: "job-run-1",
+            notebook_id: "nb-gen",
+            status: "failed",
+            load_only: false,
+            error_code: "remote_execution_error",
+            error: "Colab infer · ValueError: bad audio shape",
+            logs: ["Traceback (most recent call last):", "ValueError: bad audio shape"],
+          },
+        };
+      },
+      "POST /api/notebooks/nb-gen/chat": (req) => {
+        chatCalls.push(req.body);
+        return {
+          status: 200,
+          data: {
+            updated: true,
+            assistant_message: "Fixed audio shape bug.",
+            notebook: { ...nbGen, chat_history: [{ role: "assistant", content: "Fixed audio shape bug.", updated_notebook: true }] },
+            chat_history: [{ role: "assistant", content: "Fixed audio shape bug.", updated_notebook: true }],
+          },
+        };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  // Auto GPU Test defaults checked -> uncheck syncs to settings and disables auto_gpu_test in chat
+  assert.equal(h.$("pi-auto-gpu-test").checked, true);
+  h.$("pi-auto-gpu-test").checked = false;
+  await h.$("pi-auto-gpu-test").dispatchEvent({ type: "change" });
+  assert.equal(settingsPutCalls.length, 1);
+  assert.equal(settingsPutCalls[0].pi_auto_gpu_test, false);
+
+  // Seed field starts with Random checked; submitting Run Test rolls a positive integer seed
+  const seedInput = h.$("dyn-seed");
+  assert.ok(seedInput, "seed input must render");
+  await h.$("run-form").dispatchEvent({ type: "submit" });
+  assert.equal(runBodies.length, 1);
+  assert.equal(typeof runBodies[0].values.seed, "number");
+  assert.ok(runBodies[0].values.seed >= 0);
+  const firstSeed = runBodies[0].values.seed;
+  assert.equal(seedInput.value, String(firstSeed));
+
+  // Advance 1200ms job poll timer so job-run-1 polls to failed -> triggers auto-diagnosis ONCE with auto_gpu_test: false
+  const pollEntry = [...h.timers.values()].find((t) => t.ms === 1200);
+  assert.ok(pollEntry, "1200ms job poll timer must be scheduled");
+  h.timers.delete(pollEntry.id);
+  await pollEntry.fn();
+  // Drain microtasks for async maybeAutoDiagnoseRunJob
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(pollCount, 1);
+  assert.equal(chatCalls.length, 1);
+  assert.equal(chatCalls[0].job_id, "job-run-1");
+  assert.equal(chatCalls[0].auto_gpu_test, false);
+  assert.equal(h.$("pi-autofix-banner").hidden, false);
+  assert.match(h.$("pi-autofix-banner").textContent, /updated|Auto GPU Test is off/i);
+
+  // Manual edit to seed locks it (unchecks Random) and sends exact value on next submit
+  const liveSeedInput = h.$("dyn-seed");
+  liveSeedInput.value = "987654";
+  await liveSeedInput.dispatchEvent({ type: "input" });
+  await h.$("run-form").dispatchEvent({ type: "submit" });
+  assert.equal(runBodies.length, 2);
+  assert.equal(runBodies[1].values.seed, 987654);
 
   h.app.destroy();
 });

@@ -1343,6 +1343,66 @@ class Jobs:
             kernel_id = conn.get("kernel_id")
 
             drive_api_auth = None
+
+            def _do_mount():
+                nonlocal kernel_id, drive_api_auth
+                if drive_api_auth is None and callable(getattr(self.backend, "drive_api_credentials", None)):
+                    drive_api_auth = self.backend.drive_api_credentials(session)
+                mount_kwargs = {
+                    "kernel_id": kernel_id,
+                    "drive_cache_dir": row["drive_cache_dir"],
+                    "session": session,
+                    "cancel_event": event,
+                    "on_log": lambda line: self.append_log(row, line),
+                }
+                try:
+                    sig = inspect.signature(executor.mount_drive)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if drive_api_auth is not None and ("drive_api_auth" in sig.parameters or has_var_kw):
+                        mount_kwargs["drive_api_auth"] = drive_api_auth
+                    if "locale" in sig.parameters or has_var_kw:
+                        mount_kwargs["locale"] = self._job_locale(row)
+                    if "on_drive_auth" in sig.parameters or has_var_kw:
+                        notified_auth = {"sent": False}
+
+                        def _handle_drive_auth(url):
+                            self.update(row, drive_auth_url=url)
+                            if url and not notified_auth["sent"]:
+                                notified_auth["sent"] = True
+                                ui_open = (
+                                    self._last_ui_poll_monotonic > 0.0
+                                    and (time.monotonic() - self._last_ui_poll_monotonic) <= 8.0
+                                )
+                                if not ui_open:
+                                    loc = self._job_locale(row)
+                                    label = row.get("model_label") or row.get("model") or _loc(loc, "Colab Service", "Colab 服务")
+                                    try:
+                                        self.notify_desktop(
+                                            "Colab Studio",
+                                            _loc(loc, "Google Drive Authorization Required", "需要完成 Google Drive 授权"),
+                                            _loc(
+                                                loc,
+                                                f"{label} allocated a GPU; return to authorize Google Drive.",
+                                                f"{label} 已分配到 GPU，请返回控制台完成 Google Drive 授权。",
+                                            ),
+                                        )
+                                    except Exception as notify_exc:
+                                        logger.debug("Drive auth desktop notification error: %s", notify_exc)
+
+                        mount_kwargs["on_drive_auth"] = _handle_drive_auth
+                except (TypeError, ValueError):
+                    pass
+                kernel_id, mount_res = executor.mount_drive(conn, **mount_kwargs)
+                with self.changed:
+                    w_rt = self.warm_runtimes.get(endpoint)
+                    if w_rt is not None:
+                        w_rt["kernel_id"] = kernel_id
+                        w_rt["drive_mounted"] = True
+                        w_rt["drive_cache_dir"] = row["drive_cache_dir"]
+                        w_rt["drive_mode"] = mount_res.get("mode") or "fuse"
+                        self._persist_runtime_state()
+                return {"_stage_meta": {"reused": bool(mount_res.get("reused"))}}
+
             if row["use_drive_cache"]:
                 if event.is_set():
                     raise executor.Cancelled()
@@ -1358,62 +1418,6 @@ class Jobs:
                 if already_mounted:
                     self.phase(row, "mount_drive", lambda: {"mounted": True, "_stage_meta": {"reused": True}})
                 else:
-                    def _do_mount():
-                        nonlocal kernel_id
-                        mount_kwargs = {
-                            "kernel_id": kernel_id,
-                            "drive_cache_dir": row["drive_cache_dir"],
-                            "session": session,
-                            "cancel_event": event,
-                            "on_log": lambda line: self.append_log(row, line),
-                        }
-                        try:
-                            sig = inspect.signature(executor.mount_drive)
-                            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                            if drive_api_auth is not None and ("drive_api_auth" in sig.parameters or has_var_kw):
-                                mount_kwargs["drive_api_auth"] = drive_api_auth
-                            if "locale" in sig.parameters or has_var_kw:
-                                mount_kwargs["locale"] = self._job_locale(row)
-                            if "on_drive_auth" in sig.parameters or has_var_kw:
-                                notified_auth = {"sent": False}
-
-                                def _handle_drive_auth(url):
-                                    self.update(row, drive_auth_url=url)
-                                    if url and not notified_auth["sent"]:
-                                        notified_auth["sent"] = True
-                                        ui_open = (
-                                            self._last_ui_poll_monotonic > 0.0
-                                            and (time.monotonic() - self._last_ui_poll_monotonic) <= 8.0
-                                        )
-                                        if not ui_open:
-                                            loc = self._job_locale(row)
-                                            label = row.get("model_label") or row.get("model") or _loc(loc, "Colab Service", "Colab 服务")
-                                            try:
-                                                self.notify_desktop(
-                                                    "Colab Studio",
-                                                    _loc(loc, "Google Drive Authorization Required", "需要完成 Google Drive 授权"),
-                                                    _loc(
-                                                        loc,
-                                                        f"{label} allocated a GPU; return to authorize Google Drive.",
-                                                        f"{label} 已分配到 GPU，请返回控制台完成 Google Drive 授权。",
-                                                    ),
-                                                )
-                                            except Exception as notify_exc:
-                                                logger.debug("Drive auth desktop notification error: %s", notify_exc)
-
-                                mount_kwargs["on_drive_auth"] = _handle_drive_auth
-                        except (TypeError, ValueError):
-                            pass
-                        kernel_id, mount_res = executor.mount_drive(conn, **mount_kwargs)
-                        with self.changed:
-                            w_rt = self.warm_runtimes.get(endpoint)
-                            if w_rt is not None:
-                                w_rt["kernel_id"] = kernel_id
-                                w_rt["drive_mounted"] = True
-                                w_rt["drive_cache_dir"] = row["drive_cache_dir"]
-                                w_rt["drive_mode"] = mount_res.get("mode") or "fuse"
-                                self._persist_runtime_state()
-                        return {"_stage_meta": {"reused": bool(mount_res.get("reused"))}}
                     self.phase(row, "mount_drive", _do_mount)
 
             hf_read_token = self.hub.hf_token() if row["selection"].get("restricted") else None
@@ -1450,6 +1454,34 @@ class Jobs:
                 warm_gpu = None
                 warm_task = None
 
+            def _is_kernel_crash_error(exc):
+                if not isinstance(exc, Problem) or exc.code != "kernel_transport_error":
+                    return False
+                blob = f"{exc} {exc.detail or ''}".lower()
+                return any(
+                    k in blob
+                    for k in (
+                        "kernel restarting",
+                        "kernel died",
+                        "kernel dead",
+                        "kernel has died",
+                        "restarting before the code finished",
+                    )
+                )
+
+            def _invalidate_warm_kernel_state():
+                with self.changed:
+                    w_rt = self.warm_runtimes.get(endpoint)
+                    if w_rt is not None:
+                        w_rt["kernel_id"] = None
+                        w_rt["loaded_fingerprint"] = None
+                        w_rt["loaded_runner"] = None
+                        w_rt["loaded_model"] = None
+                        w_rt["loaded_revision"] = None
+                        w_rt["loaded_task"] = None
+                        w_rt["drive_mounted"] = False
+                        self._persist_runtime_state()
+
             def _is_dead_kernel_state_error(exc):
                 if not isinstance(exc, Problem):
                     return False
@@ -1460,6 +1492,7 @@ class Jobs:
                     return any(
                         k in blob
                         for k in (
+                            "is not loaded in kernel state",
                             "name '_panel_state' is not defined",
                             "name 'state' is not defined",
                             "name '_panel_model' is not defined",
@@ -1592,6 +1625,19 @@ class Jobs:
                         raise executor.Cancelled()
                     _execute_phase_and_apply("return")
                 except Problem as infer_exc:
+                    if not event.is_set() and _is_kernel_crash_error(infer_exc):
+                        _invalidate_warm_kernel_state()
+                        loc = self._job_locale(row)
+                        raise Problem(
+                            502,
+                            _loc(
+                                loc,
+                                "Colab kernel crashed and restarted during execution (usually host RAM / GPU OOM or native crash). The warm GPU is preserved and will automatically reload on the next run.",
+                                "Colab 内核在执行期间异常崩溃并重启（通常由内存/显存 OOM 或底层崩溃引起）。保活 GPU 已保留，下次运行将自动重新加载模型。",
+                            ),
+                            code="kernel_crashed",
+                            detail=infer_exc.detail or str(infer_exc),
+                        ) from infer_exc
                     if event.is_set() or not _is_dead_kernel_state_error(infer_exc):
                         raise
                     self.append_log(
@@ -1615,6 +1661,11 @@ class Jobs:
                                 w_rt["expires_at"] = refreshed["expires_at"]
                                 w_rt["kernel_id"] = None
                                 w_rt["loaded_fingerprint"] = None
+                                w_rt["loaded_runner"] = None
+                                w_rt["loaded_model"] = None
+                                w_rt["loaded_revision"] = None
+                                w_rt["loaded_task"] = None
+                                w_rt["drive_mounted"] = False
                                 self._persist_runtime_state()
                     except Problem as ref_exc:
                         if ref_exc.status == 404 or ref_exc.code == "runtime_not_found":
@@ -1631,16 +1682,36 @@ class Jobs:
                             ) from ref_exc
                         raise
                     kernel_id = None
+                    if row["use_drive_cache"]:
+                        if event.is_set():
+                            raise executor.Cancelled()
+                        self.phase(row, "mount_drive", _do_mount)
                     for retry_phase in ("load", "infer", "return"):
                         if event.is_set():
                             raise executor.Cancelled()
                         _execute_phase_and_apply(retry_phase)
             else:
                 phases_to_run = ("load",) if row.get("load_only") else ("load", "infer", "return")
-                for phase_name in phases_to_run:
-                    if event.is_set():
-                        raise executor.Cancelled()
-                    _execute_phase_and_apply(phase_name)
+                try:
+                    for phase_name in phases_to_run:
+                        if event.is_set():
+                            raise executor.Cancelled()
+                        _execute_phase_and_apply(phase_name)
+                except Problem as run_exc:
+                    if not event.is_set() and _is_kernel_crash_error(run_exc):
+                        _invalidate_warm_kernel_state()
+                        loc = self._job_locale(row)
+                        raise Problem(
+                            502,
+                            _loc(
+                                loc,
+                                "Colab kernel crashed and restarted during execution (usually host RAM / GPU OOM or native crash). The warm GPU is preserved and will automatically reload on the next run.",
+                                "Colab 内核在执行期间异常崩溃并重启（通常由内存/显存 OOM 或底层崩溃引起）。保活 GPU 已保留，下次运行将自动重新加载模型。",
+                            ),
+                            code="kernel_crashed",
+                            detail=run_exc.detail or str(run_exc),
+                        ) from run_exc
+                    raise
         except Exception as exc:
             if type(exc).__name__ == "Cancelled":
                 status = "cancelled"

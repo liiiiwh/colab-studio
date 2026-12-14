@@ -42,8 +42,32 @@ _PHASE_TIMEOUTS = {
 }
 
 
+_WS_CONNECT_WAIT_SECONDS = 30.0
+
+
+def _wait_ws_handshake(ws_client, max_wait: float = _WS_CONNECT_WAIT_SECONDS) -> bool:
+    """Wait for KernelWebSocketClient handshake to finish if the socket thread is still connecting."""
+    ready = getattr(ws_client, "connection_ready", None)
+    if ready is None or not callable(getattr(ready, "is_set", None)):
+        return False
+    if ready.is_set():
+        return True
+    deadline = time.monotonic() + max(0.0, float(max_wait))
+    while not ready.is_set() and not getattr(ws_client, "shutting_down", False):
+        thread = getattr(ws_client, "connection_thread", None)
+        if thread is None or not thread.is_alive():
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready.wait(timeout=min(0.25, remaining))
+    return bool(ready.is_set())
+
+
 def _configure_ws_keepalive() -> None:
-    """Keep jupyter_kernel_client WebSocket connections alive through 60s-idle proxies."""
+    """Keep jupyter_kernel_client WebSocket connections alive through 60s-idle proxies
+    and tolerate slower (>10s) cross-region/proxied TLS WebSocket handshakes to Colab.
+    """
     try:
         from jupyter_kernel_client.wsclient import KernelWebSocketClient
     except Exception:
@@ -51,6 +75,7 @@ def _configure_ws_keepalive() -> None:
     if getattr(KernelWebSocketClient, "_colab_panel_ws_patched", False):
         return
     orig_run = KernelWebSocketClient._run_websocket
+    orig_start = KernelWebSocketClient.start_channels
 
     def _patched_run(self):
         cur = getattr(self, "ping_interval", 60)
@@ -58,7 +83,17 @@ def _configure_ws_keepalive() -> None:
             self.ping_interval = 15
         return orig_run(self)
 
+    def _patched_start(self, *args, **kwargs):
+        started = time.monotonic()
+        res = orig_start(self, *args, **kwargs)
+        elapsed = time.monotonic() - started
+        extra_wait = max(0.0, _WS_CONNECT_WAIT_SECONDS - elapsed)
+        if extra_wait > 0:
+            _wait_ws_handshake(self, max_wait=extra_wait)
+        return res
+
     KernelWebSocketClient._run_websocket = _patched_run
+    KernelWebSocketClient.start_channels = _patched_start
     KernelWebSocketClient._colab_panel_ws_patched = True
 
 

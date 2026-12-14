@@ -974,6 +974,8 @@ summary {
   background: var(--surface-subtle);
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   min-width: 0;
 }
 
@@ -982,6 +984,15 @@ summary {
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.pi-auto-test-check {
+  flex-shrink: 0;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  gap: 0.3rem;
   white-space: nowrap;
 }
 
@@ -1266,6 +1277,25 @@ input[type="file"] {
   cursor: pointer;
 }
 
+.seed-input-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.seed-input-row input[type="number"] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.seed-random-check {
+  flex-shrink: 0;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  gap: 0.3rem;
+  white-space: nowrap;
+}
+
 button,
 .btn-link {
   cursor: pointer;
@@ -1382,6 +1412,18 @@ button.small,
   margin: 0;
 }
 
+.banner-info {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--text);
+}
+
+.banner-ok {
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+}
+
 .banner-warn {
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
@@ -1392,6 +1434,14 @@ button.small,
   background: var(--err-bg);
   border: 1px solid var(--err-border);
   color: var(--err-text);
+}
+
+.banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
 }
 
 .error-actions {

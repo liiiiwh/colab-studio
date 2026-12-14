@@ -48,6 +48,7 @@ _CONFIGURE_FIELDS = frozenset({
     "default_provider",
     "default_model",
     "default_thinking_level",
+    "chat_timeout_seconds",
     "provider_auth",
     "custom_provider",
     "delete_custom_provider",
@@ -77,7 +78,8 @@ _TEXT_EXTS = frozenset({
 _MAX_JOB_LOG_LINES = 60
 _MAX_JOB_LOG_CHARS = 6000
 _CONTROL_TIMEOUT = 30.0
-DEFAULT_CHAT_TIMEOUT = 1200.0
+DEFAULT_CHAT_TIMEOUT: float | None = None
+_MAX_CONFIGURED_TIMEOUT = 86400
 _UNSET = object()
 
 
@@ -457,7 +459,7 @@ def normalize_locale(locale: str | None) -> str:
     return "zh" if raw.startswith("zh") else "en"
 
 
-def _build_system_prompt(locale: str = "en") -> str:
+def _build_system_prompt(locale: str = "en", *, allow_gpu_test: bool = True) -> str:
     lang = normalize_locale(locale)
     if lang == "zh":
         lang_rule = (
@@ -469,6 +471,17 @@ def _build_system_prompt(locale: str = "en") -> str:
             "Active UI Language: English (en).\n"
             "- Write all replies, Notebook titles, descriptions, UI input labels, HUD labels, and notes in natural, concise English, unless the user explicitly asks for another language."
         )
+    gpu_test_rule = (
+        "   - Auto GPU Test is ENABLED: once fixed and passing `verify_notebook`, if a warm Colab GPU is already running for this Notebook (or if the user explicitly asked to test on GPU), call `test_notebook` to verify the fix end-to-end and auto-heal any remaining error before reporting completion.\n"
+        if allow_gpu_test
+        else "   - Auto GPU Test is DISABLED by the user: do NOT run GPU reloads or inference tests (`test_notebook` is disabled). Complete zero-CU preflight (`verify_notebook`) and read-only `probe_warm_runtime` checks if a warm GPU exists, update the Notebook cleanly, and remind the user to click Reload / Run Test manually.\n"
+    )
+
+    runtime_tools_doc = (
+        "- `get_runtime_status` / `list_jobs` / `get_job_logs` / `probe_warm_runtime` / `test_notebook`: Inspect live Colab GPU runtimes, recent jobs, and full tracebacks; use `probe_warm_runtime` to introspect installed packages, class paths, `inspect.signature(...)`, VRAM, and live `STATE` inside an already-warm GPU in 1 second; call `test_notebook` on a warm GPU (or when explicitly asked to launch) to verify fixes end-to-end.\n"
+        if allow_gpu_test
+        else "- `get_runtime_status` / `list_jobs` / `get_job_logs` / `probe_warm_runtime`: Inspect live Colab GPU runtimes, recent jobs, and full tracebacks; use `probe_warm_runtime` to introspect installed packages, class paths, `inspect.signature(...)`, VRAM, and live `STATE` inside an already-warm GPU in 1 second (Auto GPU Test is disabled, so do not trigger GPU runs).\n"
+    )
 
     return (
         "You are the model and task adaptation assistant for Colab Studio, a local web console that runs inference, training, and fine-tuning workloads on Google Colab GPUs.\n"
@@ -491,7 +504,7 @@ def _build_system_prompt(locale: str = "en") -> str:
         "- `inspect_hf_file` / `compare_hf_weights`: Read exact files inside any HF repo (`model_index.json`, `transformer/config.json`, workflow JSONs, `.safetensors.index.json`, or `.safetensors` headers via HTTP Range) and dry-run tensor key mapping until `missing_count == 0` with zero GPU usage.\n"
         "- `inspect_github_file`: Browse directories and read/search real source code in any public GitHub repo (`huggingface/diffusers`, `huggingface/transformers`, `sgl-project/sglang`, `ultralytics/ultralytics`, or a model's official GitHub repo) to verify exact class names, module paths, and `__call__` signatures instead of guessing.\n"
         "- `verify_notebook`: Run automated zero-CU preflight verification (AST + embedded-code syntax/undefined-global/boundary checks, `STATE` contract, meta-model FP32 OOM / HF cache mutation / silent input-drop / 5D video encode detectors, live PyPI package/version checks, live HF repo reachability/gated/file checks, and Diffusers component/transformers version checks).\n"
-        "- `get_runtime_status` / `list_jobs` / `get_job_logs` / `probe_warm_runtime` / `test_notebook`: Inspect live Colab GPU runtimes, recent jobs, and full tracebacks; use `probe_warm_runtime` to introspect installed packages, class paths, `inspect.signature(...)`, VRAM, and live `STATE` inside an already-warm GPU in 1 second; call `test_notebook` on a warm GPU (or when explicitly asked to launch) to verify fixes end-to-end.\n"
+        f"{runtime_tools_doc}"
         "- `list_notebooks` / `get_notebook` / `create_notebook` / `update_notebook` / `delete_notebook`: Read and update scripts, dependencies, parameters, `min_vram_gb`, `ui_schema`, HUD metrics, and pure-business `api_example`.\n"
         "\n"
         "Runner Selection & GPU Specs:\n"
@@ -519,6 +532,7 @@ def _build_system_prompt(locale: str = "en") -> str:
         "UI Schema, Rich Output Previews & Pure-Business API Contract:\n"
         "- `ui_schema`: `{inputs: [...], hud: [...], output_type: str, notes: str, preview_html?: str}`.\n"
         f"- Valid `input.type`: {', '.join(UI_FIELD_TYPES)}; valid `input.target`: {', '.join(UI_FIELD_TARGETS)}.\n"
+        "- For any random seed input (`seed`, `*_seed`), ALWAYS use `\"type\": \"seed\", \"default\": -1, \"randomize\": true` instead of a fixed number like `42`, so every submission automatically rolls a fresh random seed (with an inline checkbox in the UI to lock a specific seed). Also include `{\"key\": \"seed\", \"label\": \"Seed\"}` in `ui_schema.hud`, resolve negative/missing seeds in `run_code` (`if seed is None or int(seed) < 0: seed = random.randint(0, 2**31 - 1)`), and call `emit_hud(seed=seed)`.\n"
         "- `select` inputs must provide non-empty `options`; put startup-only knobs under `target: 'load_parameters'` and per-request knobs under `target: 'parameters'` / `'prompt'` / `'files'`.\n"
         f"- `hud` entries: `{{key, label, unit}}`; valid `output_type`: {', '.join(UI_OUTPUT_TYPES)}.\n"
         "- Rich Interactive Output Previews (you have full creative control over how outputs are visualized!):\n"
@@ -544,7 +558,7 @@ def _build_system_prompt(locale: str = "en") -> str:
         "3. **Live Warm-GPU Introspection & End-to-End Auto-Fix**:\n"
         "   - When debugging a failing job on an already-warm Colab GPU, FIRST call `get_job_logs` AND (when inspecting installed classes, module paths, `STATE`, signatures, or VRAM) run a 1-second `probe_warm_runtime(notebook_id, code)` instead of blindly guessing.\n"
         "   - Prefer fixing `run_code` alone whenever the loaded model in `STATE` is already healthy (hot-reload takes 0s and skips reloading GBs of weights).\n"
-        "   - Once fixed and passing `verify_notebook`, if a warm Colab GPU is already running for this Notebook (or if the user explicitly asked to test on GPU), call `test_notebook` to verify the fix end-to-end and auto-heal any remaining error before reporting completion.\n"
+        f"{gpu_test_rule}"
         "\n"
         "Problem-Solving, Flexibility & Tool Usage Guidelines:\n"
         "- Be proactive, creative, and thorough: when debugging or inspecting a task, immediately call `list_jobs`, `get_job_logs`, `get_runtime_status`, and `get_notebook` to inspect real logs, errors, and artifacts instead of guessing.\n"
@@ -710,6 +724,7 @@ class PiAssistant:
         self.agent_dir.mkdir(parents=True, exist_ok=True)
         self.doc_fetcher = doc_fetcher
         self.bridge_runner = bridge_runner or _run_embedded_bridge
+        self._explicit_timeout: bool = timeout is not _UNSET
         self.timeout: float | None = _resolve_chat_timeout(timeout)
         self._activity_lock = threading.Lock()
         self._activity_locale: str = "en"
@@ -817,6 +832,32 @@ class PiAssistant:
             else:
                 self._activity["events"].append({"kind": "done", "text": "完成" if lang == "zh" else "Done", "time": now})
 
+    def _stored_chat_timeout(self) -> tuple[bool, float | None]:
+        settings_path = self.agent_dir / "settings.json"
+        try:
+            if not settings_path.is_file():
+                return False, None
+            raw = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, None
+        if not isinstance(raw, dict) or "chatTimeoutSeconds" not in raw:
+            return False, None
+        val = raw.get("chatTimeoutSeconds")
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False, None
+        fval = float(val)
+        if not math.isfinite(fval) or fval < 0:
+            return False, None
+        return True, (None if fval <= 0 else fval)
+
+    def _effective_chat_timeout(self) -> float | None:
+        if self._explicit_timeout:
+            return self.timeout
+        has_stored, stored_val = self._stored_chat_timeout()
+        if has_stored:
+            return stored_val
+        return self.timeout
+
     def _control_timeout(self) -> float:
         if self.timeout is not None and self.timeout > 0:
             return min(self.timeout, _CONTROL_TIMEOUT)
@@ -824,7 +865,7 @@ class PiAssistant:
 
     def _call_bridge(self, payload: dict, *, timeout: float | None = _UNSET, on_event=None) -> dict:
         if timeout is _UNSET:
-            effective_timeout = self.timeout
+            effective_timeout = self._effective_chat_timeout()
         elif timeout is None or float(timeout) <= 0:
             effective_timeout = None
         else:
@@ -872,7 +913,26 @@ class PiAssistant:
                 f"不支持的配置字段：{', '.join(sorted(unknown))}。",
                 code="invalid_pi_config",
             )
-        payload = {"cmd": "configure", "agent_dir": str(self.agent_dir), **patch}
+        cleaned = dict(patch)
+        if "chat_timeout_seconds" in cleaned:
+            raw_to = cleaned["chat_timeout_seconds"]
+            if raw_to is None or raw_to == "":
+                cleaned["chat_timeout_seconds"] = 0
+            elif isinstance(raw_to, bool):
+                raise Problem(400, "超时时间须为大于等于 0 的数字（0 表示不限时）。", code="invalid_pi_config")
+            else:
+                try:
+                    num_to = float(raw_to)
+                except (TypeError, ValueError):
+                    raise Problem(400, "超时时间须为大于等于 0 的数字（0 表示不限时）。", code="invalid_pi_config") from None
+                if not math.isfinite(num_to) or num_to < 0 or num_to > _MAX_CONFIGURED_TIMEOUT:
+                    raise Problem(
+                        400,
+                        f"超时时间须在 0 到 {_MAX_CONFIGURED_TIMEOUT} 秒之间（0 表示不限时）。",
+                        code="invalid_pi_config",
+                    )
+                cleaned["chat_timeout_seconds"] = int(round(num_to))
+        payload = {"cmd": "configure", "agent_dir": str(self.agent_dir), **cleaned}
         return self._call_bridge(payload, timeout=self._control_timeout())
 
     def _invoke_chat(
@@ -887,6 +947,7 @@ class PiAssistant:
         studio_api: dict | None = None,
         images: list[dict] | None = None,
         locale: str = "en",
+        allow_gpu_test: bool = True,
     ) -> tuple[str, dict]:
         payload: dict = {
             "cmd": "chat",
@@ -895,6 +956,7 @@ class PiAssistant:
             "system_prompt": sys_prompt,
             "message": message,
             "locale": normalize_locale(locale),
+            "allow_gpu_test": bool(allow_gpu_test),
         }
         if images:
             payload["images"] = images
@@ -927,6 +989,7 @@ class PiAssistant:
         studio_api: dict | None = None,
         locale: str | None = None,
         attachments: list[dict] | None = None,
+        auto_gpu_test: bool = True,
     ) -> dict:
         lang = normalize_locale(locale)
         images, attachment_blocks, attachment_names = _prepare_attachments(attachments)
@@ -956,7 +1019,7 @@ class PiAssistant:
         try:
             raw_text, res = self._invoke_chat(
                 "studio-global",
-                _build_system_prompt(lang),
+                _build_system_prompt(lang, allow_gpu_test=auto_gpu_test),
                 user_prompt,
                 provider=provider,
                 model=model,
@@ -964,6 +1027,7 @@ class PiAssistant:
                 studio_api=studio_api,
                 images=images or None,
                 locale=lang,
+                allow_gpu_test=auto_gpu_test,
             )
         except Exception as exc:
             self._end_activity(error=str(exc))
@@ -1007,6 +1071,7 @@ class PiAssistant:
         studio_api: dict | None = None,
         locale: str | None = None,
         attachments: list[dict] | None = None,
+        auto_gpu_test: bool = True,
     ) -> dict:
         lang = normalize_locale(locale)
         images, attachment_blocks, attachment_names = _prepare_attachments(attachments)
@@ -1049,7 +1114,7 @@ class PiAssistant:
                         )
                         self._push_activity("status", doc_warning)
 
-            sys_prompt = _build_system_prompt(lang)
+            sys_prompt = _build_system_prompt(lang, allow_gpu_test=auto_gpu_test)
             user_prompt = _build_user_prompt(
                 nb,
                 cleaned_message,
@@ -1069,6 +1134,7 @@ class PiAssistant:
                 studio_api=studio_api,
                 images=images or None,
                 locale=lang,
+                allow_gpu_test=auto_gpu_test,
             )
             try:
                 assistant_msg, patch = extract_notebook_json(raw_text)
@@ -1093,6 +1159,7 @@ class PiAssistant:
                     thinking_level=thinking_level,
                     studio_api=studio_api,
                     locale=lang,
+                    allow_gpu_test=auto_gpu_test,
                 )
                 try:
                     assistant_msg, patch = extract_notebook_json(repair_text)

@@ -569,7 +569,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pi/chat" and method == "POST":
             body = self.body(MAX_INFER_BODY)
             job_ctx = s.jobs.get(body["job_id"]) if body.get("job_id") else None
-            ui_locale = pi_agent.normalize_locale(body.get("locale") or drive_mgr.get_settings().get("ui_locale"))
+            studio_cfg = drive_mgr.get_settings()
+            ui_locale = pi_agent.normalize_locale(body.get("locale") or studio_cfg.get("ui_locale"))
+            allow_gpu_test = bool(
+                studio_cfg.get("pi_auto_gpu_test", True)
+                if body.get("auto_gpu_test") is None
+                else body.get("auto_gpu_test")
+            )
             nb_target = body.get("notebook_id")
             if isinstance(nb_target, str) and nb_target.strip():
                 chat_res = pi.chat(
@@ -583,6 +589,7 @@ class Handler(BaseHTTPRequestHandler):
                     studio_api=studio_api,
                     locale=ui_locale,
                     attachments=body.get("attachments"),
+                    auto_gpu_test=allow_gpu_test,
                 )
                 updated_nb = chat_res.get("notebook")
                 sync_res = {"ok": True}
@@ -601,6 +608,7 @@ class Handler(BaseHTTPRequestHandler):
                 studio_api=studio_api,
                 locale=ui_locale,
                 attachments=body.get("attachments"),
+                auto_gpu_test=allow_gpu_test,
             )
             global_sess = pi.agent_dir / "sessions" / "studio-global.jsonl"
             sync_res = (
@@ -730,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
                 create_fields = {
                     k: v
                     for k, v in body.items()
-                    if k not in ("auto_adapt", "force_regenerate", "prompt", "locale", "attachments")
+                    if k not in ("auto_adapt", "force_regenerate", "prompt", "locale", "attachments", "auto_gpu_test")
                 }
                 if prompt_text and not create_fields.get("title") and not raw_model:
                     create_fields["title"] = prompt_text[:48]
@@ -754,6 +762,11 @@ class Handler(BaseHTTPRequestHandler):
                             if ui_locale == "zh"
                             else f"Adapt a Notebook based on the attached file(s)/image(s), and call update_notebook on Notebook ({nb['id']}) to populate title, dependencies, load_code, run_code, min_vram_gb, ui_schema, HUD metrics, and api_example."
                         )
+                    allow_gpu_test = bool(
+                        drive_mgr.get_settings().get("pi_auto_gpu_test", True)
+                        if body.get("auto_gpu_test") is None
+                        else body.get("auto_gpu_test")
+                    )
                     try:
                         chat_res = pi.chat(
                             nb["id"],
@@ -762,6 +775,7 @@ class Handler(BaseHTTPRequestHandler):
                             studio_api=studio_api,
                             locale=ui_locale,
                             attachments=raw_attachments,
+                            auto_gpu_test=allow_gpu_test,
                         )
                     except Problem:
                         if not str(nb.get("run_code") or "").strip():
@@ -1009,7 +1023,13 @@ class Handler(BaseHTTPRequestHandler):
             if sub == "chat" and method == "POST":
                 body = self.body(MAX_INFER_BODY)
                 job_ctx = s.jobs.get(body["job_id"]) if body.get("job_id") else None
-                ui_locale = pi_agent.normalize_locale(body.get("locale") or drive_mgr.get_settings().get("ui_locale"))
+                studio_cfg = drive_mgr.get_settings()
+                ui_locale = pi_agent.normalize_locale(body.get("locale") or studio_cfg.get("ui_locale"))
+                allow_gpu_test = bool(
+                    studio_cfg.get("pi_auto_gpu_test", True)
+                    if body.get("auto_gpu_test") is None
+                    else body.get("auto_gpu_test")
+                )
                 chat_res = pi.chat(
                     nb_id,
                     body.get("message"),
@@ -1021,6 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
                     studio_api=studio_api,
                     locale=ui_locale,
                     attachments=body.get("attachments"),
+                    auto_gpu_test=allow_gpu_test,
                 )
                 updated_nb = chat_res.get("notebook")
                 sync_res = {"ok": True}
