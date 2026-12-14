@@ -2642,6 +2642,72 @@ class TestReturnScriptAndEndToEnd(unittest.TestCase):
         self.assertIn('"stage": "Denoise"', infer_out)
         self.assertIn('"step": "8/8"', infer_out)
 
+    def test_save_outputs_to_drive_uploads_artifacts_even_when_weight_cache_disabled(self):
+        fake_torch = _make_fake_torch()
+        uploaded = []
+
+        class _FakeResp:
+            def __init__(self, status_code=200, json_data=None, headers=None):
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self._json = json_data or {}
+                self.headers = headers or {}
+
+            def json(self):
+                return self._json
+
+        class _FakeSession:
+            def __init__(self):
+                self.headers = {}
+                self._seq = 0
+
+            def get(self, url, params=None, timeout=None):
+                return _FakeResp(200, {"files": []})
+
+            def post(self, url, params=None, json=None, headers=None, data=None, timeout=None):
+                self._seq += 1
+                if "upload/drive/v3/files" in url:
+                    return _FakeResp(200, {}, headers={"Location": f"https://upload.example/{self._seq}"})
+                return _FakeResp(200, {"id": f"dir-{self._seq}"})
+
+            def put(self, url, headers=None, data=None, timeout=None):
+                uploaded.append((url, data))
+                return _FakeResp(200, {"id": "up-1"})
+
+        fake_requests = types.SimpleNamespace(Session=_FakeSession)
+        ns = {}
+        load_script = runners.build_load_script(
+            "custom",
+            selection={"repo": "org/fast-hf", "kind": "custom"},
+            use_drive_cache=False,
+            custom_load_code="STATE['ok'] = True\n",
+        )
+        infer_script = runners.build_infer_script(
+            "custom",
+            payload={"prompt": "hi", "_job_id": "abcd1234", "_save_outputs_to_drive": True},
+            custom_infer_code=(
+                "import os\n"
+                "p = os.path.join(ARTIFACT_DIR, 'pic.png')\n"
+                "with open(p, 'wb') as _f: _f.write(b'PNGDATA')\n"
+                "add_artifact(p, name='pic.png', mime='image/png')\n"
+                "RESULT = 'ok'\n"
+            ),
+        )
+        return_script = runners.build_return_script(
+            save_outputs_to_drive=True,
+            drive_cache_dir="/content/drive/MyDrive/colab-inference-cache",
+        )
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "requests": fake_requests}):
+            _exec_script(load_script, ns, "<load_no_cache>")
+            self.assertIsNone(ns["_PANEL_STATE"].get("cache_dirs"))
+            _exec_script(infer_script, ns, "<infer_out_only>")
+            ns["_drive_api_auth_json"] = json.dumps({"access_token": "tok-1", "quota_project": "qp"})
+            ret_out, ret_res = _exec_script(return_script, ns, "<return_out_only>")
+        self.assertEqual(len(uploaded), 1)
+        self.assertEqual(uploaded[0][1], b"PNGDATA")
+        self.assertIn("Synced 1 output file(s) to Google Drive", ret_out)
+        self.assertEqual(ret_res["drive_output_dir"], "/content/drive/MyDrive/colab-inference-cache/outputs/abcd1234")
+
 
 if __name__ == "__main__":
     unittest.main()

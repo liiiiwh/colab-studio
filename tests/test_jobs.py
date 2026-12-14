@@ -1482,6 +1482,53 @@ class JobLifecycleSliceTests(unittest.TestCase):
             finally:
                 fresh.shutdown()
 
+    def test_save_outputs_to_drive_works_without_weight_cache_or_mount_drive(self):
+        self.backend.drive_api_credentials = lambda sess: {"access_token": "ya29.out-only", "quota_project": "qp-1"}
+        seen = []
+        orig_run = self.executor.run_phase
+        orig_mount = self.executor.mount_drive
+        mount_calls = []
+
+        def track_mount(conn, **kw):
+            mount_calls.append(kw)
+            return orig_mount(conn, **kw)
+
+        def track_run(conn, **kw):
+            seen.append(
+                {
+                    "phase": kw.get("phase"),
+                    "use_drive_cache": kw.get("use_drive_cache"),
+                    "save_outputs_to_drive": kw.get("save_outputs_to_drive"),
+                    "drive_api_auth": kw.get("drive_api_auth"),
+                    "payload_save": (kw.get("payload") or {}).get("_save_outputs_to_drive"),
+                }
+            )
+            return orig_run(conn, **kw)
+
+        self.executor.mount_drive = track_mount
+        self.executor.run_phase = track_run
+        try:
+            res = self._wait(
+                self.queue.submit(
+                    self._body(
+                        use_drive_cache=False,
+                        save_outputs_to_drive=True,
+                    )
+                )
+            )
+        finally:
+            self.executor.mount_drive = orig_mount
+            self.executor.run_phase = orig_run
+
+        self.assertEqual(res["status"], "succeeded", res.get("error"))
+        self.assertEqual(mount_calls, [], "must not mount Drive when weight cache is off")
+        by_phase = {item["phase"]: item for item in seen}
+        self.assertFalse(by_phase["load"]["use_drive_cache"])
+        self.assertIsNone(by_phase["load"]["drive_api_auth"], "load must not pull weights from Drive")
+        self.assertTrue(by_phase["infer"]["payload_save"])
+        self.assertTrue(by_phase["return"]["save_outputs_to_drive"])
+        self.assertEqual(by_phase["return"]["drive_api_auth"], {"access_token": "ya29.out-only", "quota_project": "qp-1"})
+
 
 if __name__ == "__main__":
     unittest.main()

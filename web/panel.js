@@ -335,6 +335,9 @@
     "shape.standard": ["Standard RAM", "标准内存"],
     "shape.highmem": ["High RAM", "高内存"],
     "settings.defaultKeepAlive": ["Default Keep-Alive", "默认保活"],
+    "settings.driveWeightCache": ["Drive Weight Cache", "Drive 权重缓存"],
+    "settings.saveOutputsDrive": ["Save Outputs to Drive", "产物存至 Drive"],
+    "runtime.driveWeightCache": ["Drive Weight Cache", "Drive 权重缓存"],
     "settings.driveRoot": ["Drive Cache Root", "Drive 根目录"],
     "settings.hfToken": ["HF Token", "HF 令牌"],
     "btn.saveToken": ["Save Token", "保存令牌"],
@@ -548,6 +551,7 @@
       "spec",
       "keep_alive_seconds",
       "use_drive_cache",
+      "save_outputs_to_drive",
       "drive_cache_dir",
       "async",
       "confirm_cu",
@@ -2087,6 +2091,9 @@
         if (isAuthoritative || !localStore?.getItem("panelDriveCache")) {
           $("use-drive-cache").checked = settings.use_drive_cache;
         }
+      }
+      if (typeof settings.save_outputs_to_drive === "boolean" && $("setting-save-outputs-to-drive")) {
+        $("setting-save-outputs-to-drive").checked = settings.save_outputs_to_drive;
       }
       if (settings.drive_cache_dir) {
         const localDir = localStore ? localStore.getItem("panelDriveCacheDir") : null;
@@ -5178,6 +5185,7 @@
         default_shape: $("setting-default-shape").value || "SHAPE_STANDARD",
         keep_alive_seconds: Number($("setting-keep-alive").value),
         use_drive_cache: $("setting-use-drive-cache").checked,
+        save_outputs_to_drive: $("setting-save-outputs-to-drive") ? $("setting-save-outputs-to-drive").checked : true,
         drive_cache_dir: dir,
         ui_locale: getLocale(),
       };
@@ -5792,6 +5800,7 @@
       const payload = {
         keep_alive_seconds: kaVal === 0 ? -1 : kaVal,
         use_drive_cache: $("use-drive-cache").checked,
+        save_outputs_to_drive: $("setting-save-outputs-to-drive") ? $("setting-save-outputs-to-drive").checked : true,
         drive_cache_dir: $("drive-cache-dir").value.trim() || DEFAULT_DRIVE_CACHE_DIR,
         async: true,
       };
@@ -5893,6 +5902,9 @@
             driveCacheDir: $("drive-cache-dir").value.trim() || DEFAULT_DRIVE_CACHE_DIR,
             async: true,
           });
+          payload.save_outputs_to_drive = $("setting-save-outputs-to-drive")
+            ? $("setting-save-outputs-to-drive").checked
+            : true;
           if (reuseEp) {
             payload.reuse_endpoint = reuseEp;
           } else if (autoMode) {

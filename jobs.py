@@ -87,6 +87,7 @@ SUPPORTED_FIELDS = frozenset({
     "runner",
     "keep_alive_seconds",
     "use_drive_cache",
+    "save_outputs_to_drive",
     "drive_cache_dir",
     "trust_remote_code",
     "extra_packages",
@@ -239,6 +240,7 @@ def parse_input(body, *, require_confirm_cu=True):
         keep_alive = DEFAULT_KEEP_ALIVE_SECONDS
 
     use_drive_cache = bool(body.get("use_drive_cache", False))
+    save_outputs_to_drive = bool(body.get("save_outputs_to_drive", use_drive_cache))
     trust_remote_code = bool(body.get("trust_remote_code", False))
 
     custom_load = body.get("custom_load_code", "")
@@ -315,6 +317,7 @@ def parse_input(body, *, require_confirm_cu=True):
     normalized["load_only"] = load_only
     normalized["reuse_endpoint"] = reuse_endpoint
     normalized["use_drive_cache"] = use_drive_cache
+    normalized["save_outputs_to_drive"] = save_outputs_to_drive
     normalized["trust_remote_code"] = trust_remote_code
     normalized["custom_load_code"] = custom_load
     normalized["custom_infer_code"] = custom_infer
@@ -533,6 +536,7 @@ class Jobs:
             row.setdefault("runner", "transformers")
             row.setdefault("keep_alive_seconds", 0)
             row.setdefault("use_drive_cache", False)
+            row.setdefault("save_outputs_to_drive", bool(row.get("use_drive_cache", False)))
             row.setdefault("drive_cache_dir", runners.DEFAULT_DRIVE_CACHE_DIR)
             row.setdefault("error_code", None)
             row.setdefault("error_detail", None)
@@ -920,6 +924,7 @@ class Jobs:
                 "candidate_specs": body.get("candidate_specs") or [],
                 "keep_alive_seconds": body["keep_alive_seconds"],
                 "use_drive_cache": body["use_drive_cache"],
+                "save_outputs_to_drive": body["save_outputs_to_drive"],
                 "drive_cache_dir": body["drive_cache_dir"],
                 "trust_remote_code": body["trust_remote_code"],
                 "extra_packages": body["extra_packages"],
@@ -1606,6 +1611,7 @@ class Jobs:
                 if k in body and body[k] is not None
             }
             infer_payload["_job_id"] = row["id"]
+            infer_payload["_save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive") or row["use_drive_cache"])
 
             load_fp = self._load_fingerprint(row, body)
             can_skip_load = False
@@ -1711,7 +1717,12 @@ class Jobs:
                         )
                         if "locale" in sig.parameters or has_var_kw:
                             run_kwargs["locale"] = self._job_locale(row)
-                        if row["use_drive_cache"] and p in ("load", "return"):
+                        if "save_outputs_to_drive" in sig.parameters or has_var_kw:
+                            run_kwargs["save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive") or row["use_drive_cache"])
+                        need_drive_auth = (row["use_drive_cache"] and p in ("load", "return")) or (
+                            bool(row.get("save_outputs_to_drive")) and p == "return"
+                        )
+                        if need_drive_auth:
                             if p == "return" and callable(getattr(self.backend, "drive_api_credentials", None)):
                                 try:
                                     drive_api_auth = self.backend.drive_api_credentials(session)

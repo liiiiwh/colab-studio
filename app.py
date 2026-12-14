@@ -993,6 +993,7 @@ class Handler(BaseHTTPRequestHandler):
                         }
                 merged_req.setdefault("keep_alive_seconds", studio_cfg["keep_alive_seconds"])
                 merged_req.setdefault("use_drive_cache", studio_cfg["use_drive_cache"])
+                merged_req.setdefault("save_outputs_to_drive", studio_cfg.get("save_outputs_to_drive", True))
                 merged_req.setdefault("drive_cache_dir", studio_cfg["drive_cache_dir"])
                 is_async = bool(merged_req.get("async", False))
                 job_payload = store.build_start_payload(nb, merged_req)
@@ -1088,6 +1089,8 @@ class Handler(BaseHTTPRequestHandler):
                         merged_req["use_drive_cache"] = bool(warm_rt.get("drive_mounted", False))
                     else:
                         merged_req["use_drive_cache"] = studio_cfg["use_drive_cache"]
+                if "save_outputs_to_drive" not in merged_req or merged_req["save_outputs_to_drive"] is None:
+                    merged_req["save_outputs_to_drive"] = studio_cfg.get("save_outputs_to_drive", True)
                 if "drive_cache_dir" not in merged_req or not merged_req["drive_cache_dir"]:
                     if warm_matches and warm_rt.get("drive_cache_dir"):
                         merged_req["drive_cache_dir"] = warm_rt["drive_cache_dir"]

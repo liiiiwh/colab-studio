@@ -191,7 +191,8 @@ class DriveStateManager:
             "default_gpu": "L4",
             "default_shape": "SHAPE_STANDARD",
             "keep_alive_seconds": -1,
-            "use_drive_cache": True,
+            "use_drive_cache": False,
+            "save_outputs_to_drive": True,
             "drive_cache_dir": runners.DEFAULT_DRIVE_CACHE_DIR,
             "ui_locale": DEFAULT_LOCALE,
             "pi_auto_gpu_test": True,
@@ -223,7 +224,8 @@ class DriveStateManager:
             "default_gpu": raw.get("default_gpu") or "L4",
             "default_shape": raw.get("default_shape") or "SHAPE_STANDARD",
             "keep_alive_seconds": raw.get("keep_alive_seconds", -1),
-            "use_drive_cache": bool(raw.get("use_drive_cache", True)),
+            "use_drive_cache": bool(raw.get("use_drive_cache", False)),
+            "save_outputs_to_drive": bool(raw.get("save_outputs_to_drive", True)),
             "drive_cache_dir": raw.get("drive_cache_dir") or runners.DEFAULT_DRIVE_CACHE_DIR,
             "ui_locale": ui_locale,
             "pi_auto_gpu_test": bool(raw.get("pi_auto_gpu_test", True)),
@@ -260,6 +262,8 @@ class DriveStateManager:
                 cur["keep_alive_seconds"] = ka
             if "use_drive_cache" in patch and patch["use_drive_cache"] is not None:
                 cur["use_drive_cache"] = bool(patch["use_drive_cache"])
+            if "save_outputs_to_drive" in patch and patch["save_outputs_to_drive"] is not None:
+                cur["save_outputs_to_drive"] = bool(patch["save_outputs_to_drive"])
             if "pi_auto_gpu_test" in patch and patch["pi_auto_gpu_test"] is not None:
                 cur["pi_auto_gpu_test"] = bool(patch["pi_auto_gpu_test"])
             if "pi_auto_diagnose" in patch and patch["pi_auto_diagnose"] is not None:

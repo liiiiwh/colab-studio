@@ -4440,6 +4440,46 @@ test("Slice 32: Auto-discovered cloud GPUs appear as reusable, live Check suppor
   h.app.destroy();
 });
 
+test("Slice 33: Drive Weight Cache defaults to unchecked while Save Outputs to Drive defaults to checked and saves via Settings", async () => {
+  const savedSettings = [];
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/settings": {
+        status: 200,
+        data: {
+          default_gpu: "L4",
+          default_shape: "SHAPE_STANDARD",
+          keep_alive_seconds: -1,
+          use_drive_cache: false,
+          save_outputs_to_drive: true,
+          drive_cache_dir: "/content/drive/MyDrive/colab-inference-cache",
+          ui_locale: "en",
+          has_hf_token: false,
+        },
+      },
+      "PUT /api/settings": (req) => {
+        savedSettings.push(req.body);
+        return { status: 200, data: { settings: req.body, drive_sync: { ok: true } } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+  assert.equal(h.$("use-drive-cache").checked, false, "Drive Weight Cache must default to unchecked");
+  assert.equal(h.$("setting-use-drive-cache").checked, false);
+  assert.equal(h.$("setting-save-outputs-to-drive").checked, true, "Save Outputs to Drive must default to checked");
+
+  // Toggle both in Settings and submit
+  h.$("setting-use-drive-cache").checked = true;
+  h.$("setting-save-outputs-to-drive").checked = false;
+  await h.$("settings-form").dispatchEvent({ type: "submit" });
+  assert.equal(savedSettings.length, 1);
+  assert.equal(savedSettings[0].use_drive_cache, true);
+  assert.equal(savedSettings[0].save_outputs_to_drive, false);
+
+  h.app.destroy();
+});
+
 
 
 

@@ -3023,10 +3023,21 @@ def _panel_run_infer():
 
     cache_dirs = state.get("cache_dirs") if isinstance(state.get("cache_dirs"), dict) else None
     job_id_hint = payload.get("_job_id")
+    save_outputs_to_drive = bool(payload.get("_save_outputs_to_drive"))
     drive_output_dir = None
-    if cache_dirs and isinstance(job_id_hint, str) and job_id_hint and all(c in "0123456789abcdefABCDEF-_" for c in job_id_hint):
-        drive_output_dir = os.path.join(cache_dirs["outputs"], job_id_hint)
-        os.makedirs(drive_output_dir, exist_ok=True)
+    if isinstance(job_id_hint, str) and job_id_hint and all(c in "0123456789abcdefABCDEF-_" for c in job_id_hint):
+        _out_base = None
+        if cache_dirs and isinstance(cache_dirs.get("outputs"), str):
+            _out_base = cache_dirs["outputs"]
+        elif save_outputs_to_drive:
+            _out_base = (
+                "/content/.panel-drive-cache/outputs"
+                if os.path.isdir("/content") and os.access("/content", os.W_OK)
+                else os.path.join(tempfile.gettempdir(), "panel-drive-outputs")
+            )
+        if _out_base:
+            drive_output_dir = os.path.join(_out_base, job_id_hint)
+            os.makedirs(drive_output_dir, exist_ok=True)
 
     def emit_hud(metrics=None, **kwargs):
         merged = {{}}
@@ -3086,6 +3097,8 @@ def build_return_script(
     max_artifact_bytes: int = 64 * 1024 * 1024,
     chunk_bytes: int = 65536,
     locale: str = "en",
+    save_outputs_to_drive: bool = False,
+    drive_cache_dir: str = DEFAULT_DRIVE_CACHE_DIR,
 ) -> str:
     """Build a self-contained remote script to serialize _PANEL_OUTPUT and artifacts."""
     if isinstance(max_json_bytes, bool) or not isinstance(max_json_bytes, int) or max_json_bytes <= 0:
@@ -3096,6 +3109,9 @@ def build_return_script(
         raise ValueError("chunk_bytes must be a positive integer.")
     guess_kind_indented = textwrap.indent(_GUESS_KIND_SNIPPET, "    ")
     is_zh = str(locale or "en").strip().lower().startswith("zh")
+    _save_outputs_flag = bool(save_outputs_to_drive)
+    _drive_display_root_fallback = validate_drive_cache_dir(drive_cache_dir) if drive_cache_dir else DEFAULT_DRIVE_CACHE_DIR
+    _drive_segments_fallback = drive_folder_segments(_drive_display_root_fallback)
 
     return f"""\
 def _panel_run_return():
@@ -3208,8 +3224,11 @@ def _panel_run_return():
         _state = globals().get("_PANEL_STATE") if isinstance(globals().get("_PANEL_STATE"), dict) else {{}}
         _out_dir = out.get("_drive_synced_dir") or out.get("drive_output_dir")
         _already_synced = bool(out.get("_drive_synced_dir"))
+        _save_outputs_flag = {_save_outputs_flag!r}
+        _drive_segments_fallback = {_drive_segments_fallback!r}
+        _drive_display_root_fallback = {_drive_display_root_fallback!r}
         try:
-            if not _already_synced and _out_dir and isinstance(_out_dir, str) and os.path.isdir(_out_dir) and _state.get("drive_mode") == "drive_api" and _raw_da:
+            if not _already_synced and _out_dir and isinstance(_out_dir, str) and os.path.isdir(_out_dir) and (_state.get("drive_mode") == "drive_api" or _save_outputs_flag) and _raw_da:
                 try:
                     _da = json.loads(_raw_da)
                     _tok = _da.get("access_token") if isinstance(_da, dict) else None
@@ -3227,7 +3246,7 @@ def _panel_run_return():
                             if os.path.isfile(_full):
                                 _rel = os.path.relpath(_full, _out_dir).replace(os.sep, "/")
                                 _local_files.append((_rel, _full))
-                    if _tok and _outputs_fid and _job_folder_name and _local_files:
+                    if _tok and _job_folder_name and _local_files:
                         import requests as _req
                         _s = _req.Session()
                         _s.headers["Authorization"] = "Bearer " + _tok
@@ -3255,7 +3274,18 @@ def _panel_run_return():
                                 _folder_cache[_ck] = _fid
                             return _fid
 
-                        _j_fid = _ensure_drive_dir(_outputs_fid, _job_folder_name)
+                        if not _outputs_fid:
+                            _cur_fid = "root"
+                            for _seg in list(_drive_segments_fallback) + ["outputs"]:
+                                _cur_fid = _ensure_drive_dir(_cur_fid, _seg)
+                                if not _cur_fid:
+                                    break
+                            _outputs_fid = _cur_fid
+                            if _outputs_fid and isinstance(_state, dict):
+                                if not isinstance(_state.get("drive_meta"), dict):
+                                    _state["drive_meta"] = {{}}
+                                _state["drive_meta"]["outputs_folder_id"] = _outputs_fid
+                        _j_fid = _ensure_drive_dir(_outputs_fid, _job_folder_name) if _outputs_fid else None
                         if _j_fid:
                             _uploaded_cnt = 0
                             _chunk_sz = 16 * 1024 * 1024
@@ -3311,7 +3341,7 @@ def _panel_run_return():
                                             _off += len(_chunk)
                                     if _ok_file:
                                         _uploaded_cnt += 1
-                            _disp_root = _state.get("drive_display_root") or ""
+                            _disp_root = _state.get("drive_display_root") or _drive_display_root_fallback
                             if _disp_root:
                                 _out_dir = f"{{_disp_root}}/outputs/{{_job_folder_name}}"
                             if _uploaded_cnt:

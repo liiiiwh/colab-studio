@@ -1311,6 +1311,7 @@ def run_phase(
     hf_token=None,
     drive_api_auth=None,
     use_drive_cache=False,
+    save_outputs_to_drive=False,
     drive_cache_dir=runners.DEFAULT_DRIVE_CACHE_DIR,
     trust_remote_code=False,
     extra_packages=None,
@@ -1347,7 +1348,11 @@ def run_phase(
         elif phase == "infer":
             script = _prepare_infer_script(runner, payload_dict, custom_infer_code)
         else:
-            script = runners.build_return_script(locale=locale)
+            script = runners.build_return_script(
+                locale=locale,
+                save_outputs_to_drive=bool(save_outputs_to_drive or use_drive_cache),
+                drive_cache_dir=drive_cache_dir,
+            )
     except ValueError as exc:
         raise colab_backend.Problem(400, str(exc), code="invalid_phase_input") from exc
 

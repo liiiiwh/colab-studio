@@ -111,8 +111,12 @@
                 <option value="0" data-i18n="ka.release">Release after run</option>
               </select>
               <label class="check-inline">
-                <input id="setting-use-drive-cache" type="checkbox" checked>
-                <span>Google Drive</span>
+                <input id="setting-use-drive-cache" type="checkbox">
+                <span data-i18n="settings.driveWeightCache">Drive Weight Cache</span>
+              </label>
+              <label class="check-inline">
+                <input id="setting-save-outputs-to-drive" type="checkbox" checked>
+                <span data-i18n="settings.saveOutputsDrive">Save Outputs to Drive</span>
               </label>
             </div>
           </div>
@@ -205,8 +209,8 @@
               </select>
             </div>
             <label class="check-inline drive-check">
-              <input id="use-drive-cache" type="checkbox" checked>
-              <span>Google Drive</span>
+              <input id="use-drive-cache" type="checkbox">
+              <span data-i18n="runtime.driveWeightCache">Drive Weight Cache</span>
             </label>
             <div class="service-actions">
               <span id="service-status" class="pill pill-muted" data-i18n="service.stopped">Stopped</span>

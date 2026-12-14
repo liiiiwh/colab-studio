@@ -335,6 +335,21 @@ class DriveStateSyncTests(unittest.TestCase):
             self.assertFalse(nb_sess.exists())
             self.assertEqual(pulled2["pulled_sessions"], 0)
 
+    def test_default_settings_disable_weight_cache_and_enable_output_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            mgr = drive_state.DriveStateManager(p, p / "pi", p / "notebooks")
+            defaults = mgr.get_settings()
+            self.assertFalse(defaults["use_drive_cache"])
+            self.assertTrue(defaults["save_outputs_to_drive"])
+
+            pub, _ = mgr.update_settings({"use_drive_cache": True, "save_outputs_to_drive": False})
+            self.assertTrue(pub["use_drive_cache"])
+            self.assertFalse(pub["save_outputs_to_drive"])
+            reloaded = drive_state.DriveStateManager(p, p / "pi", p / "notebooks").get_settings()
+            self.assertTrue(reloaded["use_drive_cache"])
+            self.assertFalse(reloaded["save_outputs_to_drive"])
+
 
 if __name__ == "__main__":
     unittest.main()
