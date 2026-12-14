@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import math
 import mimetypes
 import os
 import re
@@ -76,6 +77,45 @@ _TEXT_EXTS = frozenset({
 _MAX_JOB_LOG_LINES = 60
 _MAX_JOB_LOG_CHARS = 6000
 _CONTROL_TIMEOUT = 30.0
+DEFAULT_CHAT_TIMEOUT = 1200.0
+_UNSET = object()
+
+
+def _resolve_chat_timeout(timeout=_UNSET) -> float | None:
+    if timeout is _UNSET:
+        raw = (os.environ.get("COLAB_STUDIO_PI_TIMEOUT") or "").strip()
+        if not raw:
+            return DEFAULT_CHAT_TIMEOUT
+        try:
+            val = float(raw)
+        except ValueError:
+            return DEFAULT_CHAT_TIMEOUT
+        if not math.isfinite(val):
+            return DEFAULT_CHAT_TIMEOUT
+        return None if val <= 0 else val
+    if timeout is None:
+        return None
+    val = float(timeout)
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
+def _timeout_message(locale: str | None, timeout_sec: float | None) -> str:
+    lang = normalize_locale(locale)
+    if timeout_sec and timeout_sec >= 60 and abs(timeout_sec - round(timeout_sec / 60) * 60) < 1e-6:
+        mins = int(round(timeout_sec / 60))
+        if lang == "zh":
+            return f"Pi Agent 响应超时（超过 {mins} 分钟），请稍后重试或简化需求。"
+        return f"Pi Agent timed out after {mins} min. Please retry or simplify the request."
+    secs = int(round(timeout_sec)) if timeout_sec else 0
+    if lang == "zh":
+        if secs:
+            return f"Pi Agent 响应超时（超过 {secs} 秒），请稍后重试或简化需求。"
+        return "Pi Agent 响应超时，请稍后重试或简化需求。"
+    if secs:
+        return f"Pi Agent timed out after {secs}s. Please retry or simplify the request."
+    return "Pi Agent timed out. Please retry or simplify the request."
 
 
 def _redact(text) -> str:
@@ -173,9 +213,10 @@ _MAX_ACTIVITY_EVENTS = 80
 _MAX_PARTIAL_CHARS = 8000
 
 
-def _run_embedded_bridge(payload: dict, timeout: float = _CONTROL_TIMEOUT, *, on_event=None) -> dict:
+def _run_embedded_bridge(payload: dict, timeout: float | None = _CONTROL_TIMEOUT, *, on_event=None) -> dict:
     node_bin, env = find_node_binary()
     stdin_data = json.dumps(payload, ensure_ascii=False)
+    wait_timeout = None if (timeout is None or float(timeout) <= 0) else float(timeout)
     if on_event is None:
         try:
             proc = subprocess.run(
@@ -184,7 +225,7 @@ def _run_embedded_bridge(payload: dict, timeout: float = _CONTROL_TIMEOUT, *, on
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=timeout,
+                timeout=wait_timeout,
             )
             stdout_text = proc.stdout or ""
             stderr_text = proc.stderr or ""
@@ -192,9 +233,9 @@ def _run_embedded_bridge(payload: dict, timeout: float = _CONTROL_TIMEOUT, *, on
         except subprocess.TimeoutExpired as exc:
             raise Problem(
                 504,
-                "Pi Agent 响应超时，请稍后重试或简化需求。",
+                _timeout_message(payload.get("locale"), wait_timeout),
                 code="pi_timeout",
-                detail=_redact(f"timeout={timeout}s: {exc}"),
+                detail=_redact(f"timeout={wait_timeout}s: {exc}"),
             ) from exc
         except OSError as exc:
             raise Problem(
@@ -252,7 +293,7 @@ def _run_embedded_bridge(payload: dict, timeout: float = _CONTROL_TIMEOUT, *, on
                     pass
 
                 try:
-                    returncode = proc.wait(timeout=timeout)
+                    returncode = proc.wait(timeout=wait_timeout)
                 except subprocess.TimeoutExpired as exc:
                     try:
                         proc.kill()
@@ -263,9 +304,9 @@ def _run_embedded_bridge(payload: dict, timeout: float = _CONTROL_TIMEOUT, *, on
                     t_out.join(timeout=1.0)
                     raise Problem(
                         504,
-                        "Pi Agent 响应超时，请稍后重试或简化需求。",
+                        _timeout_message(payload.get("locale"), wait_timeout),
                         code="pi_timeout",
-                        detail=_redact(f"timeout={timeout}s: {exc}"),
+                        detail=_redact(f"timeout={wait_timeout}s: {exc}"),
                     ) from exc
 
                 t_err.join(timeout=2.0)
@@ -644,14 +685,14 @@ class PiAssistant:
         *,
         doc_fetcher=None,
         bridge_runner=None,
-        timeout: float = 180.0,
+        timeout: float | None = _UNSET,
     ):
         self.store = store
         self.agent_dir = Path(agent_dir)
         self.agent_dir.mkdir(parents=True, exist_ok=True)
         self.doc_fetcher = doc_fetcher
         self.bridge_runner = bridge_runner or _run_embedded_bridge
-        self.timeout = float(timeout)
+        self.timeout: float | None = _resolve_chat_timeout(timeout)
         self._activity_lock = threading.Lock()
         self._activity_locale: str = "en"
         self._activity: dict = {
@@ -758,8 +799,18 @@ class PiAssistant:
             else:
                 self._activity["events"].append({"kind": "done", "text": "完成" if lang == "zh" else "Done", "time": now})
 
-    def _call_bridge(self, payload: dict, *, timeout: float | None = None, on_event=None) -> dict:
-        effective_timeout = self.timeout if timeout is None else float(timeout)
+    def _control_timeout(self) -> float:
+        if self.timeout is not None and self.timeout > 0:
+            return min(self.timeout, _CONTROL_TIMEOUT)
+        return _CONTROL_TIMEOUT
+
+    def _call_bridge(self, payload: dict, *, timeout: float | None = _UNSET, on_event=None) -> dict:
+        if timeout is _UNSET:
+            effective_timeout = self.timeout
+        elif timeout is None or float(timeout) <= 0:
+            effective_timeout = None
+        else:
+            effective_timeout = float(timeout)
         if on_event is not None:
             try:
                 sig = inspect.signature(self.bridge_runner)
@@ -784,13 +835,13 @@ class PiAssistant:
         return pi_status(
             self.agent_dir,
             bridge_runner=self.bridge_runner,
-            timeout=min(self.timeout, _CONTROL_TIMEOUT),
+            timeout=self._control_timeout(),
         )
 
     def get_catalog(self) -> dict:
         return self._call_bridge(
             {"cmd": "catalog", "agent_dir": str(self.agent_dir)},
-            timeout=min(self.timeout, _CONTROL_TIMEOUT),
+            timeout=self._control_timeout(),
         )
 
     def configure(self, patch: dict) -> dict:
@@ -804,7 +855,7 @@ class PiAssistant:
                 code="invalid_pi_config",
             )
         payload = {"cmd": "configure", "agent_dir": str(self.agent_dir), **patch}
-        return self._call_bridge(payload, timeout=min(self.timeout, _CONTROL_TIMEOUT))
+        return self._call_bridge(payload, timeout=self._control_timeout())
 
     def _invoke_chat(
         self,
@@ -1108,6 +1159,6 @@ class PiAssistant:
         self.store.get(nb_id)
         self._call_bridge(
             {"cmd": "reset-session", "agent_dir": str(self.agent_dir), "session_id": nb_id},
-            timeout=min(self.timeout, _CONTROL_TIMEOUT),
+            timeout=self._control_timeout(),
         )
         return self.store.reset_chat(nb_id)

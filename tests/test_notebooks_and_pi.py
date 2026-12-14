@@ -1425,6 +1425,121 @@ class TestPiParsingAndAssistant(unittest.TestCase):
         self.assertIn("update_notebook 失败：boom", zh_texts)
         self.assertIn("完成", zh_texts)
 
+    def test_chat_timeout_defaults_env_disable_and_localized_errors(self):
+        import io
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COLAB_STUDIO_PI_TIMEOUT", None)
+            default_pi = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-default")
+            self.assertEqual(default_pi.timeout, pi_agent.DEFAULT_CHAT_TIMEOUT)
+            self.assertGreaterEqual(default_pi.timeout, 900.0)
+
+        with mock.patch.dict(os.environ, {"COLAB_STUDIO_PI_TIMEOUT": "1500"}):
+            env_pi = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-env")
+            self.assertEqual(env_pi.timeout, 1500.0)
+
+        with mock.patch.dict(os.environ, {"COLAB_STUDIO_PI_TIMEOUT": "0"}):
+            env_off = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-off")
+            self.assertIsNone(env_off.timeout)
+
+        with mock.patch.dict(os.environ, {"COLAB_STUDIO_PI_TIMEOUT": "not-a-number"}):
+            env_bad = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-bad")
+            self.assertEqual(env_bad.timeout, pi_agent.DEFAULT_CHAT_TIMEOUT)
+
+        # Disabled chat timeout (None / 0) passes timeout=None to chat while control ops still use _CONTROL_TIMEOUT.
+        seen: list[tuple[str, float | None]] = []
+
+        def recording_bridge(payload, timeout=None, on_event=None):
+            seen.append((str(payload.get("cmd")), timeout))
+            if payload.get("cmd") == "chat":
+                return {"ok": True, "text": "ok", "tool_calls": []}
+            return {"ok": True, "available": True, "providers": [], "configured_providers": []}
+
+        nb = self.store.create({"title": "Unlimited Timeout"})
+        pi_none = pi_agent.PiAssistant(
+            self.store,
+            Path(self._tmp.name) / "pi-to-none",
+            bridge_runner=recording_bridge,
+            timeout=None,
+        )
+        self.assertIsNone(pi_none.timeout)
+        pi_none.status()
+        pi_none.get_catalog()
+        pi_none.configure({"default_thinking_level": "medium"})
+        pi_none.chat(nb["id"], "Long running task")
+        pi_none.reset_session(nb["id"])
+        self.assertEqual(
+            seen,
+            [
+                ("status", pi_agent._CONTROL_TIMEOUT),
+                ("catalog", pi_agent._CONTROL_TIMEOUT),
+                ("configure", pi_agent._CONTROL_TIMEOUT),
+                ("chat", None),
+                ("reset-session", pi_agent._CONTROL_TIMEOUT),
+            ],
+        )
+
+        # Verify subprocess Popen receives timeout=None when disabled and localized messages on TimeoutExpired.
+        waits: list[float | None] = []
+
+        class FakeOkProc:
+            def __init__(self, cmd, **kwargs):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(json.dumps({"ok": True, "text": "done"}))
+                self.stderr = io.StringIO("")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return 0
+
+        with mock.patch("pi_agent.find_node_binary", return_value=("/fake/node", {"PATH": "/fake"})):
+            with mock.patch("pi_agent.subprocess.Popen", side_effect=FakeOkProc):
+                pi_zero = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-zero", timeout=0)
+                pi_zero.chat(nb["id"], "No timeout")
+        self.assertEqual(waits, [None])
+
+        class FakeTimeoutProc:
+            def __init__(self, cmd, **kwargs):
+                self.cmd = cmd
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("")
+                self.stderr = io.StringIO("")
+                self.killed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def wait(self, timeout=None):
+                if not self.killed:
+                    raise subprocess.TimeoutExpired(self.cmd, timeout or 10)
+                return -9
+
+            def kill(self):
+                self.killed = True
+
+        with mock.patch("pi_agent.find_node_binary", return_value=("/fake/node", {"PATH": "/fake"})):
+            with mock.patch("pi_agent.subprocess.Popen", side_effect=FakeTimeoutProc):
+                pi_en = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-en", timeout=1200.0)
+                with self.assertRaises(Problem) as ctx_en:
+                    pi_en.chat(nb["id"], "Complex task", locale="en")
+                self.assertEqual(ctx_en.exception.code, "pi_timeout")
+                self.assertIn("20 min", str(ctx_en.exception))
+
+                pi_zh = pi_agent.PiAssistant(self.store, Path(self._tmp.name) / "pi-to-zh", timeout=1200.0)
+                with self.assertRaises(Problem) as ctx_zh:
+                    pi_zh.chat(nb["id"], "复杂任务", locale="zh")
+                self.assertEqual(ctx_zh.exception.code, "pi_timeout")
+                self.assertIn("20 分钟", str(ctx_zh.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
