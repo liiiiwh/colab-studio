@@ -4,9 +4,9 @@
 
 一个轻量级本机 Web 控制台，将 Google Colab GPU 与 Google Drive 整合为支持多卡并发、持久缓存的通用推理、训练与微调工作台，内置 AI 助手（Pi Agent）与本机 HTTP API。
 
-![Code-Any-Shape 3D 交互预览工作台](docs/screenshots/code-any-shape-zh.png)
+![Code-Any-Shape 控制面板与实时指标](docs/screenshots/code-any-shape-top-zh.png)
 
-![MiniMax-H3 Turbo 工作台](docs/screenshots/minimax-h3-workspace.png)
+![Code-Any-Shape 3D 交互预览](docs/screenshots/code-any-shape-zh.png)
 
 ## 核心功能
 

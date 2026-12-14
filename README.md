@@ -4,9 +4,9 @@
 
 A lightweight local web console that turns Google Colab GPUs + Google Drive into a persistent, multi-GPU inference, training, and fine-tuning studio — complete with a built-in AI coding agent (Pi Agent) and local HTTP APIs.
 
-![Code-Any-Shape 3D Interactive Workspace](docs/screenshots/code-any-shape-workspace.png)
+![Code-Any-Shape Workspace Controls & Live Metrics](docs/screenshots/code-any-shape-top.png)
 
-![MiniMax-H3 Turbo Workspace](docs/screenshots/minimax-h3-workspace.png)
+![Code-Any-Shape Interactive 3D Preview](docs/screenshots/code-any-shape-workspace.png)
 
 ## Features
 
