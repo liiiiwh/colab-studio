@@ -1055,6 +1055,7 @@ function baseStudioRoutes(overrides = {}) {
       },
     },
     "GET /api/pi/status": { status: 200, data: { available: true, path: "/usr/local/bin/pi", version: "0.40.0", error: null } },
+    "GET /api/pi/activity": { status: 200, data: { running: false, can_steer: false, notebook_id: null, events: [], partial_text: "", error: null } },
     "GET /api/notebooks": { status: 200, data: { notebooks: [] } },
     "GET /api/jobs": { status: 200, data: { active_id: null, waiting_ids: [], active_resources: 0, jobs: [] } },
     "GET /api/runtime": { status: 200, data: { warm: null, recovery_error: null } },
@@ -2131,6 +2132,7 @@ test("Slice 8b: Native Pi Model Config UI loads /api/pi/catalog, cascades provid
 
 test("Slice 9: Left auto-adapt streams live Pi activity logs into the right Pi Agent pane", async () => {
   let resolveAdapt;
+  let adaptStarted = false;
   const adaptPromise = new Promise((r) => {
     resolveAdapt = r;
   });
@@ -2139,17 +2141,20 @@ test("Slice 9: Left auto-adapt streams live Pi activity logs into the right Pi A
     routes: baseStudioRoutes({
       "GET /api/pi/activity": () => ({
         status: 200,
-        data: {
-          running: true,
-          label: "自动适配：lightx2v/Minimax-H3-Turbo-Fusion",
-          events: [
-            { kind: "status", text: "拉取模型文档 lightx2v/Minimax-H3-Turbo-Fusion", time: "22:45:01" },
-            { kind: "tool_start", text: "调用 fetch_model_docs", time: "22:45:02" },
-          ],
-          partial_text: "正在生成加载与推理脚本…",
-        },
+        data: adaptStarted
+          ? {
+              running: true,
+              label: "自动适配：lightx2v/Minimax-H3-Turbo-Fusion",
+              events: [
+                { kind: "status", text: "拉取模型文档 lightx2v/Minimax-H3-Turbo-Fusion", time: "22:45:01" },
+                { kind: "tool_start", text: "调用 fetch_model_docs", time: "22:45:02" },
+              ],
+              partial_text: "正在生成加载与推理脚本…",
+            }
+          : { running: false, events: [], partial_text: "" },
       }),
       "POST /api/notebooks": async () => {
+        adaptStarted = true;
         await adaptPromise;
         return {
           status: 201,
@@ -2821,6 +2826,7 @@ test("Slice 17: Auto-GPU rotation option syncs AUTO to Drive, sends candidate_sp
   const savedPatches = [];
   const startBodies = [];
   let resolveAdapt;
+  let adaptStarted = false;
   const adaptGate = new Promise((r) => {
     resolveAdapt = r;
   });
@@ -2851,15 +2857,18 @@ test("Slice 17: Auto-GPU rotation option syncs AUTO to Drive, sends candidate_sp
       },
       "GET /api/pi/activity": () => ({
         status: 200,
-        data: {
-          running: true,
-          notebook_id: "nb-draft-temp",
-          label: "处理：Qwen-Image",
-          events: [{ kind: "tool_start", text: "调用 fetch_model_docs", time: "02:20:01" }],
-          partial_text: "正在分析 Qwen-Image-2.1…",
-        },
+        data: adaptStarted
+          ? {
+              running: true,
+              notebook_id: "nb-draft-temp",
+              label: "处理：Qwen-Image",
+              events: [{ kind: "tool_start", text: "调用 fetch_model_docs", time: "02:20:01" }],
+              partial_text: "正在分析 Qwen-Image-2.1…",
+            }
+          : { running: false, events: [], partial_text: "" },
       }),
       "POST /api/notebooks": async () => {
+        adaptStarted = true;
         await adaptGate;
         return {
           status: 201,
@@ -4705,6 +4714,92 @@ test("Slice 34: Dynamic image/file inputs support clipboard paste, Paste button,
     clipboardData: { files: [makeFakeFile("after.png", "image/png", pngBytesA)] },
   });
   assert.equal(afterDestroyPrevented, false, "document paste listener must be removed on destroy()");
+});
+
+test("Slice 35: Refreshing the page re-attaches to an in-progress backend Pi Agent session and reloads updated chat on completion", async () => {
+  const nbBase = {
+    id: "nb-mm",
+    title: "MiniMax-H3 Turbo",
+    kind: "inference",
+    model: "lightx2v/Minimax-H3-Turbo-Fusion",
+    runner: "custom",
+    recommended_gpu: "AUTO",
+    ui_schema: { inputs: [{ name: "prompt", label: "Prompt", type: "textarea" }], hud: [], output_type: "video" },
+    chat_history: [{ role: "user", content: "Fix this run error" }],
+  };
+  let nbCurrent = { ...nbBase };
+  let activityState = {
+    running: true,
+    can_steer: true,
+    notebook_id: "nb-mm",
+    target_id: "nb-mm",
+    label: "Processing: Fix this run error",
+    events: [
+      { kind: "status", text: "Connected to deepseek/deepseek-flash", time: "05:44:16" },
+      { kind: "tool_start", text: "Calling probe_warm_runtime: nb-mm", time: "05:44:28" },
+    ],
+    partial_text: "Checking pipeline kwargs…",
+    error: null,
+  };
+  const steerCalls = [];
+
+  const h = createStudioHarness({
+    local: { panelActiveNotebookId: "nb-mm" },
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": () => ({ status: 200, data: { notebooks: [nbCurrent] } }),
+      "GET /api/pi/activity": () => ({ status: 200, data: activityState }),
+      "POST /api/pi/steer": (req) => {
+        steerCalls.push(req.body);
+        return { status: 200, data: { ok: true, steered: true } };
+      },
+    }),
+  });
+
+  // Simulate page refresh / cold boot while Pi is already running on the backend
+  await h.app.boot();
+
+  assert.equal(h.$("chat-loading").hidden, false, "Pi working banner must restore on refresh");
+  assert.equal(h.$("btn-chat-stop").hidden, false, "Stop button must restore on refresh");
+  assert.equal(h.$("btn-chat-send").textContent, "Steer", "Mid-run steering must remain available after refresh");
+  assert.match(h.$("chat-thread").textContent, /probe_warm_runtime/, "Live Log events must render immediately after refresh");
+  assert.match(h.$("chat-thread").textContent, /Checking pipeline kwargs/, "Partial stream text must render after refresh");
+  assert.match(h.$("nb-list").textContent, /Pi Running/, "Sidebar card should mark active Pi session");
+
+  // User can steer the re-attached session right after refresh
+  h.$("chat-input").value = "Also keep audio enabled";
+  await h.$("chat-form").dispatchEvent({ type: "submit" });
+  assert.equal(steerCalls.length, 1);
+  assert.equal(steerCalls[0].message, "Also keep audio enabled");
+
+  // Backend Pi session finishes -> next poll detects running=false, refreshes notebooks, shows assistant reply, clears busy state
+  nbCurrent = {
+    ...nbBase,
+    chat_history: [
+      { role: "user", content: "Fix this run error" },
+      { role: "assistant", content: "Updated MiniMax-H3 script and verified.", updated_notebook: true },
+    ],
+  };
+  activityState = {
+    ...activityState,
+    running: false,
+    can_steer: false,
+    partial_text: "",
+    events: [...activityState.events, { kind: "tool_end", text: "update_notebook done", time: "05:46:10" }],
+  };
+
+  // Trigger scheduled 400ms piActivityTimer
+  const piTimer = [...h.timers.values()].find((t) => t.ms === 400);
+  assert.ok(piTimer, "expected 400ms Pi activity poll timer while re-attached");
+  h.timers.delete(piTimer.id);
+  await piTimer.fn();
+
+  assert.equal(h.$("chat-loading").hidden, true, "Pi working banner should clear once backend finishes");
+  assert.equal(h.$("btn-chat-stop").hidden, true);
+  assert.equal(h.$("btn-chat-send").textContent, "Send");
+  assert.match(h.$("chat-thread").textContent, /Updated MiniMax-H3 script and verified\./);
+  assert.doesNotMatch(h.$("nb-list").textContent, /Pi Running/);
+
+  h.app.destroy();
 });
 
 

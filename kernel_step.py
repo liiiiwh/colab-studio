@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import deque
 from contextlib import contextmanager
 import inspect
 import json
@@ -27,6 +28,13 @@ logger = logging.getLogger(__name__)
 _REAL_COLAB_RUNTIME = ColabRuntime
 _DEFAULT_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 _HTTP_ARTIFACT_CHUNK_BYTES = 256 * 1024
+_HTTP_RANGE_MIN_BYTES = 256 * 1024
+_HTTP_RANGE_SMALL_PART_BYTES = 128 * 1024
+_HTTP_RANGE_LARGE_PART_BYTES = 256 * 1024
+_HTTP_RANGE_MAX_WORKERS = 24
+_HTTP_RANGE_PART_TIMEOUT = (8.0, 15.0)
+_HTTP_RANGE_HEDGE_AFTER_SECONDS = 3.5
+_HTTP_PROGRESS_LOG_INTERVAL = 4.0
 
 _RESULT_PREFIX = "COLAB_RESULT "
 _RESULT_BEGIN_PREFIX = "COLAB_RESULT_BEGIN "
@@ -1308,16 +1316,328 @@ class _ArtifactHttpUnavailable(Exception):
     """Raised when Colab Jupyter /files/ endpoint returns 403/404 so caller falls back to inline WebSocket."""
 
 
+def _read_bounded_stream(
+    resp,
+    *,
+    max_bytes: int,
+    cancel_event=None,
+    stop_check=None,
+    chunk_size: int = _HTTP_ARTIFACT_CHUNK_BYTES,
+) -> bytes | None:
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=chunk_size):
+        if _is_cancelled(cancel_event):
+            raise Cancelled()
+        if stop_check is not None and stop_check():
+            return None
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise colab_backend.Problem(
+                502,
+                f"产物大小超过 {max_bytes // (1024 * 1024)} MiB 限制。",
+                code="artifact_too_large",
+            )
+    return bytes(buf)
+
+
+def _download_remote_artifact_parallel(
+    url: str,
+    headers: dict[str, str],
+    *,
+    expected_size: int,
+    max_bytes: int = _DEFAULT_MAX_ARTIFACT_BYTES,
+    cancel_event=None,
+    extra_secrets: tuple[str, ...] = (),
+    http_session=None,
+    on_progress=None,
+    max_workers: int = _HTTP_RANGE_MAX_WORKERS,
+    part_bytes: int | None = None,
+    part_timeout: tuple[float, float] = _HTTP_RANGE_PART_TIMEOUT,
+    hedge_after: float = _HTTP_RANGE_HEDGE_AFTER_SECONDS,
+) -> tuple[bytes, int] | None:
+    """Download an artifact using parallel multi-TCP HTTP Range requests with straggler hedging.
+
+    Returns ``(data, worker_count)`` on success, or ``None`` if the remote endpoint ignores
+    ``Range`` headers (HTTP 200) so the caller can fall back cleanly to single-stream download.
+    """
+    if expected_size > max_bytes:
+        raise colab_backend.Problem(
+            502,
+            f"产物大小超过 {max_bytes // (1024 * 1024)} MiB 限制。",
+            code="artifact_too_large",
+        )
+    if part_bytes is None:
+        part_bytes = (
+            _HTTP_RANGE_SMALL_PART_BYTES
+            if expected_size <= 8 * 1024 * 1024
+            else _HTTP_RANGE_LARGE_PART_BYTES
+        )
+    part_bytes = max(16 * 1024, int(part_bytes))
+    ranges = [
+        (off, min(expected_size - 1, off + part_bytes - 1))
+        for off in range(0, expected_size, part_bytes)
+    ]
+    num_parts = len(ranges)
+    if num_parts <= 1:
+        return None
+    workers = min(max(1, int(max_workers)), num_parts)
+
+    lock = threading.Lock()
+    pending: deque[int] = deque(range(num_parts))
+    in_flight: dict[int, float] = {}
+    hedged: set[int] = set()
+    attempts: dict[int, int] = {}
+    parts: list[bytes | None] = [None] * num_parts
+    state = {
+        "done_count": 0,
+        "bytes_done": 0,
+        "last_progress_t": time.monotonic(),
+        "range_unsupported": False,
+        "full_body_200": None,
+        "abort_error": None,
+    }
+    t0 = time.monotonic()
+    done_event = threading.Event()
+
+    def _record_retry(idx: int, exc: Exception, is_hedge: bool, *, backoff: float = 0.25) -> None:
+        with lock:
+            if done_event.is_set() or parts[idx] is not None:
+                return
+            n_fail = attempts.get(idx, 0) + 1
+            attempts[idx] = n_fail
+            if n_fail >= 4:
+                if state["abort_error"] is None:
+                    state["abort_error"] = colab_backend.Problem(
+                        502,
+                        f"直连下载 Colab 产物分片失败：{type(exc).__name__}",
+                        code="artifact_download_failed",
+                        detail=_redact(f"chunk {idx}: {exc}", extra_secrets),
+                    )
+                done_event.set()
+                return
+            if not is_hedge:
+                in_flight.pop(idx, None)
+                hedged.discard(idx)
+                pending.append(idx)
+        if backoff > 0:
+            _sleep_cancelable(backoff * min(n_fail, 3), cancel_event)
+
+    def _worker() -> None:
+        own_sess = http_session is None
+        local_sess = requests.Session() if own_sess else http_session
+        try:
+            while not done_event.is_set():
+                if _is_cancelled(cancel_event):
+                    done_event.set()
+                    return
+                idx = None
+                is_hedge = False
+                with lock:
+                    if done_event.is_set():
+                        return
+                    if pending:
+                        idx = pending.popleft()
+                        in_flight.setdefault(idx, time.monotonic())
+                    else:
+                        now = time.monotonic()
+                        oldest_idx = None
+                        oldest_t = now
+                        for cand_idx, started_t in in_flight.items():
+                            if (
+                                parts[cand_idx] is None
+                                and cand_idx not in hedged
+                                and (now - started_t) >= hedge_after
+                                and started_t < oldest_t
+                            ):
+                                oldest_t = started_t
+                                oldest_idx = cand_idx
+                        if oldest_idx is not None:
+                            hedged.add(oldest_idx)
+                            idx = oldest_idx
+                            is_hedge = True
+                if idx is None:
+                    done_event.wait(0.15)
+                    continue
+
+                start, end = ranges[idx]
+                expected_len = end - start + 1
+                req_headers = dict(headers)
+                req_headers["Range"] = f"bytes={start}-{end}"
+
+                try:
+                    resp = local_sess.get(url, headers=req_headers, timeout=part_timeout, stream=True)
+                except requests.RequestException as exc:
+                    if own_sess:
+                        try:
+                            local_sess.close()
+                        except Exception:
+                            pass
+                        local_sess = requests.Session()
+                    _record_retry(idx, exc, is_hedge)
+                    continue
+
+                try:
+                    status = int(getattr(resp, "status_code", 0) or 0)
+                    if status in (403, 404):
+                        with lock:
+                            if state["abort_error"] is None:
+                                state["abort_error"] = _ArtifactHttpUnavailable(f"HTTP {status} for Range {start}-{end}")
+                            done_event.set()
+                        return
+                    if status == 200:
+                        with lock:
+                            if state["range_unsupported"] or state["full_body_200"] is not None:
+                                return
+                        if idx == 0:
+                            raw_full = _read_bounded_stream(resp, max_bytes=max_bytes, cancel_event=cancel_event)
+                            with lock:
+                                if raw_full is not None and len(raw_full) == expected_size:
+                                    state["full_body_200"] = raw_full
+                                else:
+                                    state["range_unsupported"] = True
+                                done_event.set()
+                            return
+                        with lock:
+                            state["range_unsupported"] = True
+                            done_event.set()
+                        return
+                    if status in (429, 502, 503, 504):
+                        _record_retry(idx, RuntimeError(f"HTTP {status}"), is_hedge, backoff=0.5)
+                        continue
+                    if status != 206:
+                        with lock:
+                            if state["abort_error"] is None:
+                                state["abort_error"] = colab_backend.Problem(
+                                    502,
+                                    f"直连下载 Colab 产物失败（HTTP {status}）。",
+                                    code="artifact_download_failed",
+                                    detail=_redact(f"GET {url} (Range {start}-{end}) -> HTTP {status}", extra_secrets),
+                                )
+                            done_event.set()
+                        return
+
+                    chunk_bytes = _read_bounded_stream(
+                        resp,
+                        max_bytes=expected_len,
+                        cancel_event=cancel_event,
+                        stop_check=lambda i=idx: done_event.is_set() or parts[i] is not None,
+                        chunk_size=min(_HTTP_ARTIFACT_CHUNK_BYTES, expected_len),
+                    )
+                    if chunk_bytes is None:
+                        continue
+                    if len(chunk_bytes) != expected_len:
+                        if own_sess:
+                            try:
+                                local_sess.close()
+                            except Exception:
+                                pass
+                            local_sess = requests.Session()
+                        _record_retry(
+                            idx,
+                            RuntimeError(f"Short Range read {len(chunk_bytes)} != {expected_len}"),
+                            is_hedge,
+                        )
+                        continue
+                except Cancelled:
+                    done_event.set()
+                    return
+                except colab_backend.Problem as exc:
+                    with lock:
+                        if state["abort_error"] is None:
+                            state["abort_error"] = exc
+                        done_event.set()
+                    return
+                except requests.RequestException as exc:
+                    if own_sess:
+                        try:
+                            local_sess.close()
+                        except Exception:
+                            pass
+                        local_sess = requests.Session()
+                    _record_retry(idx, exc, is_hedge)
+                    continue
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+                progress_snap = None
+                with lock:
+                    if parts[idx] is None:
+                        parts[idx] = chunk_bytes
+                        in_flight.pop(idx, None)
+                        state["done_count"] += 1
+                        state["bytes_done"] += len(chunk_bytes)
+                        if state["done_count"] >= num_parts:
+                            done_event.set()
+                        elif on_progress is not None:
+                            now = time.monotonic()
+                            if now - state["last_progress_t"] >= _HTTP_PROGRESS_LOG_INTERVAL:
+                                state["last_progress_t"] = now
+                                progress_snap = (state["bytes_done"], expected_size, max(0.01, now - t0))
+                if progress_snap is not None:
+                    try:
+                        on_progress(*progress_snap)
+                    except Exception:
+                        pass
+        finally:
+            if own_sess:
+                try:
+                    local_sess.close()
+                except Exception:
+                    pass
+
+    threads = [
+        threading.Thread(target=_worker, name=f"http-artifact-{i}", daemon=True)
+        for i in range(workers)
+    ]
+    for t in threads:
+        t.start()
+    while not done_event.is_set():
+        if _is_cancelled(cancel_event):
+            done_event.set()
+            raise Cancelled()
+        done_event.wait(0.1)
+
+    join_deadline = time.monotonic() + 1.5
+    for t in threads:
+        rem = join_deadline - time.monotonic()
+        if rem > 0:
+            t.join(timeout=rem)
+
+    if _is_cancelled(cancel_event):
+        raise Cancelled()
+    if state["abort_error"] is not None:
+        raise state["abort_error"]
+    if state["full_body_200"] is not None:
+        return state["full_body_200"], 1
+    if state["range_unsupported"]:
+        return None
+    if any(p is None for p in parts):
+        return None
+    assembled = b"".join(parts)  # type: ignore[arg-type]
+    if len(assembled) != expected_size:
+        return None
+    return assembled, workers
+
+
 def _download_remote_artifact(
     connection: dict,
     remote_path: str,
     *,
+    expected_size: int | None = None,
     max_bytes: int = _DEFAULT_MAX_ARTIFACT_BYTES,
     cancel_event=None,
     extra_secrets: tuple[str, ...] = (),
     timeout: float = 60.0,
     http_session=None,
-) -> bytes:
+    on_progress=None,
+    max_workers: int = _HTTP_RANGE_MAX_WORKERS,
+    return_meta: bool = False,
+) -> bytes | tuple[bytes, int]:
     if not isinstance(remote_path, str) or not remote_path.startswith("/"):
         raise _ArtifactHttpUnavailable(f"Unsupported remote artifact path: {remote_path!r}")
     parts = PurePosixPath(remote_path).parts
@@ -1331,6 +1651,27 @@ def _download_remote_artifact(
     rel_path = remote_path.lstrip("/")
     url = f"{base}/files/{urllib.parse.quote(rel_path, safe='/')}"
     headers = {"X-Colab-Runtime-Proxy-Token": token}
+
+    if (
+        isinstance(expected_size, int)
+        and expected_size >= _HTTP_RANGE_MIN_BYTES
+        and max_workers > 1
+    ):
+        parallel_res = _download_remote_artifact_parallel(
+            url,
+            headers,
+            expected_size=expected_size,
+            max_bytes=max_bytes,
+            cancel_event=cancel_event,
+            extra_secrets=extra_secrets,
+            http_session=http_session,
+            on_progress=on_progress,
+            max_workers=max_workers,
+        )
+        if parallel_res is not None:
+            raw_bytes, used_workers = parallel_res
+            return (raw_bytes, used_workers) if return_meta else raw_bytes
+
     own_session = http_session is None
     sess = requests.Session() if own_session else http_session
     last_exc: Exception | None = None
@@ -1376,20 +1717,9 @@ def _download_remote_artifact(
                             )
                     except ValueError:
                         pass
-                buf = bytearray()
-                for chunk in resp.iter_content(chunk_size=_HTTP_ARTIFACT_CHUNK_BYTES):
-                    if _is_cancelled(cancel_event):
-                        raise Cancelled()
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise colab_backend.Problem(
-                            502,
-                            f"产物大小超过 {max_bytes // (1024 * 1024)} MiB 限制。",
-                            code="artifact_too_large",
-                        )
-                return bytes(buf)
+                raw_single = _read_bounded_stream(resp, max_bytes=max_bytes, cancel_event=cancel_event)
+                assert raw_single is not None
+                return (raw_single, 1) if return_meta else raw_single
             except (_ArtifactHttpUnavailable, Cancelled, colab_backend.Problem):
                 raise
             except requests.RequestException as exc:
@@ -1451,27 +1781,55 @@ def _hydrate_remote_artifacts(
                 continue
             rpath = item.get("remote_path")
             if isinstance(rpath, str) and not item.get("bytes") and not item.get("base64"):
+                name = item.get("name") or posixpath.basename(rpath)
+                expected_size = item.get("size") if isinstance(item.get("size"), int) else None
                 t0 = time.monotonic()
-                raw = _download_remote_artifact(
-                    connection,
-                    rpath,
-                    max_bytes=max_bytes,
-                    cancel_event=cancel_event,
-                    extra_secrets=extra_secrets,
-                    http_session=sess,
-                )
-                dt = max(0.01, time.monotonic() - t0)
-                if callable(on_log):
-                    name = item.get("name") or posixpath.basename(rpath)
-                    mb = len(raw) / (1024 * 1024)
-                    speed = mb / dt
+
+                def _emit_progress(done_b: int, total_b: int, elapsed_s: float, _name=name) -> None:
+                    if not callable(on_log):
+                        return
+                    done_mb = done_b / (1024 * 1024)
+                    total_mb = total_b / (1024 * 1024)
+                    spd = done_mb / max(0.01, elapsed_s)
                     on_log(
                         _loc(
                             locale,
-                            f"[http-files] Downloaded {name} ({mb:.2f} MB in {dt:.1f}s, {speed:.1f} MB/s)",
-                            f"[http-files] 已直连下载 {name}（{mb:.2f} MB · {dt:.1f}s · {speed:.1f} MB/s）",
+                            f"[http-files] Downloading {_name}: {done_mb:.2f} / {total_mb:.2f} MB ({spd:.2f} MB/s)…",
+                            f"[http-files] 正在并行下载 {_name}：{done_mb:.2f} / {total_mb:.2f} MB（{spd:.2f} MB/s）…",
                         )
                     )
+
+                raw, used_workers = _download_remote_artifact(
+                    connection,
+                    rpath,
+                    expected_size=expected_size,
+                    max_bytes=max_bytes,
+                    cancel_event=cancel_event,
+                    extra_secrets=extra_secrets,
+                    http_session=None if own_session else sess,
+                    on_progress=_emit_progress,
+                    return_meta=True,
+                )
+                dt = max(0.01, time.monotonic() - t0)
+                if callable(on_log):
+                    mb = len(raw) / (1024 * 1024)
+                    speed = mb / dt
+                    if used_workers > 1:
+                        on_log(
+                            _loc(
+                                locale,
+                                f"[http-files] Downloaded {name} ({mb:.2f} MB in {dt:.1f}s, {speed:.2f} MB/s, {used_workers}x parallel)",
+                                f"[http-files] 已并行直连下载 {name}（{mb:.2f} MB · {dt:.1f}s · {speed:.2f} MB/s · {used_workers} 并发）",
+                            )
+                        )
+                    else:
+                        on_log(
+                            _loc(
+                                locale,
+                                f"[http-files] Downloaded {name} ({mb:.2f} MB in {dt:.1f}s, {speed:.2f} MB/s)",
+                                f"[http-files] 已直连下载 {name}（{mb:.2f} MB · {dt:.1f}s · {speed:.2f} MB/s）",
+                            )
+                        )
                 entry = {k: v for k, v in item.items() if k != "remote_path"}
                 entry["bytes"] = raw
                 hydrated.append(entry)
@@ -1717,47 +2075,50 @@ def run_phase(
             _raise_if_remote_error(outputs, phase, extra_secrets=extra_secrets)
             result = _parse_colab_result(outputs, phase, extra_secrets)
             final_kernel_id = rt.kernel_id
-            if phase == "return" and use_http_artifacts:
-                try:
-                    result = _hydrate_remote_artifacts(
-                        connection,
-                        result,
-                        max_bytes=_DEFAULT_MAX_ARTIFACT_BYTES,
-                        cancel_event=cancel_event,
-                        on_log=on_log,
-                        extra_secrets=extra_secrets,
-                        locale=locale,
-                        http_session=artifact_http_session,
+            break
+
+    # Close kernel WebSocket cleanly before running parallel HTTP /files/ downloads.
+    if phase == "return" and use_http_artifacts:
+        try:
+            result = _hydrate_remote_artifacts(
+                connection,
+                result,
+                max_bytes=_DEFAULT_MAX_ARTIFACT_BYTES,
+                cancel_event=cancel_event,
+                on_log=on_log,
+                extra_secrets=extra_secrets,
+                locale=locale,
+                http_session=artifact_http_session,
+            )
+        except _ArtifactHttpUnavailable:
+            if callable(on_log):
+                on_log(
+                    _loc(
+                        locale,
+                        "[http-files] Direct HTTP file download unavailable; falling back to inline kernel return…",
+                        "[http-files] 直连 HTTP 文件下载不可用，自动回退为内核内联回传…",
                     )
-                except _ArtifactHttpUnavailable:
-                    if callable(on_log):
-                        on_log(
-                            _loc(
-                                locale,
-                                "[http-files] Direct HTTP file download unavailable; falling back to inline kernel return…",
-                                "[http-files] 直连 HTTP 文件下载不可用，自动回退为内核内联回传…",
-                            )
-                        )
-                    fallback_script = runners.build_return_script(
-                        locale=locale,
-                        save_outputs_to_drive=effective_save_outputs,
-                        drive_cache_dir=drive_cache_dir,
-                        inline_artifacts=True,
-                    )
-                    with _managed_runtime(
-                        connection,
-                        kernel_id=final_kernel_id,
-                        runtime_factory=runtime_factory,
-                        cancel_event=cancel_event,
-                        extra_secrets=extra_secrets,
-                    ) as (fb_rt, _fb_stop):
-                        fb_outputs = fb_rt.execute_code(fallback_script, timeout=effective_timeout)
-                        if _is_cancelled(cancel_event):
-                            raise Cancelled()
-                        _raise_if_remote_error(fb_outputs, phase, extra_secrets=extra_secrets)
-                        result = _parse_colab_result(fb_outputs, phase, extra_secrets)
-                        final_kernel_id = fb_rt.kernel_id
-            return final_kernel_id, result
+                )
+            fallback_script = runners.build_return_script(
+                locale=locale,
+                save_outputs_to_drive=effective_save_outputs,
+                drive_cache_dir=drive_cache_dir,
+                inline_artifacts=True,
+            )
+            with _managed_runtime(
+                connection,
+                kernel_id=final_kernel_id,
+                runtime_factory=runtime_factory,
+                cancel_event=cancel_event,
+                extra_secrets=extra_secrets,
+            ) as (fb_rt, _fb_stop):
+                fb_outputs = fb_rt.execute_code(fallback_script, timeout=effective_timeout)
+                if _is_cancelled(cancel_event):
+                    raise Cancelled()
+                _raise_if_remote_error(fb_outputs, phase, extra_secrets=extra_secrets)
+                result = _parse_colab_result(fb_outputs, phase, extra_secrets)
+                final_kernel_id = fb_rt.kernel_id
+    return final_kernel_id, result
 
 
 def probe_kernel(

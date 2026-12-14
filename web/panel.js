@@ -1345,6 +1345,7 @@
     let globalChatHistory = [];
     const piActivityByNb = new Map();
     let activePiActivityKey = null;
+    let piDetachedSession = false;
     let pendingAdaptSession = null;
     let piActivityTimer = null;
     let pendingChatPrompt = "";
@@ -2861,6 +2862,10 @@
           const nbActiveJob = jobsList.find(
             (j) => j.notebook_id === nb.id && ["queued", "running", "cancelling"].includes(j.status)
           );
+          const isPiActiveHere = Boolean(chatBusy && activePiActivityKey === nb.id);
+          if (isPiActiveHere) {
+            badgesWrap.append(makeEl("span", L("Pi Running", "Pi 运行中"), "tag tag-busy"));
+          }
           if (nbRt) {
             const gpuShort = formatGpuLabel(nbRt.gpu, nbRt.spec);
             const isBusy = Boolean(nbRt.busy || nbRt.state === "busy" || nbActiveJob);
@@ -2873,7 +2878,7 @@
             );
           } else if (nbActiveJob || startingNotebookIds.has(nb.id)) {
             badgesWrap.append(makeEl("span", L("Starting", "启动中"), "tag tag-busy"));
-          } else if (nb.synced_to_drive_at) {
+          } else if (!isPiActiveHere && nb.synced_to_drive_at) {
             badgesWrap.append(makeEl("span", "Drive", "tag tag-drive"));
           }
           if (badgesWrap.children.length > 0) {
@@ -4672,11 +4677,47 @@
         try {
           const data = await api("pi/activity");
           if (data && typeof data === "object") {
-            const key =
-              pendingAdaptSession && activePiActivityKey === pendingAdaptSession.key
-                ? pendingAdaptSession.key
-                : data.notebook_id || activePiActivityKey || activeNotebook?.id || "__global__";
-            piActivityByNb.set(key, data);
+            const isAdaptKey = Boolean(pendingAdaptSession && activePiActivityKey === pendingAdaptSession.key);
+            const resolvedKey = isAdaptKey
+              ? (data.running ? pendingAdaptSession.key : data.notebook_id || pendingAdaptSession.key)
+              : data.notebook_id || activePiActivityKey || activeNotebook?.id || "__global__";
+            if (isAdaptKey && !data.running && resolvedKey !== pendingAdaptSession.key) {
+              piActivityByNb.delete(pendingAdaptSession.key);
+            }
+            piActivityByNb.set(resolvedKey, data);
+
+            if (piDetachedSession && !data.running) {
+              const finishedNbId =
+                data.notebook_id ||
+                (resolvedKey !== "__global__" && resolvedKey !== "__auto_adapt__" ? resolvedKey : null);
+              const wasAdapt = Boolean(pendingAdaptSession);
+              piDetachedSession = false;
+              pendingAdaptSession = null;
+              activePiActivityKey = null;
+              pendingChatPrompt = "";
+              pendingChatKey = null;
+              pendingSteeredMessages = [];
+              piAborting = false;
+              piSteering = false;
+              if (data.error) {
+                chatErrorsByNb.set(resolvedKey, { message: String(data.error), code: "" });
+              }
+              setChatBusy(false);
+              try {
+                await Promise.all([refreshNotebooks(), refreshJobs(), refreshRuntime(false)]);
+                if (wasAdapt && finishedNbId && notebooks.some((n) => n.id === finishedNbId)) {
+                  await selectNotebook(finishedNbId, { fetchFresh: false });
+                } else if (finishedNbId && activeNotebook?.id === finishedNbId) {
+                  renderActiveWorkbench({ preserveValues: true });
+                }
+              } catch {
+                // Ignore transient refresh error after detached Pi completion
+              }
+              renderNotebookList();
+              renderChatThread();
+              return;
+            }
+
             renderChatThread();
           }
         } catch {
@@ -4688,8 +4729,67 @@
       }, 400);
     }
 
+    async function syncActivePiActivity() {
+      if (destroyed || chatBusy) return;
+      let data;
+      try {
+        data = await api("pi/activity");
+      } catch {
+        return;
+      }
+      if (!data || typeof data !== "object") return;
+      const targetNbId = data.notebook_id || data.target_id || null;
+      if (data.running) {
+        const rawLabel = String(data.label || "").trim();
+        const runningNb = targetNbId ? notebooks.find((n) => n.id === targetNbId) : null;
+        const isAutoAdapt =
+          (!targetNbId && /(?:auto[- ]?adapt|自动适配|adapt)/i.test(rawLabel)) ||
+          Boolean(targetNbId && !runningNb);
+        const key = isAutoAdapt ? "__auto_adapt__" : targetNbId || "__global__";
+        piDetachedSession = true;
+        activePiActivityKey = key;
+        pendingChatKey = key;
+        pendingChatPrompt = "";
+        pendingSteeredMessages = [];
+        piAborting = false;
+        piSteering = false;
+        if (isAutoAdapt) {
+          pendingAdaptSession = {
+            key,
+            title:
+              rawLabel
+                .replace(/^(?:Processing:\s*|Auto-adapt:\s*|自动适配：)/i, "")
+                .slice(0, 60) || L("Auto Adapt", "自动适配"),
+            prompt: rawLabel,
+          };
+        } else {
+          pendingAdaptSession = null;
+          if (targetNbId && (!activeNotebook || activeNotebook.id !== targetNbId)) {
+            const savedId = localStore ? localStore.getItem("panelActiveNotebookId") : null;
+            const runningNb = notebooks.find((n) => n.id === targetNbId);
+            if (runningNb && (!savedId || savedId === targetNbId)) {
+              activeNotebook = runningNb;
+              applyNotebookSpecOptions(activeNotebook);
+              renderActiveWorkbench({ preserveValues: false });
+            }
+          }
+        }
+        piActivityByNb.set(key, data);
+        setChatBusy(true);
+        renderNotebookList();
+        renderChatThread();
+        schedulePiActivityPoll();
+        return;
+      }
+      if (Array.isArray(data.events) && data.events.length > 0 && targetNbId && !piActivityByNb.has(targetNbId)) {
+        piActivityByNb.set(targetNbId, { ...data, running: false });
+        renderChatThread();
+      }
+    }
+
     function startPiActivity(promptLabel, sessionKey = null) {
       const key = sessionKey || activeNotebook?.id || "__global__";
+      piDetachedSession = false;
       activePiActivityKey = key;
       pendingChatKey = key;
       pendingChatPrompt = String(promptLabel || "").trim();
@@ -4704,6 +4804,7 @@
         partial_text: "",
       });
       setChatBusy(true);
+      renderNotebookList();
       renderChatThread();
       schedulePiActivityPoll();
     }
@@ -4712,6 +4813,7 @@
       stopPiActivityPoll();
       const prevKey = activePiActivityKey || "__global__";
       const targetKey = finalKey || prevKey;
+      piDetachedSession = false;
       pendingChatPrompt = "";
       pendingChatKey = null;
       pendingSteeredMessages = [];
@@ -4735,6 +4837,7 @@
       }
       activePiActivityKey = null;
       setChatBusy(false);
+      renderNotebookList();
     }
 
     function buildActivityElement(activity, isLive) {
@@ -5322,6 +5425,7 @@
           refreshJobs(),
           refreshRuntime(false),
           loadAccountStatus(),
+          syncActivePiActivity(),
         ]);
         await maybeAutoRefreshDriveAuth();
       } catch (err) {

@@ -1680,6 +1680,146 @@ class ErrorVisibilityTests(unittest.TestCase):
             self.assertEqual(base64.b64decode(fb_by_name["clip.mp4"]["base64"]), big_bytes)
             self.assertTrue(any("falling back to inline" in line for line in fb_logs), fb_logs)
 
+    def test_parallel_http_range_download_handles_206_retries_hedging_200_fallback_and_404(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big_path = Path(tmp) / "video.mp4"
+            # 600 KiB (> 256 KiB parallel Range threshold -> 5 chunks of 128 KiB)
+            big_bytes = bytes((i * 31 + (i >> 8)) & 0xFF for i in range(600 * 1024))
+            big_path.write_bytes(big_bytes)
+
+            class _FakeResp:
+                def __init__(self, status_code, body=b"", headers=None):
+                    self.status_code = status_code
+                    self._body = body
+                    self.headers = headers or {}
+
+                def iter_content(self, chunk_size=262144):
+                    for i in range(0, len(self._body), chunk_size):
+                        yield self._body[i : i + chunk_size]
+
+                def close(self):
+                    pass
+
+            # 1. Parallel 206 Range with one transient 503 + one truncated short read -> exact assembly
+            seen_ranges: list[str] = []
+            req_lock = threading.Lock()
+            injected_faults = {"503": False, "short": False}
+
+            class _RangeHttp:
+                def get(self, url, headers=None, timeout=None, stream=True):
+                    rng = (headers or {}).get("Range", "")
+                    with req_lock:
+                        seen_ranges.append(rng)
+                        if rng.startswith("bytes=131072-") and not injected_faults["503"]:
+                            injected_faults["503"] = True
+                            return _FakeResp(503)
+                        if rng.startswith("bytes=262144-") and not injected_faults["short"]:
+                            injected_faults["short"] = True
+                            return _FakeResp(206, big_bytes[262144:262200])
+                    assert rng.startswith("bytes=")
+                    s_str, e_str = rng[6:].split("-", 1)
+                    s, e = int(s_str), int(e_str)
+                    return _FakeResp(206, big_bytes[s : e + 1], headers={"Content-Range": f"bytes {s}-{e}/{len(big_bytes)}"})
+
+            kernel_ns = {
+                "_PANEL_STATE": {"runner": "custom"},
+                "_PANEL_OUTPUT": {
+                    "text": "done",
+                    "value": {"ok": True},
+                    "tokens": None,
+                    "artifacts": [
+                        {"path": str(big_path), "name": "video.mp4", "mime": "video/mp4", "kind": "video"},
+                    ],
+                },
+            }
+            logs: list[str] = []
+            _, res = kernel_step.run_phase(
+                _conn(),
+                phase="return",
+                runner="custom",
+                kernel_id="kern-range",
+                selection={"repo": "org/m"},
+                payload={},
+                cancel_event=threading.Event(),
+                on_log=logs.append,
+                runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                    u, t, kernel_id=kernel_id, handler=_exec_in_namespace(kernel_ns)
+                ),
+                artifact_http_session=_RangeHttp(),
+            )
+            self.assertEqual(res["artifacts"][0]["bytes"], big_bytes)
+            self.assertGreaterEqual(len(seen_ranges), 7, "5 chunks + 2 injected retries")
+            self.assertTrue(any("parallel" in line for line in logs), logs)
+
+            # 2. Straggler hedging races a slow first request on chunk 0 and finishes fast
+            chunk0_calls = {"n": 0}
+            straggler_release = threading.Event()
+
+            class _StragglerHttp:
+                def get(self, url, headers=None, timeout=None, stream=True):
+                    rng = (headers or {}).get("Range", "")
+                    s_str, e_str = rng[6:].split("-", 1)
+                    s, e = int(s_str), int(e_str)
+                    if s == 0:
+                        with req_lock:
+                            chunk0_calls["n"] += 1
+                            call_no = chunk0_calls["n"]
+                        if call_no == 1:
+                            straggler_release.wait(timeout=3.0)
+                    return _FakeResp(206, big_bytes[s : e + 1])
+
+            t0 = time.monotonic()
+            hedged_res = kernel_step._download_remote_artifact_parallel(
+                "https://proxy.example/files/tmp/video.mp4",
+                {"X-Colab-Runtime-Proxy-Token": "tok"},
+                expected_size=len(big_bytes),
+                http_session=_StragglerHttp(),
+                max_workers=4,
+                hedge_after=0.05,
+            )
+            elapsed = time.monotonic() - t0
+            straggler_release.set()
+            self.assertIsNotNone(hedged_res)
+            self.assertEqual(hedged_res[0], big_bytes)
+            self.assertGreaterEqual(chunk0_calls["n"], 2, "must hedge slow straggler chunk")
+            self.assertLess(elapsed, 2.0, "must complete promptly via hedge without waiting for 3s straggler")
+
+            # 3. Server ignores Range (returns 200) -> completes cleanly without error
+            class _NoRangeHttp:
+                def get(self, url, headers=None, timeout=None, stream=True):
+                    return _FakeResp(200, big_bytes, headers={"Content-Length": str(len(big_bytes))})
+
+            got_200 = kernel_step._download_remote_artifact(
+                _conn(),
+                str(big_path),
+                expected_size=len(big_bytes),
+                http_session=_NoRangeHttp(),
+            )
+            self.assertEqual(got_200, big_bytes)
+
+            # 4. 404 during parallel Range raises _ArtifactHttpUnavailable so run_phase falls back to inline WS
+            class _NotFoundRangeHttp:
+                def get(self, url, headers=None, timeout=None, stream=True):
+                    return _FakeResp(404)
+
+            _, res_fb = kernel_step.run_phase(
+                _conn(),
+                phase="return",
+                runner="custom",
+                kernel_id="kern-range-fb",
+                selection={"repo": "org/m"},
+                payload={},
+                cancel_event=threading.Event(),
+                runtime_factory=lambda u, t, kernel_id=None: FakeColabRuntime(
+                    u, t, kernel_id=kernel_id, handler=_exec_in_namespace(kernel_ns)
+                ),
+                artifact_http_session=_NotFoundRangeHttp(),
+            )
+            self.assertEqual(base64.b64decode(res_fb["artifacts"][0]["base64"]), big_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
