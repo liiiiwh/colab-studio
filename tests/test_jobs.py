@@ -1296,6 +1296,192 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertIn(cleanup_id, self.queue.rows)
         self.assertIn(j_b1["id"], self.queue.rows)
 
+    def test_crash_recovery_preserves_persistent_busy_gpu_and_resets_kernel_while_reaping_ephemeral(self):
+        # Allocate two live GPUs on Colab: ep1 (persistent always-on) and ep2 (ephemeral keep_alive=0)
+        h1 = self.backend.assign_runtime(None, self.spec)
+        h2 = self.backend.assign_runtime(None, self.spec)
+        ep1, ep2 = h1["endpoint"], h2["endpoint"]
+
+        with tempfile.TemporaryDirectory() as crash_dir:
+            folder = Path(crash_dir)
+            # Simulate crash mid-load: ep1 was busy with keep_alive=-1, ep2 was busy with keep_alive=0
+            (folder / "runtime-state.json").write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "runtimes": [
+                            {
+                                "endpoint": ep1,
+                                "url": h1["url"],
+                                "spec": dict(self.spec),
+                                "owner": "user-1",
+                                "notebook_id": "nb-crash",
+                                "kernel_id": "k-old",
+                                "gpu": "NVIDIA L4",
+                                "state": "busy",
+                                "keep_alive_seconds": -1,
+                                "idle_deadline_epoch": None,
+                            }
+                        ],
+                    }
+                )
+            )
+            j1_id = uuid4().hex
+            j2_id = uuid4().hex
+            (folder / f"job-{j1_id}.json").write_text(
+                json.dumps(
+                    {
+                        "id": j1_id,
+                        "owner": "user-1",
+                        "notebook_id": "nb-crash",
+                        "model": "org/m1",
+                        "runner": "custom",
+                        "spec": dict(self.spec),
+                        "endpoint": ep1,
+                        "status": "running",
+                        "phase": "load",
+                        "resource_state": "allocated",
+                        "keep_alive_seconds": -1,
+                        "logs": [],
+                        "stages": {},
+                    }
+                )
+            )
+            (folder / f"job-{j2_id}.json").write_text(
+                json.dumps(
+                    {
+                        "id": j2_id,
+                        "owner": "user-1",
+                        "notebook_id": "nb-ephem",
+                        "model": "org/m2",
+                        "runner": "custom",
+                        "spec": dict(self.spec),
+                        "endpoint": ep2,
+                        "status": "running",
+                        "phase": "load",
+                        "resource_state": "allocated",
+                        "keep_alive_seconds": 0,
+                        "logs": [],
+                        "stages": {},
+                    }
+                )
+            )
+
+            restarted = jobs.Jobs(
+                folder,
+                backend=self.backend,
+                hub_client=self.hub,
+                executor=self.executor,
+                reaper_interval=0.1,
+                discover_interval=0.0,
+                desktop_notifier=lambda *args: None,
+            )
+            try:
+                # Wait for recover() to release ep2 while keeping ep1 alive
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and ep2 in self.backend.active:
+                    time.sleep(0.05)
+
+                self.assertNotIn(ep2, self.backend.active, "ephemeral crashed GPU must still be released")
+                self.assertIn(ep1, self.backend.active, "persistent crashed GPU must be preserved")
+                self.assertEqual(restarted.rows[j1_id]["resource_state"], "retained")
+                self.assertEqual(restarted.rows[j2_id]["resource_state"], "released")
+
+                rts = restarted.runtime_status()["runtimes"]
+                self.assertEqual(len(rts), 1)
+                self.assertEqual(rts[0]["endpoint"], ep1)
+                self.assertEqual(rts[0]["state"], "idle")
+                self.assertTrue(rts[0]["recovered"])
+                self.assertTrue(rts[0]["needs_kernel_restart"])
+
+                # Next run on nb-crash reuses ep1 (zero new assign_runtime calls) and calls restart_kernel
+                restart_calls = []
+                self.executor.restart_kernel = lambda conn, kid=None: (restart_calls.append((conn["url"], kid)), (True, "k-fresh"))[1]
+                assign_before = len(self.backend.assign_calls)
+                submitted = restarted.submit(
+                    self._body(
+                        notebook_id="nb-crash",
+                        model="org/m1",
+                        keep_alive_seconds=-1,
+                    )
+                )
+                deadline = time.monotonic() + 8.0
+                res = restarted.get(submitted["id"])
+                while res["status"] not in jobs.TERMINAL and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    res = restarted.get(submitted["id"])
+                self.assertEqual(res["status"], "succeeded", res.get("error"))
+                self.assertEqual(res["endpoint"], ep1)
+                self.assertEqual(len(self.backend.assign_calls), assign_before)
+                self.assertEqual(len(restart_calls), 1)
+                self.assertFalse(restarted.runtime_status()["runtimes"][0]["needs_kernel_restart"])
+            finally:
+                restarted.shutdown()
+
+    def test_auto_discover_unmanaged_live_gpu_reuse_and_detach_on_delete(self):
+        # Put an unmanaged GPU directly on Google Colab (e.g., started on another Mac or after losing local state)
+        a100_spec = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+        self.backend.specs = [self.spec, a100_spec]
+        h_cloud = self.backend.assign_runtime(None, a100_spec)
+        ep_cloud = h_cloud["endpoint"]
+
+        with tempfile.TemporaryDirectory() as fresh_dir:
+            fresh = jobs.Jobs(
+                Path(fresh_dir),
+                backend=self.backend,
+                hub_client=self.hub,
+                executor=self.executor,
+                reaper_interval=0.1,
+                discover_interval=60.0,
+                desktop_notifier=lambda *args: None,
+            )
+            try:
+                # Startup background discovery automatically adopts ep_cloud as an unassigned reusable GPU
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not fresh.runtime_status()["runtimes"]:
+                    time.sleep(0.05)
+
+                rts = fresh.runtime_status()["runtimes"]
+                self.assertEqual(len(rts), 1)
+                self.assertEqual(rts[0]["endpoint"], ep_cloud)
+                self.assertIsNone(rts[0]["notebook_id"])
+                self.assertTrue(rts[0]["adopted"])
+                self.assertTrue(rts[0]["needs_kernel_restart"])
+                self.assertTrue(rts[0]["always_on"])
+
+                # Any Notebook can immediately reuse the auto-discovered GPU via reuse_endpoint
+                restart_calls = []
+                self.executor.restart_kernel = lambda conn, kid=None: (restart_calls.append(kid), (True, "k-new"))[1]
+                assign_before = len(self.backend.assign_calls)
+                submitted = fresh.submit(
+                    self._body(
+                        notebook_id="nb-any",
+                        model="org/big",
+                        spec=a100_spec,
+                        reuse_endpoint=ep_cloud,
+                        keep_alive_seconds=-1,
+                    )
+                )
+                deadline = time.monotonic() + 8.0
+                res = fresh.get(submitted["id"])
+                while res["status"] not in jobs.TERMINAL and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    res = fresh.get(submitted["id"])
+                self.assertEqual(res["status"], "succeeded", res.get("error"))
+                self.assertEqual(res["endpoint"], ep_cloud)
+                self.assertEqual(len(self.backend.assign_calls), assign_before)
+                self.assertEqual(len(restart_calls), 1)
+                self.assertEqual(fresh.runtime_status()["runtimes"][0]["notebook_id"], "nb-any")
+                self.assertFalse(fresh.runtime_status()["runtimes"][0]["adopted"])
+
+                # Detaching when Notebook is deleted returns it cleanly to unassigned reusable state
+                detached = fresh.detach_notebook_runtimes("nb-any")
+                self.assertEqual(detached, [ep_cloud])
+                self.assertIsNone(fresh.runtime_status()["runtimes"][0]["notebook_id"])
+                self.assertTrue(fresh.runtime_status()["runtimes"][0]["adopted"])
+            finally:
+                fresh.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

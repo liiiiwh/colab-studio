@@ -1117,6 +1117,66 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertIn(j_run, self.job_queue.rows)
         self.assertIn(j3, self.job_queue.rows)
 
+    def test_account_auto_discovers_unmanaged_gpu_adopt_endpoint_and_notebook_delete_detaches(self):
+        from tests.test_drive_state import FakeDriveSession
+
+        fake_drive = FakeDriveSession()
+        self.fake_backend.credentials = lambda: SimpleNamespace(
+            get=fake_drive.get,
+            post=fake_drive.post,
+            patch=fake_drive.patch,
+            delete=fake_drive.delete,
+            close=lambda: None,
+        )
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+        # Put an unmanaged A100 runtime directly on FakeBackend
+        a100_spec = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+        h_cloud = self.fake_backend.assign_runtime(None, a100_spec)
+        ep_cloud = h_cloud["endpoint"]
+
+        # GET /api/account auto-discovers and adopts ep_cloud with zero extra requests
+        st_acc, _, raw_acc = self._req("/api/account", headers=auth)
+        self.assertEqual(st_acc, 200, raw_acc.decode())
+        acc_data = json.loads(raw_acc)
+        self.assertEqual(acc_data.get("adopted_endpoints"), [ep_cloud])
+
+        # GET /api/runtime?live=1 shows ep_cloud as managed + unassigned
+        st_rt, _, raw_rt = self._req("/api/runtime?live=1", headers=auth)
+        self.assertEqual(st_rt, 200, raw_rt.decode())
+        rt_data = json.loads(raw_rt)
+        self.assertEqual(len(rt_data["runtimes"]), 1)
+        self.assertEqual(rt_data["runtimes"][0]["endpoint"], ep_cloud)
+        self.assertTrue(rt_data["live_assignments"][0]["managed"])
+
+        # Create a Notebook and explicitly adopt/bind via POST /api/runtime/adopt
+        st_nb, _, raw_nb = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={"title": "Temp NB", "model": "org/temp", "runner": "transformers"},
+        )
+        self.assertEqual(st_nb, 201, raw_nb.decode())
+        nb_id = json.loads(raw_nb)["notebook"]["id"]
+
+        st_ad, _, raw_ad = self._req(
+            "/api/runtime/adopt",
+            method="POST",
+            headers=auth,
+            body={"endpoint": ep_cloud, "notebook_id": nb_id},
+        )
+        self.assertEqual(st_ad, 200, raw_ad.decode())
+        self.assertEqual(json.loads(raw_ad)["runtimes"][0]["notebook_id"], nb_id)
+
+        # Deleting that Notebook detaches its GPU instead of hiding/losing it
+        st_del, _, raw_del = self._req(f"/api/notebooks/{nb_id}", method="DELETE", headers=auth)
+        self.assertEqual(st_del, 200, raw_del.decode())
+        st_rt2, _, raw_rt2 = self._req("/api/runtime", headers=auth)
+        self.assertEqual(st_rt2, 200)
+        rts2 = json.loads(raw_rt2)["runtimes"]
+        self.assertEqual(len(rts2), 1)
+        self.assertIsNone(rts2[0]["notebook_id"])
+        self.assertTrue(rts2[0]["adopted"])
+
 
 if __name__ == "__main__":
     unittest.main()

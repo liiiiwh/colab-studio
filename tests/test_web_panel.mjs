@@ -4271,6 +4271,175 @@ test("Slice 31: Run History supports deleting individual finished runs and clear
   h.app.destroy();
 });
 
+test("Slice 32: Auto-discovered cloud GPUs appear as reusable, live Check supports per-GPU Adopt/Release, and crash-recovered GPU enables Reload", async () => {
+  const nbA = {
+    id: "nb-a",
+    title: "Video Gen",
+    kind: "inference",
+    model: "org/video",
+    runner: "custom",
+    recommended_gpu: "A100",
+    recommended_shape: "SHAPE_STANDARD",
+    min_vram_gb: 40,
+    load_code: "STATE['ok'] = True",
+    run_code: "RESULT = 'ok'",
+    ui_schema: { inputs: [], hud: [], output_type: "text", notes: "" },
+    chat_history: [],
+  };
+  let runtimes = [
+    {
+      endpoint: "gpu-a100-cloud-1",
+      spec: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
+      gpu: "A100",
+      notebook_id: null,
+      model: null,
+      state: "idle",
+      always_on: true,
+      keep_alive_seconds: -1,
+      adopted: true,
+      needs_kernel_restart: true,
+    },
+  ];
+  const adoptCalls = [];
+  const releaseCalls = [];
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbA] } },
+      "GET /api/account/status": {
+        status: 200,
+        data: { previous: { identity_verified: true, connected: true, time: 1 }, attempt: null },
+      },
+      "GET /api/account": {
+        status: 200,
+        data: {
+          connected: true,
+          email: "u@example.com",
+          tier: "PRO",
+          specs: [
+            { key: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" }, eligible: true },
+            { key: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" }, eligible: true },
+          ],
+          usage: { paid_compute_units_balance: 100.0, consumption_rate_hourly: 5.0 },
+          adopted_endpoints: ["gpu-a100-cloud-1"],
+        },
+      },
+      "GET /api/runtime": () => ({
+        status: 200,
+        data: { warm: runtimes[0] || null, runtimes },
+      }),
+      "GET /api/runtime?live=1": () => ({
+        status: 200,
+        data: {
+          warm: runtimes[0] || null,
+          runtimes,
+          live_assignments: [
+            { endpoint: "gpu-a100-cloud-1", accelerator: "A100", variant: "VARIANT_GPU", managed: true, state: "idle", notebook_id: null },
+            { endpoint: "gpu-l4-unmanaged", accelerator: "L4", variant: "VARIANT_GPU", managed: false, state: "unmanaged", notebook_id: null },
+          ],
+        },
+      }),
+      "POST /api/runtime/adopt": (req) => {
+        adoptCalls.push(req.body);
+        runtimes = [
+          ...runtimes,
+          {
+            endpoint: req.body.endpoint,
+            spec: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" },
+            gpu: "L4",
+            notebook_id: null,
+            model: null,
+            state: "idle",
+            always_on: true,
+            keep_alive_seconds: -1,
+            adopted: true,
+            needs_kernel_restart: true,
+          },
+        ];
+        return {
+          status: 200,
+          data: {
+            warm: runtimes[0],
+            runtimes,
+            adopted_endpoints: [req.body.endpoint],
+            live_assignments: runtimes.map((r) => ({ endpoint: r.endpoint, accelerator: r.gpu, variant: "VARIANT_GPU", managed: true, state: "idle", notebook_id: null })),
+          },
+        };
+      },
+      "POST /api/runtime/release": (req) => {
+        releaseCalls.push(req.body);
+        runtimes = runtimes.filter((r) => r.endpoint !== req.body.endpoint);
+        return { status: 200, data: { released: true, endpoint: req.body.endpoint } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  // Top bar shows auto-discovered unassigned A100 and notice fired
+  assert.match(h.$("runtime-status").textContent, /A100/);
+  assert.match(h.$("runtime-status").textContent, /Unassigned/);
+  assert.match(h.$("notice").textContent, /Auto-discovered 1 live Colab GPU/);
+
+  // GPU dropdown automatically offers the unassigned A100 under Use Existing GPU
+  const specOpts = Array.from(h.$("spec").options);
+  const reuseOpt = specOpts.find((o) => o.value === "REUSE:gpu-a100-cloud-1");
+  assert.ok(reuseOpt, "unassigned cloud GPU must appear in GPU dropdown");
+  assert.match(reuseOpt.textContent, /Unassigned Colab GPU/);
+
+  // Clicking Check shows per-GPU Adopt (for unmanaged) & Release buttons
+  await h.$("runtime-live").click();
+  const adoptBtns = h.$("runtime-live-list").querySelectorAll(".live-rt-adopt");
+  assert.equal(adoptBtns.length, 1);
+  await adoptBtns[0].click();
+  assert.equal(adoptCalls.length, 1);
+  assert.equal(adoptCalls[0].endpoint, "gpu-l4-unmanaged");
+
+  // Click per-GPU Release on the first managed runtime
+  const relBtns = h.$("runtime-live-list").querySelectorAll(".live-rt-release");
+  assert.ok(relBtns.length >= 1);
+  await relBtns[0].click();
+  assert.equal(releaseCalls.length, 1);
+  assert.equal(releaseCalls[0].endpoint, "gpu-a100-cloud-1");
+
+  // Crash-recovered GPU bound to nbA shows GPU Preserved + enabled Reload Service
+  runtimes = [
+    {
+      endpoint: "gpu-a100-rec",
+      spec: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
+      gpu: "A100",
+      notebook_id: "nb-a",
+      model: null,
+      state: "idle",
+      always_on: true,
+      keep_alive_seconds: -1,
+      recovered: true,
+      needs_kernel_restart: true,
+    },
+  ];
+  await h.$("runtime-live").click();
+  assert.match(h.$("service-status").textContent, /GPU Preserved/);
+  assert.equal(h.$("btn-start-service").disabled, false);
+  assert.equal(h.$("btn-start-service").textContent, "Reload Service");
+
+  // Regression: detectJobRunIssues must read job.result.artifacts so valid media runs never false-trigger Auto Fix
+  const panelMod = loadPanelModule();
+  assert.equal(
+    panelMod.detectJobRunIssues(
+      {
+        status: "succeeded",
+        load_only: false,
+        result: { artifacts: [{ name: "out.png", kind: "image", mime: "image/png" }] },
+        logs: ["[ok] done"],
+      },
+      { ui_schema: { output_type: "image" } }
+    ),
+    null
+  );
+
+  h.app.destroy();
+});
+
 
 
 

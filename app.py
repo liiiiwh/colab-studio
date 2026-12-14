@@ -667,7 +667,20 @@ class Handler(BaseHTTPRequestHandler):
             except Problem as error:
                 save_summary(data_dir, "account-attempt.json", {"time": datetime.now(timezone.utc).isoformat(), "status": error.status})
                 raise
-            data.pop("owner", None)
+            owner_sub = data.pop("owner", None)
+            adopted_endpoints = []
+            if (
+                data.get("connected")
+                and isinstance(data.get("active_assignments"), list)
+                and not (data.get("errors") or {}).get("assignments")
+            ):
+                adopted_endpoints = s.jobs.reconcile_live_assignments(
+                    data["active_assignments"],
+                    owner=owner_sub,
+                    adopt_unmanaged=True,
+                    prune_missing=True,
+                )
+            data["adopted_endpoints"] = adopted_endpoints
             checked = datetime.now(timezone.utc).isoformat()
             blocker = data.get("blocker") or {}
             status = blocker.get("status", 200)
@@ -707,7 +720,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/runtime" and method == "GET":
             live = query.get("live", ["0"])[0] in ("1", "true", "yes")
-            return self.send(200, s.jobs.runtime_status(live=live))
+            adopt = query.get("adopt", ["1"])[0] not in ("0", "false", "no")
+            return self.send(200, s.jobs.runtime_status(live=live, adopt=adopt))
+        if path == "/api/runtime/adopt" and method == "POST":
+            body = self.optional_body(4096)
+            eps = body.get("endpoints")
+            if eps is None and isinstance(body.get("endpoint"), str) and body["endpoint"].strip():
+                eps = [body["endpoint"].strip()]
+            if eps is not None and (not isinstance(eps, list) or not all(isinstance(x, str) for x in eps)):
+                raise Problem(400, "endpoints 须为字符串数组。")
+            ka = body.get("keep_alive_seconds")
+            adopt_kwargs = {"endpoints": eps, "notebook_id": body.get("notebook_id")}
+            if ka is not None:
+                adopt_kwargs["keep_alive_seconds"] = ka
+            return self.send(200, s.jobs.adopt_runtimes(**adopt_kwargs))
         if path == "/api/runtime/keep-alive" and method == "POST":
             body = self.body(4096)
             return self.send(
@@ -883,6 +909,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"notebook": nb, "drive_sync": sync_res, "preflight": preflight})
                 if method == "DELETE":
                     res = store.delete(nb_id)
+                    s.jobs.detach_notebook_runtimes(nb_id)
                     sess_path = pi.agent_dir / "sessions" / f"{nb_id}.jsonl"
                     try:
                         sess_path.unlink(missing_ok=True)

@@ -369,6 +369,7 @@ class Jobs:
         executor=None,
         reaper_interval=30.0,
         heartbeat_interval=300.0,
+        discover_interval=60.0,
         assign_retry_delays=_ASSIGN_RETRY_DELAYS,
         desktop_notifier=None,
         kernel_pinger=None,
@@ -386,6 +387,8 @@ class Jobs:
         self.reaper_interval = max(0.05, float(reaper_interval))
         self.heartbeat_interval = float(heartbeat_interval)
         self._last_heartbeat_monotonic = time.monotonic()
+        self.discover_interval = float(discover_interval)
+        self._last_discover_monotonic = 0.0
         self._kernel_pinger = kernel_pinger
         self._assign_retry_delays = tuple(float(d) for d in assign_retry_delays) or (10.0,)
         self._desktop_notifier = _default_desktop_notify if desktop_notifier is None else desktop_notifier
@@ -456,6 +459,68 @@ class Jobs:
         return kernel_step
 
     def _load_persisted_state(self):
+        preserved_endpoints = set()
+        runtime_state_dirty = False
+        if self.runtime_state_path.is_file():
+            try:
+                raw_state = json.loads(self.runtime_state_path.read_text())
+                if isinstance(raw_state, dict) and isinstance(raw_state.get("runtimes"), list):
+                    entries = [e for e in raw_state["runtimes"] if isinstance(e, dict)]
+                elif isinstance(raw_state, dict) and raw_state.get("endpoint"):
+                    entries = [raw_state]
+                else:
+                    entries = []
+                for state in entries:
+                    ep = state.get("endpoint")
+                    if not isinstance(ep, str) or not ep:
+                        continue
+                    ka = state.get("keep_alive_seconds", 0)
+                    deadline_epoch = state.get("idle_deadline_epoch")
+                    has_spec = isinstance(state.get("spec"), dict)
+                    is_persistent_idle = (
+                        state.get("state") == "idle"
+                        and has_spec
+                        and (ka == -1 or (isinstance(deadline_epoch, (int, float)) and deadline_epoch > time.time()))
+                    )
+                    is_persistent_busy = (
+                        state.get("state") == "busy"
+                        and has_spec
+                        and (ka == -1 or (isinstance(ka, (int, float)) and ka > 0))
+                    )
+                    if is_persistent_idle:
+                        state["token"] = None
+                        state["url"] = state.get("url")
+                        state["expires_at"] = None
+                        self.warm_runtimes[ep] = state
+                        preserved_endpoints.add(ep)
+                        logger.info("Restored persisted warm runtime %s (keep_alive=%s)", ep, ka)
+                    elif is_persistent_busy:
+                        state["token"] = None
+                        state["url"] = state.get("url")
+                        state["expires_at"] = None
+                        state["state"] = "idle"
+                        state["loaded_runner"] = None
+                        state["loaded_model"] = None
+                        state["loaded_revision"] = None
+                        state["loaded_fingerprint"] = None
+                        state["loaded_at"] = None
+                        state["drive_mounted"] = False
+                        state["needs_kernel_restart"] = True
+                        state["recovered"] = True
+                        state["idle_deadline_epoch"] = None if ka == -1 else time.time() + float(ka)
+                        self.warm_runtimes[ep] = state
+                        preserved_endpoints.add(ep)
+                        runtime_state_dirty = True
+                        logger.info(
+                            "Recovered busy persistent runtime %s after restart (keep_alive=%s); kernel will reset on next use",
+                            ep,
+                            ka,
+                        )
+                    else:
+                        self.orphaned_endpoints.add(ep)
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not parse persisted runtime-state.json: %s", exc)
+
         for p in sorted(self.folder.glob("job-*.json"), key=lambda x: x.stat().st_mtime):
             try:
                 row = json.loads(p.read_text())
@@ -481,46 +546,70 @@ class Jobs:
                 self.save(row)
             self.rows[row["id"]] = row
             if row["status"] not in TERMINAL:
-                row.update(
-                    status="failed",
-                    finished_at=utc(),
-                    phase=None,
-                    error="本机服务意外中断；正在核实运行时释放状态。",
+                ep = row.get("endpoint")
+                ka = row.get("keep_alive_seconds", 0)
+                can_preserve_from_row = (
+                    isinstance(ep, str)
+                    and bool(ep)
+                    and ep not in self.orphaned_endpoints
+                    and (ka == -1 or (isinstance(ka, (int, float)) and ka > 0))
+                    and isinstance(row.get("spec"), dict)
+                    and bool(row.get("owner"))
                 )
-                if row.get("resource_state") not in ("not_acquired", "released"):
-                    row["resource_state"] = "cleanup_pending"
+                if ep and ep not in preserved_endpoints and can_preserve_from_row:
+                    self.warm_runtimes[ep] = {
+                        "endpoint": ep,
+                        "url": None,
+                        "token": None,
+                        "expires_at": None,
+                        "spec": dict(row["spec"]),
+                        "owner": row.get("owner"),
+                        "notebook_id": row.get("notebook_id"),
+                        "kernel_id": None,
+                        "loaded_runner": None,
+                        "loaded_model": None,
+                        "loaded_revision": None,
+                        "loaded_fingerprint": None,
+                        "loaded_at": None,
+                        "gpu": row.get("gpu") or (row.get("spec") or {}).get("accelerator"),
+                        "drive_mounted": False,
+                        "drive_cache_dir": row.get("drive_cache_dir"),
+                        "state": "idle",
+                        "keep_alive_seconds": int(ka),
+                        "idle_deadline_epoch": None if ka == -1 else time.time() + float(ka),
+                        "needs_kernel_restart": True,
+                        "recovered": True,
+                    }
+                    preserved_endpoints.add(ep)
+                    runtime_state_dirty = True
+                    logger.info("Recovered persistent runtime %s from interrupted job %s", ep, row["id"])
+
+                if ep and ep in preserved_endpoints:
+                    job_loc = self._job_locale(row)
+                    row.update(
+                        status="failed",
+                        finished_at=utc(),
+                        phase=None,
+                        resource_state="retained",
+                        error=_loc(
+                            job_loc,
+                            "Local server restarted during execution; persistent GPU runtime was preserved and can be reloaded or reused.",
+                            "本机服务在执行期间重启；常驻 GPU 运行时已保留，可直接重新加载或被其他 Notebook 复用。",
+                        ),
+                    )
+                else:
+                    row.update(
+                        status="failed",
+                        finished_at=utc(),
+                        phase=None,
+                        error="本机服务意外中断；正在核实运行时释放状态。",
+                    )
+                    if row.get("resource_state") not in ("not_acquired", "released"):
+                        row["resource_state"] = "cleanup_pending"
                 self.save(row)
 
-        if self.runtime_state_path.is_file():
-            try:
-                raw_state = json.loads(self.runtime_state_path.read_text())
-                if isinstance(raw_state, dict) and isinstance(raw_state.get("runtimes"), list):
-                    entries = [e for e in raw_state["runtimes"] if isinstance(e, dict)]
-                elif isinstance(raw_state, dict) and raw_state.get("endpoint"):
-                    entries = [raw_state]
-                else:
-                    entries = []
-                for state in entries:
-                    ep = state.get("endpoint")
-                    if not isinstance(ep, str) or not ep:
-                        continue
-                    ka = state.get("keep_alive_seconds", 0)
-                    deadline_epoch = state.get("idle_deadline_epoch")
-                    is_persistent_idle = (
-                        state.get("state") == "idle"
-                        and isinstance(state.get("spec"), dict)
-                        and (ka == -1 or (isinstance(deadline_epoch, (int, float)) and deadline_epoch > time.time()))
-                    )
-                    if is_persistent_idle:
-                        state["token"] = None
-                        state["url"] = state.get("url")
-                        state["expires_at"] = None
-                        self.warm_runtimes[ep] = state
-                        logger.info("Restored persisted warm runtime %s (keep_alive=%s)", ep, ka)
-                    else:
-                        self.orphaned_endpoints.add(ep)
-            except (OSError, ValueError) as exc:
-                logger.warning("Could not parse persisted runtime-state.json: %s", exc)
+        if runtime_state_dirty:
+            self._persist_runtime_state()
 
     def _persist_runtime_state(self):
         if not self.warm_runtimes:
@@ -602,6 +691,9 @@ class Jobs:
             "keep_alive_seconds": w.get("keep_alive_seconds", 0),
             "idle_remaining_seconds": remaining,
             "loaded_at": w.get("loaded_at"),
+            "adopted": bool(w.get("adopted")),
+            "recovered": bool(w.get("recovered")),
+            "needs_kernel_restart": bool(w.get("needs_kernel_restart")),
         }
 
     def _runtimes_public_list(self):
@@ -964,7 +1056,7 @@ class Jobs:
         reuse_ep = row.get("reuse_endpoint")
         if reuse_ep:
             rt = self.warm_runtimes.get(reuse_ep)
-            if rt is None or rt.get("owner") != owner:
+            if rt is None or rt.get("owner") not in (None, owner):
                 raise Problem(
                     404,
                     _loc(
@@ -988,7 +1080,7 @@ class Jobs:
 
         scope_idles = []
         for rt in self.warm_runtimes.values():
-            if rt.get("state") != "idle" or rt.get("owner") != owner:
+            if rt.get("state") != "idle" or rt.get("owner") not in (None, owner):
                 continue
             rt_nb = rt.get("notebook_id")
             if nb_id:
@@ -1086,17 +1178,32 @@ class Jobs:
                         raise
             if warm is not None:
                 next_kernel_id = warm.get("kernel_id")
-                if is_takeover:
+                needs_reset = bool(warm.get("needs_kernel_restart"))
+                if is_takeover or needs_reset:
                     gpu_label = warm.get("gpu") or (warm.get("spec") or {}).get("accelerator") or "GPU"
-                    prev_label = prev_model or prev_nb_id or _loc(self._job_locale(row), "previous Notebook", "上一个 Notebook")
-                    self.append_log(
-                        row,
-                        _loc(
+                    if is_takeover:
+                        prev_label = prev_model or prev_nb_id or _loc(
                             self._job_locale(row),
-                            f"Reusing existing {gpu_label} runtime ({endpoint}, previously {prev_label}); restarting remote kernel to clear VRAM…",
-                            f"正在复用已有 {gpu_label} 运行时（{endpoint}，原：{prev_label}），先重启远程内核清理显存…",
-                        ),
-                    )
+                            "unassigned Colab GPU" if warm.get("adopted") else "previous Notebook",
+                            "未绑定 Colab 活卡" if warm.get("adopted") else "上一个 Notebook",
+                        )
+                        self.append_log(
+                            row,
+                            _loc(
+                                self._job_locale(row),
+                                f"Reusing existing {gpu_label} runtime ({endpoint}, previously {prev_label}); restarting remote kernel to clear VRAM…",
+                                f"正在复用已有 {gpu_label} 运行时（{endpoint}，原：{prev_label}），先重启远程内核清理显存…",
+                            ),
+                        )
+                    else:
+                        self.append_log(
+                            row,
+                            _loc(
+                                self._job_locale(row),
+                                f"Resetting remote kernel on recovered {gpu_label} runtime ({endpoint}) to clear VRAM…",
+                                f"正在重置恢复的 {gpu_label} 运行时（{endpoint}）远程内核以清理显存…",
+                            ),
+                        )
                     executor = self._get_executor()
                     if callable(getattr(executor, "restart_kernel", None)):
                         _, next_kernel_id = executor.restart_kernel(
@@ -1108,6 +1215,7 @@ class Jobs:
                     with self.changed:
                         w_cur = self.warm_runtimes.get(endpoint)
                         if w_cur is not None:
+                            w_cur["owner"] = row["owner"]
                             w_cur["notebook_id"] = row.get("notebook_id")
                             w_cur["kernel_id"] = next_kernel_id
                             w_cur["drive_mounted"] = False
@@ -1116,6 +1224,9 @@ class Jobs:
                             w_cur["loaded_revision"] = None
                             w_cur["loaded_fingerprint"] = None
                             w_cur["loaded_at"] = None
+                            w_cur["needs_kernel_restart"] = False
+                            w_cur["recovered"] = False
+                            w_cur["adopted"] = False
                             self._persist_runtime_state()
                 self.update(row, endpoint=endpoint, runtime=f"runtimes/{endpoint}", resource_state="allocated")
                 return {
@@ -2056,7 +2167,237 @@ class Jobs:
             if session is not None:
                 session.close()
 
-    def runtime_status(self, live=False):
+    def detach_notebook_runtimes(self, notebook_id: str) -> list[str]:
+        """Detach warm runtimes from a deleted Notebook so they remain reusable or manually releasable."""
+        if not notebook_id:
+            return []
+        detached = []
+        with self.changed:
+            for ep, rt in self.warm_runtimes.items():
+                if rt.get("notebook_id") == notebook_id:
+                    rt["notebook_id"] = None
+                    rt["adopted"] = True
+                    detached.append(ep)
+            if detached:
+                self._persist_runtime_state()
+        return detached
+
+    def reconcile_live_assignments(
+        self,
+        live_items,
+        *,
+        owner=None,
+        adopt_unmanaged=True,
+        keep_alive_seconds=DEFAULT_KEEP_ALIVE_SECONDS,
+        endpoints=None,
+        notebook_id=None,
+        prune_missing=False,
+    ) -> list[str]:
+        """Auto-discover and adopt unmanaged live Colab GPU runtimes without racing active allocations."""
+        if not isinstance(live_items, list):
+            return []
+        target_eps = {str(ep).strip() for ep in endpoints if isinstance(ep, str) and ep.strip()} if endpoints is not None else None
+        ka = _validate_keep_alive(keep_alive_seconds)
+        if ka == 0:
+            ka = DEFAULT_KEEP_ALIVE_SECONDS
+        adopted = []
+        live_ep_set = set()
+        dirty = False
+        with self.changed:
+            if target_eps is None and self._allocating_count > 0:
+                return []
+            active_eps = {
+                self.rows[jid].get("endpoint")
+                for jid in self.active_ids
+                if jid in self.rows and self.rows[jid].get("endpoint")
+            }
+            cleanup_eps = {
+                r.get("endpoint")
+                for r in self.rows.values()
+                if r.get("resource_state") == "cleanup_pending" and r.get("endpoint")
+            }
+            for item in live_items:
+                if not isinstance(item, dict):
+                    continue
+                ep = item.get("endpoint")
+                if not isinstance(ep, str) or not ep:
+                    continue
+                live_ep_set.add(ep)
+                if target_eps is not None and ep not in target_eps:
+                    continue
+                if ep in self.orphaned_endpoints or ep in cleanup_eps or ep in active_eps:
+                    continue
+
+                raw_spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+                variant = item.get("variant") or raw_spec.get("variant") or "VARIANT_GPU"
+                accelerator = item.get("accelerator") or raw_spec.get("accelerator") or ""
+                shape = item.get("shape") or raw_spec.get("shape") or "SHAPE_STANDARD"
+
+                existing = self.warm_runtimes.get(ep)
+                if existing is not None:
+                    if existing.get("state") == "idle":
+                        if owner and not existing.get("owner"):
+                            existing["owner"] = owner
+                            dirty = True
+                        if item.get("url"):
+                            existing["url"] = item["url"]
+                        if item.get("token"):
+                            existing["token"] = item["token"]
+                        if item.get("expires_at"):
+                            existing["expires_at"] = item["expires_at"]
+                        if notebook_id and not existing.get("notebook_id") and target_eps is not None:
+                            existing["notebook_id"] = notebook_id
+                            dirty = True
+                    continue
+
+                if not adopt_unmanaged:
+                    continue
+                if target_eps is None and variant not in ("VARIANT_GPU", "VARIANT_TPU") and not accelerator:
+                    continue
+
+                self.warm_runtimes[ep] = {
+                    "endpoint": ep,
+                    "url": item.get("url"),
+                    "token": item.get("token"),
+                    "expires_at": item.get("expires_at"),
+                    "spec": {
+                        "variant": variant,
+                        "accelerator": accelerator,
+                        "shape": shape,
+                    },
+                    "owner": owner,
+                    "notebook_id": notebook_id,
+                    "kernel_id": None,
+                    "loaded_runner": None,
+                    "loaded_model": None,
+                    "loaded_revision": None,
+                    "loaded_fingerprint": None,
+                    "loaded_at": None,
+                    "gpu": accelerator or None,
+                    "drive_mounted": False,
+                    "drive_cache_dir": None,
+                    "state": "idle",
+                    "keep_alive_seconds": ka,
+                    "idle_deadline_epoch": None if ka == -1 else time.time() + ka,
+                    "adopted": True,
+                    "recovered": False,
+                    "needs_kernel_restart": True,
+                }
+                adopted.append(ep)
+                dirty = True
+                logger.info(
+                    "Auto-discovered and adopted live Colab runtime %s (%s)",
+                    ep,
+                    accelerator or variant,
+                )
+
+            if prune_missing and target_eps is None:
+                for ep in list(self.warm_runtimes.keys()):
+                    rt = self.warm_runtimes.get(ep)
+                    if rt is None or rt.get("state") != "idle":
+                        continue
+                    if owner and rt.get("owner") not in (None, owner):
+                        continue
+                    if ep not in live_ep_set:
+                        self.warm_runtimes.pop(ep, None)
+                        dirty = True
+                        logger.info("Removed stale warm runtime %s no longer listed by Colab", ep)
+
+            if dirty:
+                self._persist_runtime_state()
+        return adopted
+
+    def _discover_live_runtimes_background(self):
+        if self.discover_interval <= 0:
+            return
+        now_mono = time.monotonic()
+        if self._last_discover_monotonic > 0 and (now_mono - self._last_discover_monotonic) < self.discover_interval:
+            return
+        with self.changed:
+            if self._stop or self._allocating_count > 0:
+                return
+            self._last_discover_monotonic = now_mono
+        session = None
+        try:
+            session = self.backend.credentials()
+            owner = None
+            try:
+                owner = (self.backend.identity(session) or {}).get("sub")
+            except Exception:
+                owner = None
+            live_items = self.backend.list_runtimes(session)
+            self.reconcile_live_assignments(
+                live_items,
+                owner=owner,
+                adopt_unmanaged=True,
+                prune_missing=True,
+            )
+        except Exception as exc:
+            logger.debug("Background live runtime discovery skipped: %s", redact_secrets(exc))
+        finally:
+            if session is not None:
+                session.close()
+
+    def adopt_runtimes(self, *, endpoints=None, notebook_id=None, keep_alive_seconds=DEFAULT_KEEP_ALIVE_SECONDS):
+        session = self.backend.credentials()
+        try:
+            owner = None
+            try:
+                owner = (self.backend.identity(session) or {}).get("sub")
+            except Exception:
+                owner = None
+            live_items = self.backend.list_runtimes(session)
+        finally:
+            session.close()
+        adopted = self.reconcile_live_assignments(
+            live_items,
+            owner=owner,
+            adopt_unmanaged=True,
+            keep_alive_seconds=keep_alive_seconds,
+            endpoints=endpoints,
+            notebook_id=notebook_id,
+            prune_missing=False,
+        )
+        status = self.runtime_status(live=False)
+        with self.changed:
+            status["live_assignments"] = [
+                self._decorate_live_assignment(item)
+                for item in live_items
+            ]
+        status["adopted_endpoints"] = adopted
+        return status
+
+    def _decorate_live_assignment(self, item):
+        clean = {k: v for k, v in item.items() if k not in ("token", "url")}
+        ep = clean.get("endpoint")
+        rt = self.warm_runtimes.get(ep) if ep else None
+        clean["managed"] = rt is not None
+        clean["notebook_id"] = rt.get("notebook_id") if rt else None
+        clean["state"] = rt.get("state") if rt else "unmanaged"
+        clean["adopted"] = bool(rt.get("adopted")) if rt else False
+        clean["recovered"] = bool(rt.get("recovered")) if rt else False
+        return clean
+
+    def runtime_status(self, live=False, adopt=True):
+        adopted = []
+        live_items = None
+        if live:
+            session = self.backend.credentials()
+            try:
+                owner = None
+                try:
+                    owner = (self.backend.identity(session) or {}).get("sub")
+                except Exception:
+                    owner = None
+                live_items = self.backend.list_runtimes(session)
+            finally:
+                session.close()
+            adopted = self.reconcile_live_assignments(
+                live_items,
+                owner=owner,
+                adopt_unmanaged=bool(adopt),
+                prune_missing=True,
+            )
         with self.changed:
             payload = {
                 "warm": self._warm_public_view(),
@@ -2065,16 +2406,12 @@ class Jobs:
                 "orphaned_endpoints": sorted(self.orphaned_endpoints),
                 "recovery_error": self.recovery_error,
             }
-        if live:
-            session = self.backend.credentials()
-            try:
-                live_items = self.backend.list_runtimes(session)
+            if live_items is not None:
                 payload["live_assignments"] = [
-                    {k: v for k, v in item.items() if k not in ("token", "url")}
+                    self._decorate_live_assignment(item)
                     for item in live_items
                 ]
-            finally:
-                session.close()
+                payload["adopted_endpoints"] = adopted
         return payload
 
     def update_keep_alive(self, keep_alive_seconds, *, endpoint=None, notebook_id=None):
@@ -2597,6 +2934,7 @@ class Jobs:
             self.recover()
             self._reap_idle_warm_runtime()
             self._heartbeat_warm_runtime()
+            self._discover_live_runtimes_background()
             dispatched = []
             with self.changed:
                 if self._stop:

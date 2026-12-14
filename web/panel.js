@@ -863,7 +863,13 @@
     const alwaysOn = Boolean(warm.always_on || warm.keep_alive_seconds === -1);
     const remainingSeconds = computeRemainingSeconds(warm);
     const gpuLabel = formatGpuLabel(warm.gpu, warm.spec);
-    const modelShort = warm.model ? String(warm.model).split("/").pop() : "";
+    const modelShort = warm.model
+      ? String(warm.model).split("/").pop()
+      : warm.adopted && !warm.notebook_id
+        ? L("Unassigned", "未绑定")
+        : warm.recovered && warm.needs_kernel_restart
+          ? L("Recovered", "已恢复")
+          : "";
     const ttlLabel = alwaysOn
       ? L("Always On", "一直保活")
       : remainingSeconds != null
@@ -1157,7 +1163,11 @@
 
     const reasons = [];
     const outType = String(nb?.ui_schema?.output_type || "").trim().toLowerCase();
-    const arts = Array.isArray(job.artifacts) ? job.artifacts : [];
+    const arts = Array.isArray(job.artifacts)
+      ? job.artifacts
+      : Array.isArray(job.result?.artifacts)
+        ? job.result.artifacts
+        : [];
     if (MEDIA_OUTPUT_TYPES.has(outType) && arts.length === 0) {
       reasons.push(
         L(
@@ -1741,11 +1751,16 @@
         const vram = getRuntimeVramGb(rt);
         if (minVramGb > 0 && vram != null && vram < minVramGb) continue;
         const ownerNb = rt.notebook_id ? notebooks.find((n) => n.id === rt.notebook_id) : null;
+        const isUnassigned = !rt.notebook_id;
         const ownerTitle =
           ownerNb?.title ||
           (rt.model ? String(rt.model).split("/").pop() : "") ||
           rt.notebook_id ||
-          L("Another Notebook", "其他 Notebook");
+          (rt.adopted
+            ? L("Unassigned Colab GPU", "未绑定 Colab 活卡")
+            : rt.recovered
+              ? L("Recovered GPU", "已恢复 GPU")
+              : L("Unassigned GPU", "未绑定 GPU"));
         const gpuLabel = formatGpuLabel(rt.gpu, rt.spec);
         const vramTag = vram != null ? `${vram}GB` : "";
         const isIdle = rt.state === "idle";
@@ -1756,6 +1771,7 @@
           vram,
           vramTag,
           ownerTitle,
+          isUnassigned,
           isIdle,
         });
       }
@@ -1866,10 +1882,15 @@
         for (const item of reusable) {
           const vramPart = item.vramTag && !item.gpuLabel.includes(item.vramTag) ? ` · ${item.vramTag}` : "";
           const label = item.isIdle
-            ? L(
-                `Use ${item.gpuLabel}${vramPart} · from ${item.ownerTitle}`,
-                `复用 ${item.gpuLabel}${vramPart} · 接管 ${item.ownerTitle}`
-              )
+            ? item.isUnassigned
+              ? L(
+                  `Use ${item.gpuLabel}${vramPart} · ${item.ownerTitle}`,
+                  `复用 ${item.gpuLabel}${vramPart} · ${item.ownerTitle}`
+                )
+              : L(
+                  `Use ${item.gpuLabel}${vramPart} · from ${item.ownerTitle}`,
+                  `复用 ${item.gpuLabel}${vramPart} · 接管 ${item.ownerTitle}`
+                )
             : L(
                 `${item.gpuLabel}${vramPart} · ${item.ownerTitle} (Busy)`,
                 `${item.gpuLabel}${vramPart} · ${item.ownerTitle}（运行中）`
@@ -2211,7 +2232,9 @@
         pill.title = runtimes
           .map((r) => {
             const g = formatGpuLabel(r.gpu, r.spec);
-            const m = r.model ? String(r.model).split("/").pop() : r.notebook_id || L("Unloaded", "未加载");
+            const m = r.model
+              ? String(r.model).split("/").pop()
+              : r.notebook_id || (r.adopted ? L("Unassigned Colab GPU", "未绑定 Colab 活卡") : L("Unloaded", "未加载"));
             const st = r.state === "busy" ? L("Running", "运行中") : L("Ready", "就绪");
             const ttl = r.always_on || r.keep_alive_seconds === -1 ? L("Always On", "一直保活") : `${Math.round((r.idle_remaining_seconds || 0) / 60)}m`;
             return `${g} · ${m} · ${st} · ${ttl}`;
@@ -2244,11 +2267,74 @@
           rows.push(makeEl("p", L(`Failed to check live runtimes: ${liveError}`, `核查活跃实例失败：${liveError}`), "status-err"));
         } else if (Array.isArray(liveList) && liveList.length > 0) {
           rows.push(makeEl("p", L(`Live Colab Instances · ${liveList.length}`, `Colab 活跃实例 · ${liveList.length}`)));
-          const ul = makeEl("ul");
+          const ul = makeEl("ul", "", "live-rt-list");
+          const managedByEp = new Map(runtimes.map((r) => [r.endpoint, r]));
           for (const item of liveList) {
-            const ep = typeof item === "string" ? item : item.endpoint || item.name || JSON.stringify(item);
-            const acc = typeof item === "object" ? [item.accelerator, item.variant].filter(Boolean).join(" / ") : "";
-            ul.append(makeEl("li", acc ? `${ep} · ${acc}` : ep));
+            const isObj = item && typeof item === "object";
+            const ep = typeof item === "string" ? item : item?.endpoint || item?.name || JSON.stringify(item);
+            const acc = isObj ? [item.accelerator, item.variant].filter(Boolean).join(" / ") : "";
+            const managedRt = managedByEp.get(ep) || null;
+            const isManaged = Boolean((isObj && item.managed) || managedRt);
+            const nbId = (isObj ? item.notebook_id : null) || managedRt?.notebook_id || null;
+            const ownerNb = nbId ? notebooks.find((n) => n.id === nbId) : null;
+            const isBusy = (isObj && item.state === "busy") || managedRt?.state === "busy";
+            const statusTag = !isManaged
+              ? L("Unmanaged", "未接管")
+              : nbId
+                ? L(`Bound · ${ownerNb?.title || nbId}`, `已绑定 · ${ownerNb?.title || nbId}`)
+                : L("Unassigned · Reusable", "未绑定 · 可复用");
+
+            const li = makeEl("li", "", "live-rt-row");
+            const infoText = [ep, acc, statusTag].filter(Boolean).join(" · ");
+            li.append(makeEl("span", infoText, "live-rt-info"));
+
+            const actions = makeEl("span", "", "live-rt-actions");
+            if (!isManaged && typeof ep === "string" && ep) {
+              const adoptBtn = makeEl("button", L("Adopt", "接管"), "quiet small live-rt-adopt");
+              adoptBtn.type = "button";
+              adoptBtn.addEventListener("click", async () => {
+                adoptBtn.disabled = true;
+                try {
+                  runtimeState = await api("runtime/adopt", "POST", { endpoint: ep });
+                  renderRuntime(runtimeState, { showLive: true });
+                  notice(
+                    L(
+                      `Adopted ${ep} — pick "Use Existing GPU" in any Notebook or click Release.`,
+                      `已接管 ${ep}，可在任意 Notebook 的 GPU 列表中直接复用或手动释放。`
+                    )
+                  );
+                } catch (err) {
+                  adoptBtn.disabled = false;
+                  notice(L(`Failed to adopt GPU: ${formatError(err)}`, `接管 GPU 失败：${formatError(err)}`), true);
+                }
+              });
+              actions.append(adoptBtn);
+            }
+            if (!isBusy && typeof ep === "string" && ep) {
+              const relBtn = makeEl("button", L("Release", "释放"), "danger-quiet small live-rt-release");
+              relBtn.type = "button";
+              relBtn.addEventListener("click", async () => {
+                relBtn.disabled = true;
+                try {
+                  if (isManaged) {
+                    await api("runtime/release", "POST", { endpoint: ep });
+                  } else {
+                    await api("runtime/cleanup", "POST", { endpoints: [ep] });
+                  }
+                  notice(L(`Released ${ep}`, `已释放 ${ep}`));
+                  await refreshRuntime(true);
+                  await refreshAccountQuiet();
+                } catch (err) {
+                  relBtn.disabled = false;
+                  notice(L(`Failed to release ${ep}: ${formatError(err)}`, `释放 ${ep} 失败：${formatError(err)}`), true);
+                }
+              });
+              actions.append(relBtn);
+            }
+            if (actions.children.length > 0) {
+              li.append(actions);
+            }
+            ul.append(li);
           }
           rows.push(ul);
         } else {
@@ -2285,6 +2371,15 @@
       try {
         runtimeState = await api(live ? "runtime?live=1" : "runtime");
         renderRuntime(runtimeState, { showLive: live });
+        if (live && Array.isArray(runtimeState?.adopted_endpoints) && runtimeState.adopted_endpoints.length > 0) {
+          const n = runtimeState.adopted_endpoints.length;
+          notice(
+            L(
+              `Auto-discovered ${n} live Colab GPU(s); select "Use Existing GPU" in any Notebook or click Release.`,
+              `自动发现 ${n} 台未绑定 Colab 活卡，可在任意 Notebook 的 GPU 下拉中直接复用，或点击释放。`
+            )
+          );
+        }
       } catch (err) {
         $("runtime-status").textContent = L("Error", "状态异常");
         $("runtime-status").className = "pill pill-err";
@@ -2386,6 +2481,16 @@
       if (accountInfo.connected) {
         renderAccountAndCuEta();
         updateGoogleBanner(true);
+        if (Array.isArray(accountInfo.adopted_endpoints) && accountInfo.adopted_endpoints.length > 0) {
+          const n = accountInfo.adopted_endpoints.length;
+          await refreshRuntime(false);
+          notice(
+            L(
+              `Auto-discovered ${n} live Colab GPU(s); select "Use Existing GPU" in any Notebook or click Release.`,
+              `自动发现 ${n} 台未绑定 Colab 活卡，可在任意 Notebook 的 GPU 下拉中直接复用，或点击释放。`
+            )
+          );
+        }
       } else {
         const errText = accountInfo.error
           ? formatError({ message: accountInfo.error, detail: accountInfo.detail })
@@ -3515,16 +3620,20 @@
         }
       } else if (matchesWarm) {
         const gpuLabel = formatGpuLabel(matchedWarm.gpu, matchedWarm.spec);
-        pill.textContent = L(`Ready · ${gpuLabel}`, `服务就绪 · ${gpuLabel}`);
-        pill.className = "pill pill-ok";
+        const needsRecoveryReload = Boolean(matchedWarm.needs_kernel_restart);
+        pill.textContent = needsRecoveryReload
+          ? L(`GPU Preserved · ${gpuLabel}`, `已保留 GPU · ${gpuLabel}`)
+          : L(`Ready · ${gpuLabel}`, `服务就绪 · ${gpuLabel}`);
+        pill.className = needsRecoveryReload ? "pill pill-warn" : "pill pill-ok";
         stopBtn.hidden = false;
         if (startBtn) {
           const nbUpdatedMs = nb?.updated_at ? Date.parse(nb.updated_at) : NaN;
           const rtLoadedMs = matchedWarm?.loaded_at ? Date.parse(matchedWarm.loaded_at) : NaN;
           const needsHotReload =
-            Number.isFinite(nbUpdatedMs) &&
-            Number.isFinite(rtLoadedMs) &&
-            nbUpdatedMs > rtLoadedMs + 1500;
+            needsRecoveryReload ||
+            (Number.isFinite(nbUpdatedMs) &&
+              Number.isFinite(rtLoadedMs) &&
+              nbUpdatedMs > rtLoadedMs + 1500);
           if (sameSpecAsWarm && !needsHotReload) {
             startBtn.disabled = true;
             startBtn.textContent = L("Started", "已启动");
