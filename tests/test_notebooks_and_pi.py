@@ -1540,6 +1540,234 @@ class TestPiParsingAndAssistant(unittest.TestCase):
                 self.assertEqual(ctx_zh.exception.code, "pi_timeout")
                 self.assertIn("20 分钟", str(ctx_zh.exception))
 
+    def test_preflight_static_and_network_self_check_catches_real_bugs(self):
+        # 1. Embedded module with meta->to_empty fp32 OOM + HF cache mutation + STATE mismatch + undefined global
+        buggy_load = '''
+import os
+ENGINE = r"""
+import json, os, torch
+
+def load_transformer(plan):
+    with torch.device("meta"):
+        model = object()
+    model.to_empty(device="cuda")
+    return model
+
+def build_pipeline(comp_dir):
+    from huggingface_hub import snapshot_download
+    index_path = os.path.join(comp_dir, "model_index.json")
+    with open(index_path, "w", encoding="utf-8") as fh:
+        json.dump({}, fh)
+    return None
+
+DIT_FILE = "split/diffusion_models/missing_weights.safetensors"
+COMPONENT_SOURCES = ["Org/GatedRepo", "Org/OpenRepo"]
+COMPONENT_PATTERNS = ["vae/*", "scheduler/*"]
+"""
+STATE["pipe"] = None
+'''
+        buggy_run = '''
+pipe = STATE["pipe"]
+extra = STATE["never_written_key"]
+RESULT = str(undefined_helper_var)
+'''
+        nb = self.store.create(
+            {
+                "title": "Buggy Model",
+                "model": "Org/PrimaryModel",
+                "runner": "custom",
+                "recommended_gpu": "AUTO",
+                "min_vram_gb": 70,
+                "extra_packages": ["transformers>=4.57.0", "nonexistent-pkg-xyz"],
+                "load_code": buggy_load,
+                "run_code": buggy_run,
+                "ui_schema": {
+                    "inputs": [{"name": "prompt", "label": "Prompt", "type": "textarea", "target": "prompt"}],
+                    "hud": [],
+                    "output_type": "video",
+                    "preview_html": "<div>static only</div>",
+                },
+            }
+        )
+
+        class FakeHub:
+            def repo_ref(self, val):
+                return val, None
+
+            def check_pypi_package(self, spec):
+                if "nonexistent" in spec:
+                    return {
+                        "spec": spec,
+                        "name": "nonexistent-pkg-xyz",
+                        "exists": False,
+                        "latest_version": None,
+                        "specifier": "",
+                        "satisfiable": False,
+                        "error": "not found",
+                    }
+                return {
+                    "spec": spec,
+                    "name": "transformers",
+                    "exists": True,
+                    "latest_version": "5.27.1",
+                    "specifier": spec.removeprefix("transformers"),
+                    "satisfiable": True,
+                    "error": None,
+                }
+
+            def check_repo_access(self, repo):
+                if repo == "Org/GatedRepo":
+                    return {
+                        "repo": repo,
+                        "reachable": True,
+                        "gated": True,
+                        "private": False,
+                        "auth_ok": False,
+                        "siblings": [],
+                        "model_index": None,
+                        "error": "401",
+                    }
+                if repo == "Org/OpenRepo":
+                    return {
+                        "repo": repo,
+                        "reachable": True,
+                        "gated": False,
+                        "private": False,
+                        "auth_ok": True,
+                        "siblings": ["model_index.json", "vae/config.json"],
+                        "model_index": {
+                            "_class_name": "LTX2Pipeline",
+                            "vae": ["diffusers", "Autoencoder"],
+                            "scheduler": ["diffusers", "FlowMatch"],
+                            "prompt_enhancer": ["transformers", "Gemma4ForConditionalGeneration"],
+                        },
+                        "error": None,
+                    }
+                return {
+                    "repo": repo,
+                    "reachable": True,
+                    "gated": False,
+                    "private": False,
+                    "auth_ok": True,
+                    "siblings": ["split/diffusion_models/real_weights.safetensors"],
+                    "model_index": None,
+                    "error": None,
+                }
+
+        rep = notebooks.preflight_verify_notebook({**nb, "recommended_gpu": "T4"}, hub_client=FakeHub(), check_network=True)
+        self.assertFalse(rep["ok"])
+        err_codes = {e["code"] for e in rep["errors"]}
+        warn_codes = {w["code"] for w in rep["warnings"]}
+        self.assertIn("meta_to_empty_fp32_oom", err_codes)
+        self.assertIn("hf_cache_mutation", err_codes)
+        self.assertIn("missing_state_key", err_codes)
+        self.assertIn("undefined_global", err_codes)
+        self.assertIn("insufficient_recommended_gpu_vram", err_codes)
+        self.assertIn("pypi_package_not_found", err_codes)
+        self.assertIn("hf_file_not_found", err_codes)
+        self.assertIn("hf_repo_gated_no_token", warn_codes)
+        self.assertIn("missing_pipeline_component_pattern", warn_codes)
+        self.assertIn("transformers_version_too_low", warn_codes)
+        self.assertIn("preview_html_no_listener", warn_codes)
+
+        # 2. Fixed version passes with 0 errors and 0 warnings
+        fixed_load = '''
+ENGINE = r"""
+import torch
+
+def load_transformer(plan):
+    with torch.device("meta"):
+        model = object()
+    model = model.to(dtype=torch.bfloat16)
+    model.to_empty(device="cuda")
+    return model
+
+def build_pipeline(comp_dir, cls, transformer):
+    return cls.from_pretrained(comp_dir, transformer=transformer, torch_dtype=torch.bfloat16)
+
+DIT_FILE = "split/diffusion_models/real_weights.safetensors"
+COMPONENT_SOURCES = ["Org/OpenRepo"]
+COMPONENT_PATTERNS = ["vae/*", "scheduler/*", "prompt_enhancer/*"]
+"""
+STATE["pipe"] = "ready"
+'''
+        fixed_run = '''
+RESULT = {"pipe": STATE["pipe"]}
+'''
+        fixed_nb = self.store.create(
+            {
+                "title": "Clean Model",
+                "model": "Org/PrimaryModel",
+                "runner": "custom",
+                "recommended_gpu": "AUTO",
+                "min_vram_gb": 70,
+                "extra_packages": ["transformers>=5.0.0"],
+                "load_code": fixed_load,
+                "run_code": fixed_run,
+            }
+        )
+        rep_clean = notebooks.preflight_verify_notebook(fixed_nb, hub_client=FakeHub(), check_network=True)
+        self.assertTrue(rep_clean["ok"], rep_clean)
+        self.assertEqual(rep_clean["error_count"], 0)
+        self.assertEqual(rep_clean["warning_count"], 0)
+
+    def test_hub_inspect_file_and_compare_weight_keys_offline(self):
+        import hub
+
+        src_hdr = {
+            "__metadata__": {"format": "pt", "license": "x" * 600},
+            "model.diffusion_model.patchify_proj.weight": {"dtype": "F8_E4M3", "shape": [16, 8]},
+            "model.diffusion_model.patchify_proj.weight_scale": {"dtype": "F32", "shape": [1]},
+            "model.diffusion_model.transformer_blocks.0.attn1.k_norm.weight": {"dtype": "BF16", "shape": [16]},
+            "model.diffusion_model.audio_embeddings_connector.weight": {"dtype": "BF16", "shape": [8, 8]},
+        }
+        tgt_idx = {
+            "weight_map": {
+                "proj_in.weight": "model-00001.safetensors",
+                "transformer_blocks.0.attn1.norm_k.weight": "model-00001.safetensors",
+            }
+        }
+
+        with mock.patch.object(hub, "_read_safetensors_header", return_value=(src_hdr, 512)):
+            with mock.patch.object(
+                hub, "_read_bounded_bytes", return_value=(json.dumps(tgt_idx).encode("utf-8"), False)
+            ):
+                insp = hub.inspect_repo_file("Org/Src", "split/model.safetensors")
+                self.assertEqual(insp["kind"], "safetensors_header")
+                self.assertEqual(insp["total_tensors"], 4)
+                self.assertIn(".weight_scale", insp["scale_suffixes"])
+                self.assertTrue(insp["metadata_excerpt"]["license"].endswith("...[truncated]"))
+
+                # Without rename rules -> 2 missing
+                cmp_bad = hub.compare_weight_keys(
+                    "Org/Src",
+                    "split/model.safetensors",
+                    "Org/Tgt",
+                    "transformer/diffusion_pytorch_model.safetensors.index.json",
+                )
+                self.assertFalse(cmp_bad["ok"])
+                self.assertEqual(cmp_bad["missing_count"], 2)
+
+                # With rename rules -> 2/2 matched, 1 scale, 1 unused connector
+                cmp_ok = hub.compare_weight_keys(
+                    "Org/Src",
+                    "split/model.safetensors",
+                    "Org/Tgt",
+                    "transformer/diffusion_pytorch_model.safetensors.index.json",
+                    rename_rules=[
+                        {"from": "patchify_proj.", "to": "proj_in.", "mode": "prefix"},
+                        {"from": ".k_norm.", "to": ".norm_k.", "mode": "replace"},
+                    ],
+                )
+                self.assertTrue(cmp_ok["ok"])
+                self.assertEqual(cmp_ok["matched_count"], 2)
+                self.assertEqual(cmp_ok["with_scale_count"], 1)
+                self.assertEqual(cmp_ok["missing_count"], 0)
+                self.assertEqual(cmp_ok["unused_count"], 1)
+
+        with self.assertRaises(hub.HubError):
+            hub.inspect_repo_file("Org/Src", "../etc/passwd")
+
 
 if __name__ == "__main__":
     unittest.main()

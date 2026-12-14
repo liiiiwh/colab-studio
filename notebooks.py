@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import copy
 import json
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
 import os
@@ -1633,3 +1635,853 @@ class NotebookStore:
             "drive_file_id": json_file_id,
             "drive_ipynb_file_id": ipynb_file_id,
         }
+
+
+_LOAD_INJECTED_GLOBALS: frozenset[str] = frozenset({
+    "MODEL_NAME",
+    "REVISION",
+    "HF_TOKEN",
+    "CACHE_DIR",
+    "DRIVE_CACHE_ROOT",
+    "DRIVE_OUTPUT_DIR",
+    "DRIVE_OUTPUTS_DIR",
+    "DRIVE_NOTEBOOKS_DIR",
+    "DRIVE_DATASETS_DIR",
+    "PARAMETERS",
+    "LOAD_PARAMETERS",
+    "STATE",
+    "emit_hud",
+})
+_RUN_INJECTED_GLOBALS: frozenset[str] = _LOAD_INJECTED_GLOBALS | frozenset({
+    "PAYLOAD",
+    "INPUT_FILES",
+    "ARTIFACT_DIR",
+    "add_artifact",
+    "RESULT",
+    "TOKENS",
+})
+_BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins)) | frozenset({
+    "__name__",
+    "__file__",
+    "__doc__",
+    "__builtins__",
+    "__package__",
+})
+_NON_HF_FIRST_SEGMENTS: frozenset[str] = frozenset({
+    "image", "video", "audio", "text", "application", "font", "model", "multipart",
+    "content", "tmp", "usr", "etc", "var", "opt", "dev", "proc", "sys", "bin", "lib",
+    "split", "samples", "assets", "images", "examples", "weights", "models", "checkpoints",
+    "workflow_examples", "workflows", "vae", "unet", "transformer", "text_encoder",
+    "tokenizer", "scheduler", "processor", "connectors", "vocoder", "audio_vae",
+    "diffusion_models", "latent_upscale_models", "text_encoders", "loras", "lora",
+    "datasets", "spaces", "collections", "api", "docs", "blog", "raw", "resolve",
+    "http", "https", "fp8", "bf16", "fp16", "int8", "gguf",
+})
+_FILE_EXT_SUFFIXES: tuple[str, ...] = (
+    ".py", ".js", ".mjs", ".ts", ".json", ".yaml", ".yml", ".toml", ".txt", ".md",
+    ".sh", ".mp4", ".mov", ".webm", ".mkv", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".wav", ".mp3", ".flac", ".ogg", ".glb", ".gltf", ".obj", ".stl", ".ply", ".html",
+    ".css", ".csv", ".tsv", ".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin",
+    ".onnx", ".zip", ".tar", ".gz", ".xz", ".jinja", ".model", ".vocab",
+)
+_WEIGHT_FILE_SUFFIXES: tuple[str, ...] = (".safetensors", ".gguf", ".ckpt")
+_HF_REPO_LITERAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,63}/[A-Za-z0-9][A-Za-z0-9._-]{1,95}$")
+_PLATFORM_FORBIDDEN_API_FIELDS: tuple[str, ...] = (
+    "keep_alive_seconds",
+    "use_drive_cache",
+    "drive_cache_dir",
+    "hf_token",
+)
+
+
+def _issue(code: str, severity: str, location: str, message: str, suggestion: str = "") -> dict:
+    item = {
+        "code": code,
+        "severity": severity,
+        "location": location,
+        "message": message,
+    }
+    if suggestion:
+        item["suggestion"] = suggestion
+    return item
+
+
+def _collect_targets(node: ast.AST, out: set[str]) -> None:
+    if isinstance(node, ast.Name):
+        out.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            _collect_targets(elt, out)
+    elif isinstance(node, ast.Starred):
+        _collect_targets(node.value, out)
+
+
+def _collect_scope_bindings(stmts: list[ast.AST]) -> set[str]:
+    bound: set[str] = set()
+
+    def _walk(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            return
+        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    bound.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                _collect_targets(t, bound)
+        elif isinstance(node, ast.AnnAssign):
+            _collect_targets(node.target, bound)
+        elif isinstance(node, ast.AugAssign):
+            _collect_targets(node.target, bound)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _collect_targets(node.target, bound)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _collect_targets(item.optional_vars, bound)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                bound.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            _collect_targets(node.target, bound)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound.update(node.names)
+        elif hasattr(ast, "MatchAs") and isinstance(node, ast.MatchAs) and node.name:
+            bound.add(node.name)
+        elif hasattr(ast, "MatchStar") and isinstance(node, ast.MatchStar) and node.name:
+            bound.add(node.name)
+        elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        for child in ast.iter_child_nodes(node):
+            _walk(child)
+
+    for stmt in stmts:
+        _walk(stmt)
+    return bound
+
+
+def _find_undefined_names(tree: ast.Module, injected: frozenset[str]) -> list[str]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+            return []
+
+    root_scope = set(_BUILTIN_NAMES) | set(injected) | _collect_scope_bindings(tree.body)
+    undefined: list[str] = []
+    seen_undef: set[str] = set()
+
+    def _is_bound(name: str, scopes: list[set[str]]) -> bool:
+        return any(name in sc for sc in scopes)
+
+    def _visit(node: ast.AST, scopes: list[set[str]]) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and not _is_bound(node.id, scopes):
+                if node.id not in seen_undef:
+                    seen_undef.add(node.id)
+                    undefined.append(node.id)
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit(dec, scopes)
+            for d in node.args.defaults:
+                _visit(d, scopes)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    _visit(d, scopes)
+            if node.returns is not None:
+                _visit(node.returns, scopes)
+            all_args = [
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+            ]
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            for arg in all_args:
+                if arg.annotation is not None:
+                    _visit(arg.annotation, scopes)
+            fn_scope = {arg.arg for arg in all_args} | _collect_scope_bindings(node.body)
+            new_scopes = [*scopes, fn_scope]
+            for stmt in node.body:
+                _visit(stmt, new_scopes)
+            return
+
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                _visit(d, scopes)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    _visit(d, scopes)
+            lam_names = {
+                a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            }
+            if node.args.vararg is not None:
+                lam_names.add(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                lam_names.add(node.args.kwarg.arg)
+            _visit(node.body, [*scopes, lam_names])
+            return
+
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                _visit(dec, scopes)
+            for base in node.bases:
+                _visit(base, scopes)
+            for kw in node.keywords:
+                _visit(kw.value, scopes)
+            cls_scope = _collect_scope_bindings(node.body)
+            new_scopes = [*scopes, cls_scope]
+            for stmt in node.body:
+                _visit(stmt, new_scopes)
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            comp_scope: set[str] = set()
+            comp_scopes = [*scopes, comp_scope]
+            for idx, gen in enumerate(node.generators):
+                _visit(gen.iter, scopes if idx == 0 else comp_scopes)
+                _collect_targets(gen.target, comp_scope)
+                for cond in gen.ifs:
+                    _visit(cond, comp_scopes)
+            if isinstance(node, ast.DictComp):
+                _visit(node.key, comp_scopes)
+                _visit(node.value, comp_scopes)
+            else:
+                _visit(node.elt, comp_scopes)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, scopes)
+
+    for stmt in tree.body:
+        _visit(stmt, [root_scope])
+    return undefined
+
+
+def _extract_embedded_python_blocks(tree: ast.AST, field_name: str) -> tuple[list[tuple[str, ast.Module, str]], list[dict]]:
+    """Extract multi-line Python module strings written inside load_code/run_code (e.g. ENGINE = r'''...''')."""
+    blocks: list[tuple[str, ast.Module, str]] = []
+    errors: list[dict] = []
+    py_var_names: set[str] = set()
+
+    # Detect variable names written to a .py file via open(..., "w") / .write(VAR)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "write":
+            if node.args and isinstance(node.args[0], ast.Name):
+                py_var_names.add(node.args[0].id)
+
+    for idx, node in enumerate(ast.walk(tree)):
+        var_name = None
+        val = None
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            var_name = node.targets[0].id
+            val = node.value.value
+        else:
+            continue
+
+        if "\n" not in val or len(val) < 80:
+            continue
+        looks_like_python = (
+            var_name in py_var_names
+            or bool(re.search(r"^(?:import |from \S+ import |def [A-Za-z_])", val, re.MULTILINE))
+        )
+        if not looks_like_python:
+            continue
+        loc = f"{field_name}[{var_name}]"
+        try:
+            sub_tree = ast.parse(val, filename=f"<{loc}>", mode="exec")
+            compile(sub_tree, f"<{loc}>", "exec")
+        except SyntaxError as exc:
+            if var_name in py_var_names:
+                errors.append(
+                    _issue(
+                        "embedded_python_syntax",
+                        "error",
+                        loc,
+                        f"Embedded Python code in {loc} has a syntax error at line {exc.lineno or 1}: {exc.msg}",
+                        "Fix the Python syntax error inside the embedded module string.",
+                    )
+                )
+            continue
+        blocks.append((loc, sub_tree, val))
+    return blocks, errors
+
+
+def _check_meta_to_empty_fp32(tree: ast.AST, source: str, location: str) -> list[dict]:
+    """Detect calling .to_empty(device='cuda') on a meta model without casting dtype first (causes 2x VRAM OOM)."""
+    issues: list[dict] = []
+    lines = source.splitlines()
+    dtype_hint_re = re.compile(
+        r"\b(?:bfloat16|float16|half|set_default_dtype|float8|fp8|fp16|bf16)\b|dtype\s*="
+    )
+
+    containers: list[tuple[str, ast.AST]] = [(location, tree)]
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            containers.append((f"{location}:{node.name}", node))
+
+    flagged_lines: set[int] = set()
+    for loc, container in reversed(containers):
+        start_ln = getattr(container, "lineno", 1) or 1
+        for node in ast.walk(container):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "to_empty"):
+                continue
+            call_ln = getattr(node, "lineno", 0) or 0
+            if call_ln in flagged_lines:
+                continue
+            # Check whether this to_empty targets cuda/gpu (not cpu/meta)
+            call_src = "\n".join(lines[max(0, call_ln - 1) : min(len(lines), call_ln + 1)])
+            if "cpu" in call_src.lower() and "cuda" not in call_src.lower():
+                continue
+            preceding = "\n".join(lines[max(0, start_ln - 1) : max(0, call_ln - 1)])
+            if not ("meta" in preceding or "from_config" in preceding):
+                continue
+            if not dtype_hint_re.search(preceding):
+                flagged_lines.add(call_ln)
+                issues.append(
+                    _issue(
+                        "meta_to_empty_fp32_oom",
+                        "error",
+                        f"{loc}:L{call_ln}",
+                        "Calling .to_empty(device='cuda') on a meta-initialized model without casting to bfloat16/float16 first allocates float32 (2x VRAM) and will OOM on large models.",
+                        "Cast on the meta device first (e.g. `model = model.to(dtype=torch.bfloat16)`) or wrap `from_config` with `torch.set_default_dtype(torch.bfloat16)` before calling `.to_empty(device='cuda')`.",
+                    )
+                )
+    return issues
+
+
+def _check_hf_cache_mutation(tree: ast.AST, source: str, location: str) -> list[dict]:
+    """Detect modifying model_index.json/config.json directly inside HF snapshot_download cache directories."""
+    issues: list[dict] = []
+    if "snapshot_download" not in source and "CACHE_DIR" not in source:
+        return issues
+
+    lines = source.splitlines()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        s_ln = (node.lineno or 1) - 1
+        e_ln = getattr(node, "end_lineno", len(lines)) or len(lines)
+        fn_src = "\n".join(lines[s_ln:e_ln])
+        if "model_index.json" not in fn_src:
+            continue
+        writes_json = bool(
+            re.search(r"open\([^)]*[\"']w[+b]?[\"']", fn_src)
+            or ".write_text(" in fn_src
+            or "json.dump(" in fn_src
+        )
+        stages_in_content = bool(re.search(r"[\"']/content/|tempfile\.mkdtemp|os\.symlink", fn_src))
+        if writes_json and not stages_in_content:
+            issues.append(
+                _issue(
+                    "hf_cache_mutation",
+                    "error",
+                    f"{location}:{node.name}",
+                    "Writing or patching model_index.json directly inside the Hugging Face snapshot_download cache directory corrupts cached symlinks and Google Drive cache.",
+                    "Pass custom components directly via `cls.from_pretrained(comp_dir, transformer=transformer, ...)` or stage symlinks into a separate `/content/...` directory instead of writing inside CACHE_DIR.",
+                )
+            )
+    return issues
+
+
+def _extract_state_keys(tree: ast.AST) -> tuple[set[str], set[str], bool]:
+    """Return (written_keys, read_keys, has_dynamic_write) for STATE dict accesses."""
+    written: set[str] = set()
+    read: set[str] = set()
+    dynamic_write = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "STATE":
+            key_val = node.slice.value if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str) else None
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                if key_val is not None:
+                    written.add(key_val)
+                else:
+                    dynamic_write = True
+            elif isinstance(node.ctx, ast.Load) and key_val is not None:
+                read.add(key_val)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "STATE":
+                if node.func.attr == "get" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    read.add(node.args[0].value)
+                elif node.func.attr == "setdefault" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    written.add(node.args[0].value)
+                elif node.func.attr == "update":
+                    if node.args and isinstance(node.args[0], ast.Dict):
+                        for k in node.args[0].keys:
+                            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                                written.add(k.value)
+                            else:
+                                dynamic_write = True
+                    else:
+                        dynamic_write = True
+    return written, read, dynamic_write
+
+
+def _extract_hf_refs_from_trees(trees: list[tuple[str, ast.AST, str]]) -> tuple[list[str], list[str], list[str]]:
+    """Extract candidate HF repo IDs, weight file paths, and allow_patterns from code ASTs."""
+    repos: list[str] = []
+    seen_repos: set[str] = set()
+    weight_files: list[str] = []
+    seen_files: set[str] = set()
+    allow_patterns: list[str] = []
+
+    for _, tree, _ in trees:
+        # Look for COMPONENT_PATTERNS / allow_patterns string lists
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                tname = node.targets[0].id.lower()
+                if ("pattern" in tname or "component" in tname) and isinstance(node.value, (ast.List, ast.Tuple)):
+                    vals = [
+                        e.value for e in node.value.elts
+                        if isinstance(e, ast.Constant) and isinstance(e.value, str) and ("*" in e.value or "/" in e.value)
+                    ]
+                    if vals and ("pattern" in tname or len(vals) >= 3):
+                        allow_patterns.extend(vals)
+            elif isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "allow_patterns" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                        vals = [
+                            e.value for e in kw.value.elts
+                            if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                        ]
+                        allow_patterns.extend(vals)
+
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                s = node.value.strip()
+                if not s or "\n" in s or " " in s or len(s) > 256:
+                    continue
+                low = s.lower()
+                if (
+                    low.endswith(_WEIGHT_FILE_SUFFIXES)
+                    and not s.startswith(("/", "http://", "https://"))
+                    and "%" not in s
+                    and "{" not in s
+                    and s not in seen_files
+                ):
+                    seen_files.add(s)
+                    weight_files.append(s)
+                if _HF_REPO_LITERAL_RE.fullmatch(s):
+                    org, name = s.split("/", 1)
+                    if (
+                        org.lower() not in _NON_HF_FIRST_SEGMENTS
+                        and not low.endswith(_FILE_EXT_SUFFIXES)
+                        and "." not in org
+                        and s not in seen_repos
+                    ):
+                        seen_repos.add(s)
+                        repos.append(s)
+    return repos, weight_files, allow_patterns
+
+
+def static_preflight_check(nb: dict) -> dict:
+    """Fast (~5ms), zero-network static preflight verification for a Notebook."""
+    errors: list[dict] = []
+    warnings: list[dict] = []
+
+    runner = str(nb.get("runner") or "transformers")
+    kind = str(nb.get("kind") or "inference")
+    load_code = str(nb.get("load_code") or "")
+    run_code = str(nb.get("run_code") or "")
+
+    load_tree: ast.Module | None = None
+    run_tree: ast.Module | None = None
+    all_load_trees: list[tuple[str, ast.AST, str]] = []
+    all_run_trees: list[tuple[str, ast.AST, str]] = []
+
+    for field_name, code_str in (("load_code", load_code), ("run_code", run_code)):
+        if not code_str.strip():
+            continue
+        try:
+            validate_python_code(code_str, field_name)
+            tree = ast.parse(code_str, filename=f"<{field_name}>", mode="exec")
+        except Problem as exc:
+            errors.append(_issue(exc.code or "invalid_python_code", "error", field_name, str(exc)))
+            continue
+        if field_name == "load_code":
+            load_tree = tree
+            all_load_trees.append((field_name, tree, code_str))
+            undef = _find_undefined_names(tree, _LOAD_INJECTED_GLOBALS)
+            if undef:
+                errors.append(
+                    _issue(
+                        "undefined_global",
+                        "error",
+                        field_name,
+                        f"Undefined symbol(s) in load_code: {', '.join(undef[:8])}",
+                        "Import missing modules or use platform-injected globals (MODEL_NAME, HF_TOKEN, CACHE_DIR, STATE, LOAD_PARAMETERS, emit_hud).",
+                    )
+                )
+        else:
+            run_tree = tree
+            all_run_trees.append((field_name, tree, code_str))
+            undef = _find_undefined_names(tree, _RUN_INJECTED_GLOBALS)
+            if undef:
+                errors.append(
+                    _issue(
+                        "undefined_global",
+                        "error",
+                        field_name,
+                        f"Undefined symbol(s) in run_code: {', '.join(undef[:8])}",
+                        "Import missing modules or use platform-injected globals (PAYLOAD, INPUT_FILES, PARAMETERS, STATE, ARTIFACT_DIR, add_artifact, emit_hud).",
+                    )
+                )
+
+        embedded, emb_errors = _extract_embedded_python_blocks(tree, field_name)
+        errors.extend(emb_errors)
+        for loc, sub_tree, sub_code in embedded:
+            try:
+                _validate_code_boundaries(sub_tree, loc)
+            except Problem as exc:
+                errors.append(_issue(exc.code or "forbidden_platform_code", "error", loc, str(exc)))
+            sub_undef = _find_undefined_names(sub_tree, frozenset())
+            if sub_undef:
+                errors.append(
+                    _issue(
+                        "undefined_global",
+                        "error",
+                        loc,
+                        f"Undefined symbol(s) in {loc}: {', '.join(sub_undef[:8])}",
+                        "Define or import all symbols referenced inside the embedded Python module.",
+                    )
+                )
+            if field_name == "load_code":
+                all_load_trees.append((loc, sub_tree, sub_code))
+            else:
+                all_run_trees.append((loc, sub_tree, sub_code))
+
+    # GPU / HF cache anti-pattern checks across load_code + embedded modules
+    for loc, tree, src in all_load_trees:
+        errors.extend(_check_meta_to_empty_fp32(tree, src, loc))
+        errors.extend(_check_hf_cache_mutation(tree, src, loc))
+
+    # Custom runner STATE and RESULT contracts
+    if runner == "custom":
+        if not run_code.strip():
+            errors.append(
+                _issue(
+                    "empty_run_code",
+                    "error",
+                    "run_code",
+                    "Custom runner requires non-empty run_code.",
+                    "Implement per-request execution in run_code.",
+                )
+            )
+        if load_tree is not None and run_tree is not None:
+            load_written, _, load_dyn = _extract_state_keys(load_tree)
+            _, run_read, _ = _extract_state_keys(run_tree)
+            if not load_dyn and load_written:
+                missing_keys = sorted(run_read - load_written)
+                if missing_keys:
+                    errors.append(
+                        _issue(
+                            "missing_state_key",
+                            "error",
+                            "run_code",
+                            f"run_code reads STATE key(s) never written by load_code: {', '.join(missing_keys)}",
+                            "Ensure load_code assigns every STATE[...] key that run_code expects.",
+                        )
+                    )
+        if run_tree is not None and kind == "inference":
+            has_result = any(
+                isinstance(n, ast.Name) and n.id == "RESULT" and isinstance(n.ctx, ast.Store)
+                for n in ast.walk(run_tree)
+            )
+            has_artifact = any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "add_artifact"
+                for n in ast.walk(run_tree)
+            )
+            if not has_result and not has_artifact:
+                warnings.append(
+                    _issue(
+                        "missing_run_output",
+                        "warning",
+                        "run_code",
+                        "run_code neither assigns RESULT nor calls add_artifact().",
+                        "Assign output text/dict to RESULT and/or call add_artifact(path, mime=...).",
+                    )
+                )
+
+    # GPU VRAM check
+    rec_gpu = str(nb.get("recommended_gpu") or "AUTO").upper()
+    rec_shape = str(nb.get("recommended_shape") or "SHAPE_STANDARD").upper()
+    min_vram = nb.get("min_vram_gb")
+    if rec_gpu != "AUTO" and isinstance(min_vram, int) and min_vram > 0:
+        gpu_vram = spec_vram_gb(rec_gpu, rec_shape)
+        if gpu_vram is not None and gpu_vram < min_vram:
+            errors.append(
+                _issue(
+                    "insufficient_recommended_gpu_vram",
+                    "error",
+                    "recommended_gpu",
+                    f"recommended_gpu {rec_gpu} ({rec_shape}) has {gpu_vram} GB VRAM, below min_vram_gb={min_vram}.",
+                    "Use AUTO or pick a GPU with >= min_vram_gb VRAM.",
+                )
+            )
+
+    # UI preview_html check
+    ui_schema = nb.get("ui_schema") if isinstance(nb.get("ui_schema"), dict) else {}
+    preview_html = str(ui_schema.get("preview_html") or "").strip()
+    if preview_html and ("colab-studio:render" not in preview_html and "COLAB_STUDIO" not in preview_html):
+        warnings.append(
+            _issue(
+                "preview_html_no_listener",
+                "warning",
+                "ui_schema.preview_html",
+                "preview_html does not listen for 'colab-studio:render' or read window.COLAB_STUDIO.",
+                "Add window.addEventListener('colab-studio:render', (e) => { ... }) to receive output text, value, and artifacts.",
+            )
+        )
+
+    # API example check
+    api_example = str(nb.get("api_example") or "")
+    for bad_key in _PLATFORM_FORBIDDEN_API_FIELDS:
+        if f'"{bad_key}"' in api_example or f"'{bad_key}'" in api_example:
+            warnings.append(
+                _issue(
+                    "api_example_platform_field",
+                    "warning",
+                    "api_example",
+                    f"api_example includes platform-managed field '{bad_key}'.",
+                    "Remove GPU, Drive, keep-alive, and token fields from api_example.",
+                )
+            )
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+    }
+
+
+def preflight_verify_notebook(nb: dict, *, hub_client=None, check_network: bool = True) -> dict:
+    """Full Notebook self-check: static AST/contract analysis + live PyPI & HF repo/file verification."""
+    report = static_preflight_check(nb)
+    errors: list[dict] = list(report["errors"])
+    warnings: list[dict] = list(report["warnings"])
+    checks: dict = {
+        "static_ok": len(report["errors"]) == 0,
+        "pypi": [],
+        "hf_repos": [],
+        "referenced_weight_files": [],
+    }
+
+    if not check_network or hub_client is None:
+        return {
+            "ok": len(errors) == 0,
+            "errors": errors,
+            "warnings": warnings,
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+            "checks": checks,
+        }
+
+    # 1. Live PyPI check on extra_packages (concurrent for speed)
+    extra_pkgs = nb.get("extra_packages") if isinstance(nb.get("extra_packages"), list) else []
+    pypi_by_name: dict[str, dict] = {}
+    if hasattr(hub_client, "check_pypi_package") and extra_pkgs:
+        specs = [str(s) for s in extra_pkgs[:20]]
+        with ThreadPoolExecutor(max_workers=min(6, len(specs))) as pool:
+            pypi_results = list(pool.map(hub_client.check_pypi_package, specs))
+        for spec, res in zip(specs, pypi_results):
+            checks["pypi"].append(res)
+            pkg_name = str(res.get("name") or "").lower()
+            if pkg_name:
+                pypi_by_name[pkg_name] = res
+            if res.get("exists") is False:
+                errors.append(
+                    _issue(
+                        "pypi_package_not_found",
+                        "error",
+                        "extra_packages",
+                        res.get("error") or f"Package '{spec}' not found on PyPI.",
+                        "Fix the package name or install directly from a verified Git URL.",
+                    )
+                )
+            elif res.get("satisfiable") is False:
+                errors.append(
+                    _issue(
+                        "pypi_unsatisfiable_spec",
+                        "error",
+                        "extra_packages",
+                        res.get("error") or f"Version specifier '{spec}' cannot be satisfied on PyPI.",
+                        f"Adjust constraint to match available PyPI releases (latest: {res.get('latest_version')}).",
+                    )
+                )
+
+    # 2. Extract HF repos, referenced weight files, and allow_patterns from load_code
+    load_code = str(nb.get("load_code") or "")
+    load_trees: list[tuple[str, ast.AST, str]] = []
+    if load_code.strip():
+        try:
+            lt = ast.parse(load_code, filename="<load_code>", mode="exec")
+            load_trees.append(("load_code", lt, load_code))
+            embedded, _ = _extract_embedded_python_blocks(lt, "load_code")
+            load_trees.extend(embedded)
+        except SyntaxError:
+            pass
+
+    code_repos, weight_files, allow_patterns = _extract_hf_refs_from_trees(load_trees)
+    candidate_repos: list[str] = []
+    primary_model = str(nb.get("model") or "").strip()
+    if primary_model and ("/" in primary_model):
+        try:
+            if hasattr(hub_client, "repo_ref"):
+                p_repo, _ = hub_client.repo_ref(primary_model)
+            else:
+                p_repo = primary_model
+            candidate_repos.append(p_repo)
+        except Exception:
+            pass
+    for r in code_repos:
+        if r not in candidate_repos:
+            candidate_repos.append(r)
+
+    all_siblings: set[str] = set()
+    repo_results: list[dict] = []
+    model_indexes: list[tuple[str, dict]] = []
+    if hasattr(hub_client, "check_repo_access") and candidate_repos:
+        targets = candidate_repos[:6]
+
+        def _probe_repo(repo_name: str) -> dict:
+            try:
+                return hub_client.check_repo_access(repo_name)
+            except Exception as exc:
+                return {
+                    "repo": repo_name,
+                    "reachable": False,
+                    "gated": False,
+                    "private": False,
+                    "auth_ok": False,
+                    "siblings": [],
+                    "model_index": None,
+                    "error": redact_secrets(str(exc)),
+                }
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            probed = list(pool.map(_probe_repo, targets))
+
+        for idx, (repo_name, info) in enumerate(zip(targets, probed)):
+            repo_results.append(info)
+            sibs = info.get("siblings") or []
+            all_siblings.update(sibs)
+            if isinstance(info.get("model_index"), dict):
+                model_indexes.append((info["repo"], info["model_index"]))
+            checks["hf_repos"].append({
+                "repo": info.get("repo", repo_name),
+                "reachable": bool(info.get("reachable")),
+                "gated": bool(info.get("gated")),
+                "private": bool(info.get("private")),
+                "auth_ok": bool(info.get("auth_ok")),
+                "siblings_count": len(sibs),
+                "has_model_index": isinstance(info.get("model_index"), dict),
+                "error": info.get("error"),
+            })
+
+            is_primary = idx == 0 and bool(primary_model)
+            if not info.get("reachable"):
+                sev = "error" if is_primary else "warning"
+                target = errors if sev == "error" else warnings
+                target.append(
+                    _issue(
+                        "hf_repo_unreachable",
+                        sev,
+                        "model" if is_primary else "load_code",
+                        f"Hugging Face repo '{repo_name}' is not reachable: {info.get('error') or 'unknown error'}",
+                        "Verify the exact Hugging Face repo ID or switch to a verified accessible mirror.",
+                    )
+                )
+            elif (info.get("gated") or info.get("private")) and not info.get("auth_ok"):
+                warnings.append(
+                    _issue(
+                        "hf_repo_gated_no_token",
+                        "warning",
+                        "model" if is_primary else "load_code",
+                        f"Hugging Face repo '{repo_name}' is gated/private and inaccessible without a matching HF token.",
+                        "Prefer an ungated mirror first in component sources or prompt the user to configure an HF token with access.",
+                    )
+                )
+
+    # 3. Verify hardcoded weight file paths referenced in load_code exist in checked HF repos
+    if weight_files and all_siblings:
+        for wf in weight_files[:20]:
+            exists = wf in all_siblings or any(s.endswith("/" + wf) for s in all_siblings)
+            checks["referenced_weight_files"].append({"path": wf, "exists": exists})
+            if not exists:
+                errors.append(
+                    _issue(
+                        "hf_file_not_found",
+                        "error",
+                        "load_code",
+                        f"Referenced weight file '{wf}' was not found in any checked Hugging Face repo.",
+                        "Inspect repo siblings with fetch_model_docs / inspect_hf_file and use the exact file path.",
+                    )
+                )
+
+    # 4. Check Diffusers model_index.json components vs allow_patterns and transformers version
+    for repo_name, midx in model_indexes:
+        if allow_patterns:
+            missing_comps = []
+            for comp_name, comp_spec in midx.items():
+                if comp_name.startswith("_") or comp_name == "transformer":
+                    continue
+                if not isinstance(comp_spec, list) or not comp_spec or comp_spec[0] is None:
+                    continue
+                covered = any(
+                    pat.strip("/") in (comp_name, "**", "*")
+                    or pat.lstrip("./").startswith(f"{comp_name}/")
+                    for pat in allow_patterns
+                )
+                if not covered:
+                    missing_comps.append(comp_name)
+            if missing_comps:
+                warnings.append(
+                    _issue(
+                        "missing_pipeline_component_pattern",
+                        "warning",
+                        "load_code",
+                        f"allow_patterns/COMPONENT_PATTERNS omits pipeline component(s) present in {repo_name}/model_index.json: {', '.join(missing_comps)}.",
+                        "Add the missing component pattern(s) or explicitly pass `<component>=None` to `from_pretrained(...)` if unused.",
+                    )
+                )
+
+        # Check if model_index references Gemma4 (requires transformers>=5.x) while extra_packages pins >=4.x
+        midx_str = json.dumps(midx)
+        if "Gemma4" in midx_str:
+            tf_pkg = pypi_by_name.get("transformers")
+            if tf_pkg and str(tf_pkg.get("latest_version") or "").startswith("5."):
+                tf_spec = str(tf_pkg.get("specifier") or "")
+                if tf_spec.startswith(">=") and tf_spec[2:].startswith("4."):
+                    warnings.append(
+                        _issue(
+                            "transformers_version_too_low",
+                            "warning",
+                            "extra_packages",
+                            f"{repo_name}/model_index.json requires Gemma4 classes, but extra_packages specifies 'transformers{tf_spec}' (which allows Colab's preinstalled 4.x). Latest PyPI is {tf_pkg['latest_version']}.",
+                            "Pin `transformers>=5.0.0` (or `>=5.27.0`) so Colab upgrades to a Gemma4-capable release.",
+                        )
+                    )
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "checks": checks,
+    }

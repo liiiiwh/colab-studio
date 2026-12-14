@@ -379,7 +379,7 @@ function buildStudioTools(studioApi, tracker) {
     {
       name: "fetch_model_docs",
       label: "Fetch Model Docs",
-      description: "Fetch Hugging Face model metadata, README.md, config/model_index excerpt, siblings, and linked GitHub README.",
+      description: "Fetch Hugging Face model metadata (including gated/private flags), README.md, config/model_index excerpt, prioritized siblings, and linked GitHub README.",
       parameters: {
         type: "object",
         properties: {
@@ -391,6 +391,84 @@ function buildStudioTools(studioApi, tracker) {
         return run("fetch_model_docs", () =>
           callStudioApi(studioApi, "POST", "/api/models/docs", { repo: params.repo }),
           params.repo
+        );
+      },
+    },
+    {
+      name: "inspect_hf_file",
+      label: "Inspect HF File",
+      description: "Inspect a specific file inside a Hugging Face repo without downloading weights: reads .safetensors headers via HTTP Range (tensor count, dtypes, prefixes, block-0 keys, shapes, scale suffixes), parses *.safetensors.index.json weight maps, or reads text/JSON/YAML/Python files (e.g. model_index.json, transformer/config.json, workflow JSONs).",
+      parameters: {
+        type: "object",
+        properties: {
+          repo: { type: "string", description: "Hugging Face repo ID or URL (e.g. 'org/model')" },
+          path: { type: "string", description: "File path inside the repo (e.g. 'model_index.json', 'transformer/config.json', 'split/diffusion_models/model.safetensors')" },
+          revision: { type: "string", description: "Optional git ref/commit SHA (default main)" },
+          key_prefix: { type: "string", description: "Optional tensor key prefix/substring filter for .safetensors or .index.json" },
+          limit: { type: "number", description: "Max sample keys to return (default 80, max 200)" },
+        },
+        required: ["repo", "path"],
+      },
+      async execute(_id, params) {
+        return run(
+          "inspect_hf_file",
+          () =>
+            callStudioApi(studioApi, "POST", "/api/models/file", {
+              repo: params.repo,
+              path: params.path,
+              revision: params.revision || null,
+              key_prefix: params.key_prefix || null,
+              limit: params.limit || 80,
+            }),
+          `${params.repo}:${params.path}`
+        );
+      },
+    },
+    {
+      name: "compare_hf_weights",
+      label: "Compare HF Weights",
+      description: "Dry-run tensor key mapping between a source checkpoint (.safetensors or .safetensors.index.json) and a target Diffusers/Transformers weight index or .safetensors file via HTTP Range reads. Returns exact matched/missing/unused counts, scale counts, and shape mismatches so you can verify 100% key coverage before touching any GPU.",
+      parameters: {
+        type: "object",
+        properties: {
+          source_repo: { type: "string", description: "Source HF repo ID" },
+          source_path: { type: "string", description: "Source .safetensors or .safetensors.index.json path" },
+          target_repo: { type: "string", description: "Target HF repo ID (e.g. Diffusers base repo)" },
+          target_path: { type: "string", description: "Target .safetensors.index.json or .safetensors path (e.g. 'transformer/diffusion_pytorch_model.safetensors.index.json')" },
+          rename_rules: {
+            type: "array",
+            description: "Sequential key rename rules applied to source keys after strip_prefixes",
+            items: {
+              type: "object",
+              properties: {
+                from: { type: "string" },
+                to: { type: "string" },
+                mode: { type: "string", enum: ["prefix", "replace", "suffix", "regex"] },
+              },
+              required: ["from", "to"],
+            },
+          },
+          strip_prefixes: { type: "array", items: { type: "string" }, description: "Optional leading prefixes to strip from source keys" },
+          scale_suffixes: { type: "array", items: { type: "string" }, description: "Optional scale tensor suffixes (e.g. ['.weight_scale'])" },
+          limit: { type: "number", description: "Max missing/unused sample keys (default 30)" },
+        },
+        required: ["source_repo", "source_path", "target_repo", "target_path"],
+      },
+      async execute(_id, params) {
+        return run(
+          "compare_hf_weights",
+          () =>
+            callStudioApi(studioApi, "POST", "/api/models/compare-weights", {
+              source_repo: params.source_repo,
+              source_path: params.source_path,
+              target_repo: params.target_repo,
+              target_path: params.target_path,
+              rename_rules: params.rename_rules || null,
+              strip_prefixes: params.strip_prefixes || null,
+              scale_suffixes: params.scale_suffixes || null,
+              limit: params.limit || 30,
+            }),
+          `${params.source_repo} -> ${params.target_repo}`
         );
       },
     },
@@ -585,6 +663,9 @@ function buildStudioTools(studioApi, tracker) {
           const res = await callStudioApi(studioApi, "POST", "/api/notebooks", body);
           if (res.ok && res.data && res.data.notebook && res.data.notebook.id) {
             tracker.created_notebook_ids.push(res.data.notebook.id);
+            const slim = { ...res.data.notebook };
+            delete slim.chat_history;
+            res.data = { ...res.data, notebook: slim };
           }
           return res;
         });
@@ -593,7 +674,7 @@ function buildStudioTools(studioApi, tracker) {
     {
       name: "update_notebook",
       label: "Update Notebook",
-      description: "Update an existing Notebook's scripts, dependencies, parameters, min_vram_gb, ui_schema, HUD, or pure-business api_example (validated and synced to Drive; no drive.mount or /content/drive paths).",
+      description: "Update an existing Notebook's scripts, dependencies, parameters, min_vram_gb, ui_schema, HUD, or pure-business api_example (validated, preflight-checked, and synced to Drive; no drive.mount or /content/drive paths).",
       parameters: {
         type: "object",
         properties: {
@@ -629,9 +710,124 @@ function buildStudioTools(studioApi, tracker) {
             if (!tracker.updated_notebook_ids.includes(res.data.notebook.id)) {
               tracker.updated_notebook_ids.push(res.data.notebook.id);
             }
+            const slim = { ...res.data.notebook };
+            delete slim.chat_history;
+            res.data = { ...res.data, notebook: slim };
           }
           return res;
         });
+      },
+    },
+    {
+      name: "verify_notebook",
+      label: "Verify Notebook",
+      description: "Run automated zero-CU preflight self-checks on a Notebook: Python AST & embedded-code syntax/boundary/undefined-global checks, STATE/RESULT contract checks, meta-model FP32 OOM & HF cache mutation detectors, live PyPI package/version checks, live HF repo reachability/gated/weight-file existence checks, and Diffusers model_index component/transformers version checks. ALWAYS call after creating or updating a Notebook.",
+      parameters: {
+        type: "object",
+        properties: {
+          notebook_id: { type: "string", description: "Target Notebook ID to verify" },
+          check_network: { type: "boolean", description: "Run live PyPI and Hugging Face checks (default true)" },
+        },
+        required: ["notebook_id"],
+      },
+      async execute(_id, params) {
+        return run(
+          "verify_notebook",
+          () =>
+            callStudioApi(studioApi, "POST", `/api/notebooks/${encodeURIComponent(params.notebook_id)}/verify`, {
+              check_network: params.check_network !== false,
+            }),
+          params.notebook_id
+        );
+      },
+    },
+    {
+      name: "test_notebook",
+      label: "Test Notebook",
+      description: "Run a live service load ('start') or smoke inference ('run') on Colab and wait for completion so you can verify fixes end-to-end. By default ONLY runs when a warm GPU runtime already exists for this Notebook (zero extra allocation); set allow_allocate=true ONLY when the user explicitly asked you to launch and verify on Colab GPU.",
+      parameters: {
+        type: "object",
+        properties: {
+          notebook_id: { type: "string", description: "Target Notebook ID" },
+          mode: { type: "string", enum: ["run", "start"], description: "'run' executes a smoke test on the loaded service; 'start' loads/reloads the service (default 'run')" },
+          prompt: { type: "string", description: "Optional smoke-test prompt (for mode='run')" },
+          values: { type: "object", description: "Optional UI form values for the test run" },
+          allow_allocate: { type: "boolean", description: "Allow allocating a new Colab GPU if none is warm for this Notebook (default false; only true if user explicitly requested launching/testing on GPU)" },
+          max_wait_seconds: { type: "number", description: "Max seconds to wait for job completion (default 480, max 900)" },
+        },
+        required: ["notebook_id"],
+      },
+      async execute(_id, params) {
+        const mode = params.mode === "start" ? "start" : "run";
+        return run(
+          "test_notebook",
+          async () => {
+            const rt = await callStudioApi(studioApi, "GET", "/api/runtime?live=0");
+            const rts = (rt.ok && rt.data && Array.isArray(rt.data.runtimes) ? rt.data.runtimes : []) || [];
+            const hasWarm = rts.some((r) => r && r.notebook_id === params.notebook_id);
+            if (!hasWarm && params.allow_allocate !== true) {
+              return {
+                ok: false,
+                code: "no_warm_runtime",
+                error:
+                  "No warm Colab GPU runtime exists for this Notebook. Complete zero-CU self-check via verify_notebook first; only pass allow_allocate=true when the user explicitly asked to launch and test on Colab GPU.",
+              };
+            }
+            const body = { async: true };
+            if (params.prompt !== undefined) body.prompt = params.prompt;
+            if (params.values && typeof params.values === "object") body.values = params.values;
+            const sub = await callStudioApi(
+              studioApi,
+              "POST",
+              `/api/notebooks/${encodeURIComponent(params.notebook_id)}/${mode}`,
+              body
+            );
+            if (!sub.ok) return sub;
+            const jobId = sub.data && (sub.data.id || (sub.data.job && sub.data.job.id));
+            if (!jobId) {
+              return { ok: true, data: sub.data };
+            }
+            const deadline = Date.now() + Math.max(30, Math.min(Number(params.max_wait_seconds) || 480, 900)) * 1000;
+            let lastStage = "";
+            while (Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 3000));
+              const poll = await callStudioApi(studioApi, "GET", `/api/jobs/${encodeURIComponent(jobId)}`);
+              if (!poll.ok) return poll;
+              const j = poll.data || {};
+              const stage = `${j.phase || ""}${j.hud && j.hud.stage ? ` · ${j.hud.stage}` : ""}`;
+              if (stage && stage !== lastStage) {
+                lastStage = stage;
+                emitEvent({ type: "status", text: `test_notebook (${jobId.slice(0, 8)}): ${stage}` });
+              }
+              if (j.status === "succeeded" || j.status === "failed" || j.status === "cancelled") {
+                const rawArts =
+                  (j.result && Array.isArray(j.result.artifacts) ? j.result.artifacts : null) ||
+                  (Array.isArray(j.artifacts) ? j.artifacts : []);
+                return {
+                  ok: j.status === "succeeded",
+                  job_id: jobId,
+                  status: j.status,
+                  phase: j.phase,
+                  gpu: j.gpu,
+                  error: j.error,
+                  error_code: j.error_code,
+                  error_detail: j.error_detail,
+                  hud: j.hud,
+                  artifacts: rawArts.map((a) => ({ name: a.name, mime: a.mime, kind: a.kind, size: a.size })),
+                  result_text_preview: j.result && typeof j.result.text === "string" ? j.result.text.slice(0, 1500) : "",
+                  logs_tail: Array.isArray(j.logs) ? j.logs.slice(-80) : [],
+                };
+              }
+            }
+            return {
+              ok: false,
+              code: "test_wait_timeout",
+              job_id: jobId,
+              error: `Timed out waiting for job ${jobId} to finish; check get_job_logs.`,
+            };
+          },
+          `${params.notebook_id} (${mode})`
+        );
       },
     },
     {

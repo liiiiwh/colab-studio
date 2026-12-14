@@ -456,6 +456,35 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 hub_client.fetch_repo_docs(body.get("repo"), revision=body.get("revision")),
             )
+        if path == "/api/models/file" and method == "POST":
+            body = self.body(8192)
+            return self.send(
+                200,
+                hub_client.inspect_repo_file(
+                    body.get("repo"),
+                    body.get("path"),
+                    revision=body.get("revision"),
+                    key_prefix=body.get("key_prefix"),
+                    limit=body.get("limit") or 80,
+                ),
+            )
+        if path == "/api/models/compare-weights" and method == "POST":
+            body = self.body(32768)
+            return self.send(
+                200,
+                hub_client.compare_weight_keys(
+                    body.get("source_repo"),
+                    body.get("source_path"),
+                    body.get("target_repo"),
+                    body.get("target_path"),
+                    source_revision=body.get("source_revision"),
+                    target_revision=body.get("target_revision"),
+                    rename_rules=body.get("rename_rules"),
+                    strip_prefixes=body.get("strip_prefixes"),
+                    scale_suffixes=body.get("scale_suffixes"),
+                    limit=body.get("limit") or 30,
+                ),
+            )
         if path == "/api/models/token" and method == "POST":
             tok = self.body(2048).get("token")
             hub_client.save_token(tok)
@@ -741,9 +770,16 @@ class Handler(BaseHTTPRequestHandler):
                     )
 
                 nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, nb)
-                return self.send(201, {"notebook": nb, "cached": False, "drive_sync": sync_res})
+                preflight = notebooks.static_preflight_check(nb)
+                return self.send(
+                    201,
+                    {"notebook": nb, "cached": False, "drive_sync": sync_res, "preflight": preflight},
+                )
 
-        nb_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})(?:/(start|run|chat|chat/reset|sync-drive))?", path)
+        nb_match = re.fullmatch(
+            r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})(?:/(start|run|chat|chat/reset|sync-drive|verify))?",
+            path,
+        )
         if nb_match:
             nb_id, sub = nb_match.group(1), nb_match.group(2)
             if sub is None:
@@ -752,7 +788,8 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "PUT":
                     nb = store.update(nb_id, self.body(MAX_INFER_BODY))
                     nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, nb)
-                    return self.send(200, {"notebook": nb, "drive_sync": sync_res})
+                    preflight = notebooks.static_preflight_check(nb)
+                    return self.send(200, {"notebook": nb, "drive_sync": sync_res, "preflight": preflight})
                 if method == "DELETE":
                     res = store.delete(nb_id)
                     sess_path = pi.agent_dir / "sessions" / f"{nb_id}.jsonl"
@@ -762,6 +799,15 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     sync_res = drive_mgr.sync_best_effort(backend, lambda sess: drive_mgr.delete_notebook(sess, nb_id))
                     return self.send(200, {**res, "drive_sync": sync_res})
+
+            if sub == "verify" and method == "POST":
+                nb = store.get(nb_id)
+                req_body = self.optional_body(4096)
+                check_network = bool(req_body.get("check_network", True))
+                report = notebooks.preflight_verify_notebook(
+                    nb, hub_client=hub_client, check_network=check_network
+                )
+                return self.send(200, {"notebook_id": nb_id, **report})
 
             if sub == "sync-drive" and method == "POST":
                 nb = store.get(nb_id)

@@ -712,6 +712,115 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertEqual(len(captured[0]["images"]), 1)
 
+    def test_preflight_verify_and_model_inspect_endpoints(self):
+        import drive_state
+        import notebooks
+        import pi_agent
+
+        nb_dir = Path(self.tmp.name) / "notebooks-ver"
+        pi_dir = Path(self.tmp.name) / "pi-ver"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        self.server.drive_state.sync_best_effort = lambda backend, fn: {"ok": True, "skipped": True}
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+        self.fake_hub.inspect_repo_file = lambda repo, path, revision=None, key_prefix=None, limit=80: {
+            "kind": "safetensors_header",
+            "repo": repo,
+            "path": path,
+            "total_tensors": 10,
+        }
+        self.fake_hub.compare_weight_keys = lambda *a, **kw: {
+            "ok": True,
+            "expected_count": 10,
+            "matched_count": 10,
+            "missing_count": 0,
+        }
+        self.fake_hub.check_pypi_package = lambda spec: {
+            "spec": spec,
+            "name": spec,
+            "exists": True,
+            "latest_version": "1.0.0",
+            "specifier": "",
+            "satisfiable": True,
+            "error": None,
+        }
+        self.fake_hub.check_repo_access = lambda repo: {
+            "repo": repo,
+            "reachable": True,
+            "gated": False,
+            "private": False,
+            "auth_ok": True,
+            "siblings": [],
+            "model_index": None,
+            "error": None,
+        }
+
+        st, _, raw = self._req(
+            "/api/models/file",
+            method="POST",
+            headers=auth,
+            body={"repo": "org/m", "path": "model.safetensors"},
+        )
+        self.assertEqual(st, 200, raw.decode())
+        self.assertEqual(json.loads(raw)["kind"], "safetensors_header")
+
+        st, _, raw = self._req(
+            "/api/models/compare-weights",
+            method="POST",
+            headers=auth,
+            body={
+                "source_repo": "org/a",
+                "source_path": "a.safetensors",
+                "target_repo": "org/b",
+                "target_path": "b.safetensors.index.json",
+            },
+        )
+        self.assertEqual(st, 200, raw.decode())
+        self.assertTrue(json.loads(raw)["ok"])
+
+        st, _, created = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "Verify Test",
+                "runner": "custom",
+                "load_code": 'STATE["m"] = 1\n',
+                "run_code": 'RESULT = STATE["missing_key"]\n',
+            },
+        )
+        self.assertEqual(st, 201, created.decode())
+        created_data = json.loads(created)
+        self.assertIn("preflight", created_data)
+        self.assertFalse(created_data["preflight"]["ok"])
+        nb_id = created_data["notebook"]["id"]
+
+        st, _, ver = self._req(
+            f"/api/notebooks/{nb_id}/verify",
+            method="POST",
+            headers=auth,
+            body={"check_network": True},
+        )
+        self.assertEqual(st, 200, ver.decode())
+        ver_data = json.loads(ver)
+        self.assertFalse(ver_data["ok"])
+        self.assertIn("missing_state_key", {e["code"] for e in ver_data["errors"]})
+
+        # Fix the key and verify via PUT preflight + POST /verify
+        st, _, updated = self._req(
+            f"/api/notebooks/{nb_id}",
+            method="PUT",
+            headers=auth,
+            body={"run_code": 'RESULT = STATE["m"]\n'},
+        )
+        self.assertEqual(st, 200, updated.decode())
+        self.assertTrue(json.loads(updated)["preflight"]["ok"])
+
+        st, _, ver2 = self._req(f"/api/notebooks/{nb_id}/verify", method="POST", headers=auth)
+        self.assertEqual(st, 200, ver2.decode())
+        self.assertTrue(json.loads(ver2)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
