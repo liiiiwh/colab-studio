@@ -1686,6 +1686,7 @@ def build_pipeline(comp_dir, cls, transformer):
     return cls.from_pretrained(comp_dir, transformer=transformer, torch_dtype=torch.bfloat16)
 
 DIT_FILE = "split/diffusion_models/real_weights.safetensors"
+IS_ST = DIT_FILE.endswith(".safetensors")
 COMPONENT_SOURCES = ["Org/OpenRepo"]
 COMPONENT_PATTERNS = ["vae/*", "scheduler/*", "prompt_enhancer/*"]
 """

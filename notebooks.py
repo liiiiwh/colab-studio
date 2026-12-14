@@ -2067,7 +2067,8 @@ def _extract_hf_refs_from_trees(trees: list[tuple[str, ast.AST, str]]) -> tuple[
                 low = s.lower()
                 if (
                     low.endswith(_WEIGHT_FILE_SUFFIXES)
-                    and not s.startswith(("/", "http://", "https://"))
+                    and low not in _WEIGHT_FILE_SUFFIXES
+                    and not s.startswith((".", "/", "http://", "https://"))
                     and "%" not in s
                     and "{" not in s
                     and s not in seen_files
