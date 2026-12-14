@@ -4244,6 +4244,14 @@
           userPending.append(makeEl("div", pendingAdaptSession.prompt));
           nodes.push(userPending);
         }
+        if (isLiveHere) {
+          for (const steeredText of pendingSteeredMessages) {
+            const steeredBubble = makeEl("div", "", "chat-msg chat-msg-user");
+            steeredBubble.append(makeEl("div", steeredText));
+            steeredBubble.append(makeEl("span", L("Steered", "已插话"), "chat-steered-tag"));
+            nodes.push(steeredBubble);
+          }
+        }
         if (nbActivity) {
           const actEl = buildActivityElement(nbActivity, isLiveHere);
           if (actEl) nodes.push(actEl);
@@ -4351,7 +4359,10 @@
     }
 
     function canSteerCurrentSession() {
-      if (!chatBusy || pendingAdaptSession) return false;
+      if (!chatBusy) return false;
+      if (pendingAdaptSession) {
+        return activePiActivityKey === pendingAdaptSession.key;
+      }
       const curKey = activeNotebook?.id || "__global__";
       return Boolean(activePiActivityKey && activePiActivityKey === curKey);
     }
@@ -4422,7 +4433,7 @@
           message,
           mode,
           locale: getLocale(),
-          notebook_id: activeNotebook?.id || null,
+          notebook_id: pendingAdaptSession ? null : activeNotebook?.id || null,
         };
         if (attList.length > 0) {
           body.attachments = attList.map(({ name, mime, base64 }) => ({ name, mime, base64 }));
