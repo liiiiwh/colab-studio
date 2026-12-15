@@ -1695,6 +1695,7 @@ _LOAD_INJECTED_GLOBALS: frozenset[str] = frozenset({
 })
 _RUN_INJECTED_GLOBALS: frozenset[str] = _LOAD_INJECTED_GLOBALS | frozenset({
     "PAYLOAD",
+    "JOB_ID",
     "INPUT_FILES",
     "ARTIFACT_DIR",
     "add_artifact",
@@ -2231,7 +2232,7 @@ def static_preflight_check(nb: dict) -> dict:
                         "error",
                         field_name,
                         f"Undefined symbol(s) in run_code: {', '.join(undef[:8])}",
-                        "Import missing modules or use platform-injected globals (PAYLOAD, INPUT_FILES, PARAMETERS, STATE, ARTIFACT_DIR, add_artifact, emit_hud).",
+                        "Import missing modules or use platform-injected globals (JOB_ID, PAYLOAD, INPUT_FILES, PARAMETERS, STATE, ARTIFACT_DIR, add_artifact, emit_hud).",
                     )
                 )
 

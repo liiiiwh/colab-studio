@@ -2037,13 +2037,15 @@ STATE["pipe"] = None
                 "title": "Gallery",
                 "model": "org/qwen",
                 "runner": "custom",
-                "run_code": "RESULT = PARAMETERS",
+                "run_code": "RESULT = {'job': JOB_ID, 'params': PARAMETERS}",
                 "ui_schema": {
                     "inputs": [{"name": "reference", "label": "Ref", "type": "image", "target": "files"}],
                     "hud": [],
                     "output_type": "mixed",
                 },
             })
+            preflight = notebooks.static_preflight_check(nb)
+            self.assertTrue(preflight["ok"], preflight)
             payload = store.build_run_payload(
                 nb,
                 {
