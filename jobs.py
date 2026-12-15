@@ -1,4 +1,6 @@
 """Persistent Colab job queue, warm runtime reuse, artifact store, and local inference APIs."""
+from __future__ import annotations
+
 import base64
 import copy
 import hashlib
