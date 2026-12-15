@@ -5044,6 +5044,191 @@ test("Slice 38: Notebooks list CSS enforces un-squished vertical scroll, skips r
   h.app.destroy();
 });
 
+test("Slice 39: Universal Interactive Preview host bridge supports window.colabStudio.run/cancel/status, preserves iframe across runs, and enforces strict Notebook scoping", async () => {
+  const sandboxHtml = fs.readFileSync(path.join(ROOT, "web", "preview-sandbox.html"), "utf8");
+  assert.match(sandboxHtml, /window\.colabStudio\s*=/, "preview-sandbox must expose window.colabStudio SDK");
+  assert.match(sandboxHtml, /colab-preview:stage-api-run/, "preview-sandbox must bridge API run requests");
+  assert.match(sandboxHtml, /matchLocalApi/, "preview-sandbox must transparently bridge local Notebook run fetch()");
+
+  const nbGallery = {
+    id: "nb-gallery",
+    title: "Qwen Gallery",
+    kind: "inference",
+    model: "Qwen/Qwen-Image",
+    runner: "custom",
+    recommended_gpu: "G4",
+    ui_schema: {
+      inputs: [{ name: "prompt", label: "Prompt", type: "text" }],
+      hud: [],
+      output_type: "mixed",
+      preview_html: "<!doctype html><html><body><div id='gallery'>Gallery App</div></body></html>",
+    },
+    chat_history: [],
+  };
+
+  const runCalls = [];
+  const cancelCalls = [];
+  let jobSeq = 0;
+  const jobsById = {
+    "job-other-nb": { id: "job-other-nb", notebook_id: "nb-other", status: "running" },
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbGallery] } },
+      "GET /api/runtime": {
+        status: 200,
+        data: {
+          runtimes: [
+            {
+              endpoint: "gpu-g4-live",
+              notebook_id: "nb-gallery",
+              gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+              spec: { accelerator: "G4", shape: "SHAPE_STANDARD" },
+              state: "idle",
+            },
+          ],
+        },
+      },
+      "POST /api/notebooks/nb-gallery/run": ({ body }) => {
+        runCalls.push(body);
+        const jid = `job-prev-${++jobSeq}`;
+        const job = {
+          id: jid,
+          notebook_id: "nb-gallery",
+          status: "succeeded",
+          result: {
+            text: `round ${jobSeq}`,
+            value: { round: jobSeq, mode: body?.values?.mode || "comic" },
+            artifacts: [],
+          },
+          hud: { round: jobSeq },
+        };
+        jobsById[jid] = job;
+        return { status: 200, data: job };
+      },
+      "POST /api/notebooks/nb-other/run": () => {
+        runCalls.push({ forbidden: true });
+        return { status: 200, data: { id: "should-not-run" } };
+      },
+      "GET /api/jobs/job-other-nb": () => ({ status: 200, data: jobsById["job-other-nb"] }),
+      "POST /api/jobs/job-other-nb/cancel": () => {
+        cancelCalls.push("job-other-nb");
+        return { status: 200, data: { id: "job-other-nb", status: "cancelling" } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  const iframeBefore = h.$("job-output-slot").querySelector("iframe.preview-frame");
+  assert.ok(iframeBefore, "preview iframe must mount immediately");
+  const frameId = iframeBefore.src.split("#")[1];
+  assert.ok(frameId);
+
+  const posted = [];
+  iframeBefore.contentWindow = {
+    postMessage(msg) {
+      posted.push(msg);
+    },
+  };
+
+  // Mark preview ready
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframeBefore.contentWindow,
+    data: { type: "colab-preview:ready", frameId },
+  });
+
+  // 1. Safe status query returns scoped warm GPU info with zero secrets
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframeBefore.contentWindow,
+    data: { type: "colab-preview:api-status", frameId, reqId: "req-status" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const statusReply = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "req-status");
+  assert.ok(statusReply && statusReply.ok);
+  assert.equal(statusReply.data.notebook_id, "nb-gallery");
+  assert.equal(statusReply.data.service_ready, true);
+  assert.equal(statusReply.data.gpu, "G4");
+
+  // 2. Scoped API run strips privileged/runtime fields and reuses warm GPU without reloading iframe
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframeBefore.contentWindow,
+    data: {
+      type: "colab-preview:api-run",
+      frameId,
+      reqId: "req-run-1",
+      wait: true,
+      payload: {
+        values: { mode: "comic", prompt: "panel 1" },
+        keep_alive_seconds: 0,
+        hf_token: "hf_injected",
+        load_code: "evil()",
+        reuse_endpoint: "gpu-hijack",
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(runCalls.length, 1);
+  assert.deepEqual(runCalls[0].values, { mode: "comic", prompt: "panel 1" });
+  assert.equal(runCalls[0].keep_alive_seconds, undefined, "privileged runtime fields must be stripped");
+  assert.equal(runCalls[0].hf_token, undefined);
+  assert.equal(runCalls[0].load_code, undefined);
+  assert.equal(runCalls[0].reuse_endpoint, undefined);
+
+  const runReply1 = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "req-run-1");
+  assert.ok(runReply1 && runReply1.ok, "bridge must reply with hydrated job result");
+  assert.equal(runReply1.data.value.round, 1);
+
+  // Iframe MUST be the exact same DOM node (never detached/reloaded!) and receive colab-preview:update
+  const iframeAfter = h.$("job-output-slot").querySelector("iframe.preview-frame");
+  assert.equal(iframeAfter, iframeBefore, "Interactive Preview iframe must stay mounted across consecutive runs");
+  assert.ok(
+    posted.some((m) => m.type === "colab-preview:update" && m.payload?.job_id === "job-prev-1"),
+    "existing iframe must receive incremental colab-preview:update"
+  );
+
+  // 3. Cross-notebook run / job inspect / cancel are strictly denied (403)
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframeBefore.contentWindow,
+    data: {
+      type: "colab-preview:api-run",
+      frameId,
+      reqId: "req-cross-run",
+      requestedNotebookId: "nb-other",
+      payload: { values: { prompt: "hi" } },
+    },
+  });
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframeBefore.contentWindow,
+    data: { type: "colab-preview:api-job", frameId, reqId: "req-cross-job", jobId: "job-other-nb" },
+  });
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframeBefore.contentWindow,
+    data: { type: "colab-preview:api-cancel", frameId, reqId: "req-cross-cancel", jobId: "job-other-nb" },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  for (const rid of ["req-cross-run", "req-cross-job", "req-cross-cancel"]) {
+    const rep = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === rid);
+    assert.ok(rep, `expected reply for ${rid}`);
+    assert.equal(rep.ok, false);
+    assert.equal(rep.status, 403);
+    assert.equal(rep.code, "preview_scope_denied");
+  }
+  assert.equal(runCalls.length, 1, "cross-notebook run must never hit backend");
+  assert.equal(cancelCalls.length, 0, "cross-notebook cancel must never hit backend");
+
+  h.app.destroy();
+});
+
 
 
 

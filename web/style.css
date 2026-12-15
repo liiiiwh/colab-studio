@@ -703,7 +703,9 @@ body {
 
 /* --- Output, HUD, Stages & Logs --- */
 
-.output-area {
+.output-area,
+#job-output-slot,
+.job-results-slot {
   display: grid;
   gap: 0.75rem;
 }

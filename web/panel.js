@@ -1383,9 +1383,348 @@
     const autoDiagnosedJobIds = new Set();
     const autofixBannerByNb = new Map();
     let renderedOutputKey = "";
+    let renderedCustomPreviewKey = "";
+    let activeCustomPreviewFrameId = "";
     let renderedNbListKey = "";
     let previewSeq = 0;
     const previewFrames = new Map();
+
+    const PREVIEW_DISALLOWED_RUN_KEYS = new Set([
+      "notebook_id",
+      "spec",
+      "gpu",
+      "accelerator",
+      "shape",
+      "auto_gpu",
+      "candidate_specs",
+      "keep_alive_seconds",
+      "reuse_endpoint",
+      "drive_cache_dir",
+      "use_drive_cache",
+      "save_outputs_to_drive",
+      "load_only",
+      "async",
+      "hf_token",
+      "token",
+      "api_key",
+      "extra_packages",
+      "load_code",
+      "run_code",
+      "load_parameters",
+    ]);
+
+    function sanitizePreviewRunPayload(rawPayload) {
+      const src = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload) ? rawPayload : {};
+      const out = { async: true };
+      const mergedValues =
+        src.values && typeof src.values === "object" && !Array.isArray(src.values) ? { ...src.values } : {};
+      if (src.parameters && typeof src.parameters === "object" && !Array.isArray(src.parameters)) {
+        out.parameters = { ...src.parameters };
+      }
+      if (typeof src.prompt === "string") {
+        out.prompt = src.prompt;
+      }
+      if (Array.isArray(src.files) && src.files.length > 0) {
+        let totalBytes = 0;
+        const cleanFiles = [];
+        for (const item of src.files) {
+          if (!item || typeof item !== "object") continue;
+          const b64 = typeof item.base64 === "string" ? item.base64 : typeof item.data_base64 === "string" ? item.data_base64 : "";
+          const approxBytes = Math.floor((b64.length * 3) / 4);
+          if (approxBytes > MAX_SINGLE_FILE_BYTES) {
+            throw new Error(L(`File ${item.name || ""} exceeds the 20 MiB limit`, `文件 ${item.name || ""} 超过 20 MiB 上限`));
+          }
+          totalBytes += approxBytes;
+          if (totalBytes > MAX_TOTAL_FILES_BYTES) {
+            throw new Error(L("Total attachment size exceeds the 25 MiB limit", "附件总大小超过 25 MiB 上限"));
+          }
+          const cleanFile = {
+            name: String(item.name || "file.bin").slice(0, 180),
+            mime: String(item.mime || "application/octet-stream").slice(0, 120),
+            base64: b64,
+          };
+          if (typeof item.field === "string" && item.field.trim()) {
+            cleanFile.field = item.field.trim().slice(0, 80);
+          }
+          cleanFiles.push(cleanFile);
+        }
+        if (cleanFiles.length > 0) out.files = cleanFiles;
+      }
+      for (const [k, v] of Object.entries(src)) {
+        if (k === "values" || k === "parameters" || k === "prompt" || k === "files") continue;
+        if (PREVIEW_DISALLOWED_RUN_KEYS.has(k)) continue;
+        if (!(k in mergedValues)) {
+          mergedValues[k] = v;
+        }
+      }
+      if (Object.keys(mergedValues).length > 0) {
+        out.values = mergedValues;
+      }
+      return out;
+    }
+
+    function sendPreviewApiResult(targetWin, frameId, reqId, result) {
+      if (!targetWin || !reqId) return;
+      try {
+        targetWin.postMessage(
+          {
+            type: "colab-preview:api-result",
+            frameId,
+            reqId,
+            ok: Boolean(result.ok),
+            status: result.status || null,
+            code: result.code || null,
+            data: result.data !== undefined ? result.data : null,
+            error: result.error || null,
+          },
+          "*"
+        );
+      } catch {
+        // Ignore closed tab or detached iframe
+      }
+    }
+
+    async function waitForPreviewJobResult(jobId) {
+      const deadline = getNow() + 30 * 60 * 1000;
+      let latest = jobsList.find((j) => j.id === jobId) || null;
+      while (!destroyed && getNow() < deadline) {
+        if (latest && !["queued", "running", "cancelling"].includes(latest.status)) {
+          return latest;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        if (destroyed) break;
+        try {
+          latest = await api(`jobs/${encodeURIComponent(jobId)}`);
+          upsertJob(latest);
+          if (latest.notebook_id === activeNotebook?.id) {
+            renderJobArea();
+          }
+        } catch {
+          // Transient poll blip; keep waiting until terminal
+        }
+      }
+      if (latest && !["queued", "running", "cancelling"].includes(latest.status)) {
+        return latest;
+      }
+      throw new Error(L("Timed out waiting for job completion", "等待任务完成超时"));
+    }
+
+    async function handlePreviewApiMessage(entry, frameId, targetWin, msg) {
+      const reqId = typeof msg.reqId === "string" ? msg.reqId : "";
+      const nbId = entry?.notebookId || "";
+      if (!nbId) {
+        sendPreviewApiResult(targetWin, frameId, reqId, {
+          ok: false,
+          status: 403,
+          code: "preview_unbound",
+          error: "Preview frame is not bound to a Notebook.",
+        });
+        return;
+      }
+      const nb = notebooks.find((n) => n.id === nbId) || (activeNotebook?.id === nbId ? activeNotebook : null);
+
+      if (msg.type === "colab-preview:api-status") {
+        const nbRt = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
+        const nbJob = jobsList.find(
+          (j) => j.notebook_id === nbId && ["queued", "running", "cancelling"].includes(j.status)
+        );
+        sendPreviewApiResult(targetWin, frameId, reqId, {
+          ok: true,
+          status: 200,
+          data: {
+            notebook_id: nbId,
+            service_ready: Boolean(nbRt),
+            gpu: nbRt ? formatGpuShortLabel(nbRt.gpu, nbRt.spec) : null,
+            active_job_id: nbJob?.id || null,
+            active_job_status: nbJob?.status || null,
+          },
+        });
+        return;
+      }
+
+      if (msg.type === "colab-preview:api-job") {
+        const jobId = String(msg.jobId || "").trim();
+        if (!jobId) {
+          sendPreviewApiResult(targetWin, frameId, reqId, { ok: false, status: 400, error: "Missing jobId" });
+          return;
+        }
+        try {
+          const fresh = await api(`jobs/${encodeURIComponent(jobId)}`);
+          if (fresh?.notebook_id && fresh.notebook_id !== nbId) {
+            sendPreviewApiResult(targetWin, frameId, reqId, {
+              ok: false,
+              status: 403,
+              code: "preview_scope_denied",
+              error: "Preview may only inspect jobs belonging to its own Notebook.",
+            });
+            return;
+          }
+          upsertJob(fresh);
+          sendPreviewApiResult(targetWin, frameId, reqId, { ok: true, status: 200, data: fresh });
+        } catch (err) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: err?.status || 500,
+            code: err?.code || null,
+            error: formatError(err),
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "colab-preview:api-cancel") {
+        const requestedId = String(msg.jobId || "").trim();
+        let targetJob = requestedId
+          ? jobsList.find((j) => j.id === requestedId) || null
+          : jobsList.find((j) => j.notebook_id === nbId && ["queued", "running", "cancelling"].includes(j.status)) || null;
+        if (targetJob && targetJob.notebook_id && targetJob.notebook_id !== nbId) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 403,
+            code: "preview_scope_denied",
+            error: "Preview may only cancel jobs belonging to its own Notebook.",
+          });
+          return;
+        }
+        const cancelId = targetJob?.id || requestedId;
+        if (!cancelId) {
+          sendPreviewApiResult(targetWin, frameId, reqId, { ok: true, status: 200, data: { cancelled: false } });
+          return;
+        }
+        try {
+          if (!targetJob) {
+            const inspected = await api(`jobs/${encodeURIComponent(cancelId)}`);
+            if (inspected?.notebook_id && inspected.notebook_id !== nbId) {
+              sendPreviewApiResult(targetWin, frameId, reqId, {
+                ok: false,
+                status: 403,
+                code: "preview_scope_denied",
+                error: "Preview may only cancel jobs belonging to its own Notebook.",
+              });
+              return;
+            }
+          }
+          const updated = await api(`jobs/${encodeURIComponent(cancelId)}/cancel`, "POST", {});
+          upsertJob(updated);
+          if (activeNotebook?.id === nbId) renderJobArea();
+          sendPreviewApiResult(targetWin, frameId, reqId, { ok: true, status: 200, data: updated });
+        } catch (err) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: err?.status || 500,
+            code: err?.code || null,
+            error: formatError(err),
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "colab-preview:api-run") {
+        const requestedNbId = String(msg.requestedNotebookId || "").trim();
+        if (requestedNbId && requestedNbId !== nbId) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 403,
+            code: "preview_scope_denied",
+            error: "Preview may only call its own Notebook business API.",
+          });
+          return;
+        }
+        let payload;
+        try {
+          payload = sanitizePreviewRunPayload(msg.payload);
+        } catch (err) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 400,
+            code: "invalid_payload",
+            error: formatError(err),
+          });
+          return;
+        }
+
+        const matchedWarm = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
+        if (!matchedWarm) {
+          const autoMode = isAutoGpuSelected();
+          const reuseEp = getSelectedReuseEndpoint();
+          const reuseRt = reuseEp ? getSelectedReuseRuntime() : null;
+          const spec = getCurrentSpec();
+          const kaRaw = $("keep-alive")?.value ?? "";
+          payload.keep_alive_seconds = kaRaw === "" ? -1 : Number(kaRaw);
+          payload.use_drive_cache = Boolean($("use-drive-cache")?.checked);
+          payload.save_outputs_to_drive = $("setting-save-outputs-to-drive")
+            ? $("setting-save-outputs-to-drive").checked
+            : true;
+          payload.drive_cache_dir = ($("drive-cache-dir")?.value || "").trim() || DEFAULT_DRIVE_CACHE_DIR;
+          if (reuseEp) {
+            payload.reuse_endpoint = reuseEp;
+            if (reuseRt?.spec) payload.spec = reuseRt.spec;
+          } else if (autoMode) {
+            payload.auto_gpu = true;
+            if (currentCandidateSpecs.length > 0) {
+              payload.candidate_specs = currentCandidateSpecs;
+            }
+          } else if (spec) {
+            payload.spec = spec;
+          }
+        }
+
+        try {
+          const job = await api(`notebooks/${encodeURIComponent(nbId)}/run`, "POST", payload);
+          if (!job?.notebook_id) job.notebook_id = nbId;
+          if (job?.id) userInitiatedRunJobIds.add(job.id);
+          upsertJob(job);
+          if (activeNotebook?.id === nbId) {
+            selectedJobId = job.id;
+            renderJobArea();
+          }
+          renderNotebookList();
+          const isRunning = ["queued", "running", "cancelling"].includes(job.status);
+          if (isRunning) {
+            scheduleJobPoll(job.id);
+          }
+
+          if (msg.wait === false) {
+            sendPreviewApiResult(targetWin, frameId, reqId, {
+              ok: true,
+              status: 202,
+              data: job,
+            });
+            return;
+          }
+
+          const finalJob = isRunning ? await waitForPreviewJobResult(job.id) : job;
+          const finalArts =
+            (finalJob?.result && Array.isArray(finalJob.result.artifacts) ? finalJob.result.artifacts : null) ||
+            finalJob?.artifacts ||
+            [];
+          const hydrated = await hydratePreviewPayload(finalJob, finalArts);
+          if (finalJob.status === "succeeded") {
+            sendPreviewApiResult(targetWin, frameId, reqId, {
+              ok: true,
+              status: 200,
+              data: hydrated,
+            });
+          } else {
+            sendPreviewApiResult(targetWin, frameId, reqId, {
+              ok: false,
+              status: 500,
+              code: finalJob.error_code || "job_failed",
+              error: finalJob.error || `Job ${finalJob.status}`,
+              data: hydrated,
+            });
+          }
+          await refreshRuntime(false);
+        } catch (err) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: err?.status || 500,
+            code: err?.code || null,
+            error: formatError(err),
+          });
+        }
+      }
+    }
 
     const onPreviewMessage = (ev) => {
       const msg = ev?.data;
@@ -1411,6 +1750,13 @@
           const clamped = Math.max(minH, Math.min(720, Math.ceil(h + 12)));
           entry.iframe.style.height = `${clamped}px`;
         }
+      } else if (
+        msg.type === "colab-preview:api-run" ||
+        msg.type === "colab-preview:api-cancel" ||
+        msg.type === "colab-preview:api-job" ||
+        msg.type === "colab-preview:api-status"
+      ) {
+        void handlePreviewApiMessage(entry, msg.frameId, targetWin, msg);
       }
     };
     if (typeof window.addEventListener === "function") {
@@ -3861,9 +4207,40 @@
       return "";
     }
 
-    function createSandboxedPreviewCard({ title, html, htmlArtifactUrl = null, job, artifacts, defaultHeight = 440 }) {
+    function pushPreviewUpdate(frameId, entry, job, artifacts) {
+      if (!entry || !previewFrames.has(frameId)) return;
+      const updateSeq = (entry.updateSeq || 0) + 1;
+      entry.updateSeq = updateSeq;
+      (async () => {
+        try {
+          const payload = await hydratePreviewPayload(job, artifacts);
+          if (!previewFrames.has(frameId) || destroyed || entry.updateSeq !== updateSeq) return;
+          if (entry.pendingMessage && entry.pendingMessage.type === "colab-preview:render") {
+            entry.pendingMessage = { ...entry.pendingMessage, payload };
+          }
+          const targetWin = entry.iframe ? entry.iframe.contentWindow : entry.win;
+          if (entry.ready && targetWin) {
+            targetWin.postMessage({ type: "colab-preview:update", frameId, payload }, "*");
+          }
+        } catch {
+          // Ignore transient fetch errors if user switched jobs
+        }
+      })();
+    }
+
+    function createSandboxedPreviewCard({
+      title,
+      html,
+      htmlArtifactUrl = null,
+      job,
+      artifacts,
+      defaultHeight = 440,
+      notebookId = "",
+      isCustomNotebookPreview = false,
+    }) {
       const card = makeEl("div", "", "output-card preview-card");
       const frameId = `pf-${++previewSeq}`;
+      const boundNbId = notebookId || job?.notebook_id || activeNotebook?.id || "";
       const head = makeEl("div", "", "output-head");
       head.append(makeEl("strong", title || L("Interactive Preview", "交互预览")));
 
@@ -3898,7 +4275,17 @@
       }
       if (iframe.style) iframe.style.height = `${defaultHeight}px`;
 
-      const entry = { iframe, ready: false, pendingMessage: null, expanded: false, defaultHeight, isStandalone: false };
+      const entry = {
+        iframe,
+        ready: false,
+        pendingMessage: null,
+        expanded: false,
+        defaultHeight,
+        isStandalone: false,
+        notebookId: boundNbId,
+        isCustomNotebookPreview: Boolean(isCustomNotebookPreview),
+        updateSeq: 0,
+      };
       previewFrames.set(frameId, entry);
 
       openTabBtn.addEventListener("click", () => {
@@ -3919,6 +4306,9 @@
           expanded: true,
           defaultHeight,
           isStandalone: true,
+          notebookId: boundNbId,
+          isCustomNotebookPreview: Boolean(isCustomNotebookPreview),
+          updateSeq: 0,
         };
         previewFrames.set(tabFrameId, tabEntry);
       });
@@ -3931,6 +4321,7 @@
       });
 
       card.append(head, iframe);
+      card.dataset.frameId = frameId;
 
       (async () => {
         try {
@@ -4293,10 +4684,20 @@
           : "";
       const previewJob = job && !job.load_only ? job : null;
       const previewArtifacts = previewJob ? artifactsList : [];
+      const customPreviewKey = customPreviewHtml
+        ? JSON.stringify({
+            loc: getLocale(),
+            nbId: activeNotebook?.id || "",
+            len: customPreviewHtml.length,
+            head: customPreviewHtml.slice(0, 64),
+            tail: customPreviewHtml.slice(-64),
+          })
+        : "";
       const outputKey = JSON.stringify({
         loc: getLocale(),
         nbId: activeNotebook?.id || "",
         id: job?.id || "",
+        status: job?.status || "",
         loadOnly: Boolean(job?.load_only),
         driveOutDir,
         hasResult: Boolean(resObj),
@@ -4304,43 +4705,95 @@
         textHead: typeof resObj?.text === "string" ? resObj.text.slice(0, 80) : "",
         valueJsonLen: resObj?.value !== undefined ? JSON.stringify(resObj.value).length : -1,
         arts: artifactsList.map((a) => `${a?.name || ""}:${a?.size || 0}:${a?.url || ""}`),
-        previewLen: customPreviewHtml.length,
-        previewHead: customPreviewHtml.slice(0, 64),
+        customPreviewKey,
       });
 
       if (outputKey !== renderedOutputKey) {
         renderedOutputKey = outputKey;
+
+        // Maintain stable sibling slots so the mounted Interactive Preview iframe
+        // is NEVER detached/reloaded across consecutive jobs of the same Notebook.
+        let driveSlot = outSlot.querySelector(".job-drive-slot");
+        let previewSlot = outSlot.querySelector(".job-preview-slot");
+        let resultsSlot = outSlot.querySelector(".job-results-slot");
+        if (!driveSlot || !previewSlot || !resultsSlot) {
+          driveSlot = makeEl("div", "", "job-drive-slot");
+          previewSlot = makeEl("div", "", "job-preview-slot");
+          resultsSlot = makeEl("div", "", "job-results-slot");
+          outSlot.replaceChildren(driveSlot, previewSlot, resultsSlot);
+        }
+
+        const canReuseCustomPreview = Boolean(
+          customPreviewKey &&
+            customPreviewKey === renderedCustomPreviewKey &&
+            activeCustomPreviewFrameId &&
+            previewFrames.has(activeCustomPreviewFrameId)
+        );
+
         for (const [k, ent] of previewFrames.entries()) {
-          if (!ent.isStandalone || ent.win?.closed) {
-            previewFrames.delete(k);
+          if (ent.isStandalone) {
+            if (ent.win?.closed) previewFrames.delete(k);
+            continue;
           }
+          if (canReuseCustomPreview && k === activeCustomPreviewFrameId) {
+            continue;
+          }
+          previewFrames.delete(k);
         }
-        const outNodes = [];
+
         if (driveOutDir) {
-          outNodes.push(makeEl("div", L(`Drive Output: ${driveOutDir}`, `Drive 输出: ${driveOutDir}`), "drive-output-pill"));
+          driveSlot.replaceChildren(makeEl("div", L(`Drive Output: ${driveOutDir}`, `Drive 输出: ${driveOutDir}`), "drive-output-pill"));
+          driveSlot.hidden = false;
+        } else {
+          driveSlot.replaceChildren();
+          driveSlot.hidden = true;
         }
+
         if (customPreviewHtml) {
-          outNodes.push(
-            createSandboxedPreviewCard({
+          if (canReuseCustomPreview) {
+            const activeEnt = previewFrames.get(activeCustomPreviewFrameId);
+            pushPreviewUpdate(activeCustomPreviewFrameId, activeEnt, previewJob, previewArtifacts);
+          } else {
+            renderedCustomPreviewKey = customPreviewKey;
+            const previewCard = createSandboxedPreviewCard({
               title: L("Interactive Preview", "交互预览"),
               html: customPreviewHtml,
               job: previewJob,
               artifacts: previewArtifacts,
               defaultHeight: previewNeedsMediaDevices(customPreviewHtml) ? 520 : 460,
-            })
-          );
+              notebookId: activeNotebook?.id || "",
+              isCustomNotebookPreview: true,
+            });
+            activeCustomPreviewFrameId = previewCard.dataset?.frameId || "";
+            previewSlot.replaceChildren(previewCard);
+          }
+          previewSlot.hidden = false;
+          // Also push incremental updates to any open standalone preview tabs for this Notebook
+          for (const [tabId, tabEnt] of previewFrames.entries()) {
+            if (tabEnt.isStandalone && !tabEnt.win?.closed && tabEnt.isCustomNotebookPreview && tabEnt.notebookId === (activeNotebook?.id || "")) {
+              pushPreviewUpdate(tabId, tabEnt, previewJob, previewArtifacts);
+            }
+          }
+        } else {
+          renderedCustomPreviewKey = "";
+          activeCustomPreviewFrameId = "";
+          previewSlot.replaceChildren();
+          previewSlot.hidden = true;
         }
+
+        const resultNodes = [];
         if (resObj) {
           const hasHtmlArtifact = artifactsList.some(isHtmlArtifact);
           const hasGlbArtifact = artifactsList.some(isGlbArtifact);
           if (!customPreviewHtml && hasGlbArtifact && !hasHtmlArtifact) {
-            outNodes.push(
+            resultNodes.push(
               createSandboxedPreviewCard({
                 title: L("3D Model Preview", "3D 模型预览"),
                 html: BUILT_IN_GLB_PREVIEW_HTML,
                 job,
                 artifacts: artifactsList,
                 defaultHeight: 440,
+                notebookId: activeNotebook?.id || "",
               })
             );
           }
@@ -4355,16 +4808,17 @@
             const head = makeEl("div", "", "output-head");
             head.append(makeEl("strong", L("Output", "输出")), createCopyButton(L("Copy", "复制"), () => textOut));
             wrap.append(head, makeEl("pre", textOut));
-            outNodes.push(wrap);
+            resultNodes.push(wrap);
           }
           const artGrid = renderArtifacts(artifactsList, job);
           if (artGrid) {
             const wrap = makeEl("div", "", "output-card");
             wrap.append(artGrid);
-            outNodes.push(wrap);
+            resultNodes.push(wrap);
           }
         }
-        outSlot.replaceChildren(...outNodes);
+        resultsSlot.replaceChildren(...resultNodes);
+        resultsSlot.hidden = resultNodes.length === 0;
       }
 
       // Compact 6-stage pills
