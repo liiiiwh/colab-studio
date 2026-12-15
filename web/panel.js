@@ -822,6 +822,15 @@
     return "GPU";
   }
 
+  function formatGpuShortLabel(gpu, spec) {
+    if (spec && spec.accelerator) {
+      const shape = (spec.shape || "").replace("SHAPE_", "");
+      const acc = String(spec.accelerator).trim();
+      if (acc) return shape === "HIGHMEM" ? `${acc} Highmem` : acc;
+    }
+    return formatGpuLabel(gpu, spec);
+  }
+
   function formatShortDuration(sec) {
     if (sec == null || !Number.isFinite(sec)) return "";
     if (sec < 60) return `${sec}s`;
@@ -1374,6 +1383,7 @@
     const autoDiagnosedJobIds = new Set();
     const autofixBannerByNb = new Map();
     let renderedOutputKey = "";
+    let renderedNbListKey = "";
     let previewSeq = 0;
     const previewFrames = new Map();
 
@@ -2849,18 +2859,69 @@
       });
 
       const listEl = $("nb-list");
+      const loc = getLocale();
+      const activeId = activeNotebook ? activeNotebook.id : "";
+
       if (filtered.length === 0) {
+        const emptyKey = JSON.stringify({ loc, empty: true, total: notebooks.length });
+        if (emptyKey === renderedNbListKey) return;
+        renderedNbListKey = emptyKey;
         const empty = makeEl("li", notebooks.length === 0 ? L("No Notebooks yet", "暂无 Notebook") : L("No matches", "无匹配项"), "nb-empty");
         listEl.replaceChildren(empty);
         return;
       }
 
+      const rowModels = filtered.map((nb) => {
+        const nbRt = getWarmRuntimeForNotebook(runtimeState, nb);
+        const nbActiveJob = jobsList.find(
+          (j) => j.notebook_id === nb.id && ["queued", "running", "cancelling"].includes(j.status)
+        );
+        const isPiActiveHere = Boolean(chatBusy && activePiActivityKey === nb.id);
+        const isStarting = Boolean(!nbRt && (nbActiveJob || startingNotebookIds.has(nb.id)));
+        const gpuShort = nbRt ? formatGpuShortLabel(nbRt.gpu, nbRt.spec) : "";
+        const gpuFull = nbRt ? formatGpuLabel(nbRt.gpu, nbRt.spec) : "";
+        const rtBusy = Boolean(nbRt && (nbRt.busy || nbRt.state === "busy" || nbActiveJob));
+        return {
+          nb,
+          isActive: activeId === nb.id,
+          isPiActiveHere,
+          nbRt,
+          gpuShort,
+          gpuFull,
+          rtBusy,
+          isStarting,
+          hasDrive: Boolean(!nbRt && !isStarting && !isPiActiveHere && nb.synced_to_drive_at),
+        };
+      });
+
+      const listKey = JSON.stringify({
+        loc,
+        rows: rowModels.map((r) => [
+          r.nb.id,
+          r.nb.title || "",
+          r.nb.kind || "",
+          r.nb.runner || "",
+          r.nb.recommended_gpu || "",
+          r.nb.model || "",
+          r.isActive ? 1 : 0,
+          r.isPiActiveHere ? 1 : 0,
+          r.nbRt ? `${r.gpuShort}:${r.rtBusy ? 1 : 0}` : "",
+          r.isStarting ? 1 : 0,
+          r.hasDrive ? 1 : 0,
+        ]),
+      });
+      if (listKey === renderedNbListKey) {
+        return;
+      }
+      renderedNbListKey = listKey;
+      const prevScrollTop = typeof listEl.scrollTop === "number" ? listEl.scrollTop : 0;
+
       listEl.replaceChildren(
-        ...filtered.map((nb) => {
+        ...rowModels.map(({ nb, isActive, isPiActiveHere, nbRt, gpuShort, gpuFull, rtBusy, isStarting, hasDrive }) => {
           const li = makeEl("li");
           const btn = makeEl("button", "", "nb-card");
           btn.type = "button";
-          if (activeNotebook && activeNotebook.id === nb.id) {
+          if (isActive) {
             btn.classList.add("is-active");
             btn.setAttribute("aria-current", "true");
           }
@@ -2872,27 +2933,20 @@
           top.append(titleEl);
 
           const badgesWrap = makeEl("div", "", "nb-card-badges");
-          const nbRt = getWarmRuntimeForNotebook(runtimeState, nb);
-          const nbActiveJob = jobsList.find(
-            (j) => j.notebook_id === nb.id && ["queued", "running", "cancelling"].includes(j.status)
-          );
-          const isPiActiveHere = Boolean(chatBusy && activePiActivityKey === nb.id);
           if (isPiActiveHere) {
             badgesWrap.append(makeEl("span", L("Pi Running", "Pi 运行中"), "tag tag-busy"));
           }
           if (nbRt) {
-            const gpuShort = formatGpuLabel(nbRt.gpu, nbRt.spec);
-            const isBusy = Boolean(nbRt.busy || nbRt.state === "busy" || nbActiveJob);
-            badgesWrap.append(
-              makeEl(
-                "span",
-                isBusy ? L(`${gpuShort} Running`, `${gpuShort} 运行中`) : L(`${gpuShort} Online`, `${gpuShort} 在线`),
-                isBusy ? "tag tag-busy" : "tag tag-live"
-              )
+            const badgeEl = makeEl(
+              "span",
+              rtBusy ? L(`${gpuShort} Running`, `${gpuShort} 运行中`) : L(`${gpuShort} Online`, `${gpuShort} 在线`),
+              rtBusy ? "tag tag-busy" : "tag tag-live"
             );
-          } else if (nbActiveJob || startingNotebookIds.has(nb.id)) {
+            if (gpuFull) badgeEl.title = gpuFull;
+            badgesWrap.append(badgeEl);
+          } else if (isStarting) {
             badgesWrap.append(makeEl("span", L("Starting", "启动中"), "tag tag-busy"));
-          } else if (!isPiActiveHere && nb.synced_to_drive_at) {
+          } else if (hasDrive) {
             badgesWrap.append(makeEl("span", "Drive", "tag tag-drive"));
           }
           if (badgesWrap.children.length > 0) {
@@ -2916,6 +2970,9 @@
           return li;
         })
       );
+      if (prevScrollTop > 0) {
+        listEl.scrollTop = prevScrollTop;
+      }
     }
 
     function renderActiveNotebookHeader() {

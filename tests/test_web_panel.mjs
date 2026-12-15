@@ -4976,6 +4976,74 @@ test("Slice 37: Pi Model Settings displays normal context_window/max_tokens defa
   h.app.destroy();
 });
 
+test("Slice 38: Notebooks list CSS enforces un-squished vertical scroll, skips redundant DOM rebuilds during polling, preserves scrollTop, and keeps GPU badge compact", async () => {
+  const css = fs.readFileSync(STYLE_CSS_PATH, "utf8");
+  assert.match(css, /\.nb-list\s*\{[^}]*grid-auto-rows:\s*max-content;/s, ".nb-list rows must be max-content so cards never compress instead of scrolling");
+  const liRule = css.match(/\.nb-list\s*>\s*li\s*\{[^}]*\}/s);
+  assert.ok(liRule, ".nb-list > li rule should exist");
+  assert.doesNotMatch(liRule[0], /overflow\s*:\s*hidden/, ".nb-list > li must not set overflow: hidden (zeros grid min-height: auto)");
+
+  const nbListData = [
+    { id: "nb-1", title: "PCB Thermal & EMI", kind: "custom", runner: "custom", model: "Qwen/Qwen2.5-7B-Instruct", recommended_gpu: "AUTO" },
+    { id: "nb-2", title: "Gesture Cam", kind: "inference", runner: "custom", model: "prithivMLmods/Hand-Gesture-19", recommended_gpu: "G4" },
+  ];
+  let rtData = {
+    runtimes: [
+      {
+        endpoint: "gpu-g4-1",
+        notebook_id: "nb-1",
+        gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        spec: { accelerator: "G4", shape: "SHAPE_STANDARD" },
+        state: "idle",
+      },
+    ],
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": () => ({ status: 200, data: { notebooks: nbListData } }),
+      "GET /api/runtime": () => ({ status: 200, data: rtData }),
+      "GET /api/runtime?live=1": () => ({ status: 200, data: rtData }),
+    }),
+  });
+
+  await h.app.boot();
+
+  const listEl = h.$("nb-list");
+  const firstLiBefore = listEl.children[0];
+  assert.ok(firstLiBefore, "sidebar should render notebook items");
+
+  // 1. Compact GPU badge shows G4 Online (not full 40-char NVIDIA RTX PRO 6000... string that crushes title)
+  const badge = firstLiBefore.querySelector(".tag-live");
+  assert.ok(badge);
+  assert.equal(badge.textContent, "G4 Online");
+  assert.match(badge.title || "", /RTX PRO 6000/);
+
+  // 2. Unchanged runtime refresh preserves exact DOM nodes and scrollTop
+  listEl.scrollTop = 240;
+  await h.$("runtime-live").click();
+  assert.equal(listEl.children[0], firstLiBefore, "unchanged poll must not destroy #nb-list DOM nodes");
+  assert.equal(listEl.scrollTop, 240, "scrollTop must remain untouched");
+
+  // 3. When badge state actually changes, scrollTop is still preserved across re-render
+  rtData = {
+    runtimes: [
+      {
+        endpoint: "gpu-g4-1",
+        notebook_id: "nb-1",
+        gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        spec: { accelerator: "G4", shape: "SHAPE_STANDARD" },
+        state: "busy",
+      },
+    ],
+  };
+  await h.$("runtime-live").click();
+  assert.equal(listEl.children[0].querySelector(".tag-busy").textContent, "G4 Running");
+  assert.equal(listEl.scrollTop, 240, "scrollTop must be restored when #nb-list updates");
+
+  h.app.destroy();
+});
+
 
 
 
