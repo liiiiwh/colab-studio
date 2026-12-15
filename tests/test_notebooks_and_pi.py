@@ -2042,10 +2042,16 @@ STATE["pipe"] = None
                     "inputs": [{"name": "reference", "label": "Ref", "type": "image", "target": "files"}],
                     "hud": [],
                     "output_type": "mixed",
+                    "preview_html": "<script>window.onColabRender=()=>{}</script>",
+                    "hide_default_output": True,
                 },
             })
+            self.assertTrue(nb["ui_schema"].get("hide_default_output"))
             preflight = notebooks.static_preflight_check(nb)
             self.assertTrue(preflight["ok"], preflight)
+            with self.assertRaises(Problem) as bad_ctx:
+                store.update(nb["id"], {"ui_schema": {**nb["ui_schema"], "hide_default_output": "yes"}})
+            self.assertEqual(bad_ctx.exception.status, 400)
             payload = store.build_run_payload(
                 nb,
                 {

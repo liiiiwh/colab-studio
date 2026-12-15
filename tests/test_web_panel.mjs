@@ -5373,6 +5373,85 @@ test("Slice 40: window.colabStudio.interact appends to the current job in place,
   h.app.destroy();
 });
 
+test("Slice 41: ui_schema.hide_default_output hides redundant default Output/Artifacts only when preview_html is active", async () => {
+  const nbHidden = {
+    id: "nb-hide-out",
+    title: "Self-Contained Studio",
+    model: "org/studio",
+    runner: "custom",
+    recommended_gpu: "G4",
+    ui_schema: {
+      inputs: [],
+      hud: [],
+      output_type: "image",
+      preview_html: "<div id='app'></div><script>window.onColabRender=()=>{}</script>",
+      hide_default_output: true,
+    },
+  };
+  const nbNormal = {
+    id: "nb-normal-out",
+    title: "Normal Preview NB",
+    model: "org/normal",
+    runner: "custom",
+    recommended_gpu: "L4",
+    ui_schema: {
+      inputs: [],
+      hud: [],
+      output_type: "image",
+      preview_html: "<div id='app'></div><script>window.onColabRender=()=>{}</script>",
+    },
+  };
+  const jobHidden = {
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    notebook_id: "nb-hide-out",
+    status: "succeeded",
+    created_at: "2026-12-15T10:00:00Z",
+    result: {
+      text: '{"items":[{"id":1}]}',
+      value: { items: [{ id: 1 }] },
+      artifacts: [{ name: "img_0001.jpg", mime: "image/jpeg", kind: "image", size: 12, url: "/api/jobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/artifacts/img_0001.jpg" }],
+    },
+  };
+  const jobNormal = {
+    id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    notebook_id: "nb-normal-out",
+    status: "succeeded",
+    created_at: "2026-12-15T10:00:00Z",
+    result: {
+      text: '{"ok":true}',
+      value: { ok: true },
+      artifacts: [{ name: "out.jpg", mime: "image/jpeg", kind: "image", size: 12, url: "/api/jobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/artifacts/out.jpg" }],
+    },
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbHidden, nbNormal] } },
+      "GET /api/jobs": { status: 200, data: { jobs: [jobHidden, jobNormal], active_id: null, warm_runtimes: [] } },
+      "GET /api/jobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/artifacts/img_0001.jpg": { status: 200, data: "jpg" },
+      "GET /api/jobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/artifacts/out.jpg": { status: 200, data: "jpg" },
+    }),
+  });
+  await h.app.boot();
+
+  // 1. Notebook with hide_default_output=true renders Interactive Preview but hides redundant Output/Artifacts slot
+  const outSlot = h.$("job-output-slot");
+  assert.ok(outSlot.querySelector("iframe.preview-frame"), "Interactive Preview iframe must stay visible");
+  const resSlot1 = outSlot.querySelector(".job-results-slot");
+  assert.ok(resSlot1 && resSlot1.hidden === true, "Default results slot must be hidden when hide_default_output=true");
+  assert.equal(resSlot1.children.length, 0);
+
+  // 2. Switching to a normal Notebook (hide_default_output omitted) keeps default Output & Artifacts visible
+  const cards = h.$("nb-list").querySelectorAll(".nb-card");
+  await cards[1].click();
+  await new Promise((r) => setTimeout(r, 10));
+  const resSlot2 = outSlot.querySelector(".job-results-slot");
+  assert.ok(resSlot2 && resSlot2.hidden === false, "Normal notebook must keep default Output/Artifacts visible");
+  assert.ok(resSlot2.children.length >= 1);
+
+  h.app.destroy();
+});
+
 
 
 

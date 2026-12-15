@@ -4867,6 +4867,7 @@
         typeof activeNotebook?.ui_schema?.preview_html === "string"
           ? activeNotebook.ui_schema.preview_html.trim()
           : "";
+      const hideDefaultOutput = Boolean(customPreviewHtml && activeNotebook?.ui_schema?.hide_default_output === true);
       const previewJob = job && !job.load_only ? job : null;
       const previewArtifacts = previewJob ? artifactsList : [];
       const customPreviewKey = customPreviewHtml
@@ -4891,6 +4892,7 @@
         valueJsonLen: resObj?.value !== undefined ? JSON.stringify(resObj.value).length : -1,
         arts: artifactsList.map((a) => `${a?.name || ""}:${a?.size || 0}:${a?.url || ""}`),
         customPreviewKey,
+        hideDefaultOutput,
       });
 
       if (outputKey !== renderedOutputKey) {
@@ -4967,7 +4969,7 @@
         }
 
         const resultNodes = [];
-        if (resObj) {
+        if (resObj && !hideDefaultOutput) {
           const hasHtmlArtifact = artifactsList.some(isHtmlArtifact);
           const hasGlbArtifact = artifactsList.some(isGlbArtifact);
           if (!customPreviewHtml && hasGlbArtifact && !hasHtmlArtifact) {

@@ -544,6 +544,12 @@ def normalize_ui_schema(raw: dict | None) -> dict:
     if preview_html and _SECRET_LITERAL_RE.search(preview_html):
         raise Problem(400, "ui_schema.preview_html 不允许硬编码令牌或密钥。", code="invalid_ui_schema")
 
+    hide_default_output = raw.get("hide_default_output", False)
+    if hide_default_output is None:
+        hide_default_output = False
+    if not isinstance(hide_default_output, bool):
+        raise Problem(400, "ui_schema.hide_default_output 须为布尔值。", code="invalid_ui_schema")
+
     result = {
         "inputs": norm_inputs,
         "hud": norm_hud,
@@ -552,6 +558,8 @@ def normalize_ui_schema(raw: dict | None) -> dict:
     }
     if preview_html.strip():
         result["preview_html"] = preview_html
+    if hide_default_output:
+        result["hide_default_output"] = True
     return result
 
 
