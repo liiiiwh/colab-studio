@@ -336,7 +336,7 @@ def _parse_colab_result(outputs: list[dict], phase: str, extra_secrets: tuple[st
     )
 
 
-def _sanitize_filename(raw_name, index: int) -> str:
+def _clean_basename(raw_name, index: int) -> str:
     base = str(raw_name or "").replace("\\", "/").rsplit("/", 1)[-1]
     cleaned = _UNSAFE_FILENAME_RE.sub("_", base).strip("._")
     if not cleaned:
@@ -347,7 +347,11 @@ def _sanitize_filename(raw_name, index: int) -> str:
             cleaned = f"{stem[: 100 - len(ext) - 1]}.{ext}"
         else:
             cleaned = cleaned[:100]
-    return f"{index:02d}_{cleaned}"
+    return cleaned
+
+
+def _sanitize_filename(raw_name, index: int) -> str:
+    return f"{index:02d}_{_clean_basename(raw_name, index)}"
 
 
 def _prepare_infer_script(runner: str, payload: dict, custom_infer_code: str) -> str:
@@ -377,15 +381,16 @@ def _prepare_infer_script(runner: str, payload: dict, custom_infer_code: str) ->
         except (binascii.Error, ValueError) as exc:
             raise ValueError(f"payload['files'][{idx}] contains invalid base64 data.") from exc
 
-        unique_name = _sanitize_filename(item.get("name"), idx)
+        clean_name = _clean_basename(item.get("name"), idx)
+        unique_name = f"{idx:02d}_{clean_name}"
         raw_mime = item.get("mime")
         mime = (
             raw_mime.strip()
             if isinstance(raw_mime, str) and raw_mime.strip()
-            else (mimetypes.guess_type(unique_name)[0] or "application/octet-stream")
+            else (mimetypes.guess_type(clean_name)[0] or "application/octet-stream")
         )
         remote_path = posixpath.join(stage_dir, unique_name)
-        staged_files.append({"name": unique_name, "mime": mime, "path": remote_path})
+        staged_files.append({"name": clean_name, "staged_name": unique_name, "mime": mime, "path": remote_path})
         staging_entries.append((remote_path, cleaned_b64))
 
     infer_payload = {k: v for k, v in payload.items() if k != "files"}

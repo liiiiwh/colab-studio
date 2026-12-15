@@ -399,7 +399,10 @@ class FileStagingTests(unittest.TestCase):
         self.assertEqual(observed[0]["data"].encode("latin1"), raw_img_a)
         self.assertEqual(observed[1]["data"].encode("latin1"), raw_img_b)
         self.assertEqual(observed[2]["data"].encode("latin1"), raw_txt)
-        # All paths stay inside stage_dir with distinct basenames and no traversal.
+        # All paths stay inside stage_dir with distinct basenames and no traversal,
+        # while entry["name"] preserves the clean basename (without the 00_ index prefix)
+        # so artifact_refs / filename lookups match verbatim.
+        self.assertEqual(observed[2]["name"], "notes.txt")
         paths = [item["path"] for item in observed]
         self.assertEqual(len(set(paths)), 3)
         for p in paths:
