@@ -1228,6 +1228,140 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(st_idx, 200)
         self.assertIn(f"frame-src 'self' http://localhost:{port}", hdrs_idx.get("Content-Security-Policy", ""))
 
+    def test_job_interact_endpoint_appends_artifacts_stages_refs_and_preserves_run_history(self):
+        import drive_state
+        import notebooks
+        import pi_agent
+
+        nb_dir = Path(self.tmp.name) / "notebooks-interact"
+        pi_dir = Path(self.tmp.name) / "pi-interact"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        self.server.drive_state.sync_best_effort = lambda backend, fn: {"ok": True, "skipped": True}
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+
+        # Create Notebook with minimal ui_schema (only reference file) + JOB_ID-aware run_code
+        st, _, raw_nb = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "Album Test NB",
+                "model": "org/album",
+                "runner": "custom",
+                "recommended_gpu": "L4",
+                "ui_schema": {
+                    "inputs": [{"name": "reference", "label": "Reference", "type": "file", "target": "files"}],
+                    "output_type": "image",
+                },
+                "load_code": "STATE['seq'] = 0\n",
+                "run_code": (
+                    "import os\n"
+                    "act = PARAMETERS.get('action') or 'init'\n"
+                    "if act == 'init':\n"
+                    "    p = os.path.join(ARTIFACT_DIR, 'ref_base.txt')\n"
+                    "    open(p, 'w').write('baseline')\n"
+                    "    add_artifact(p, mime='text/plain', name='ref_base.txt')\n"
+                    "    RESULT = {'album': JOB_ID, 'items': []}\n"
+                    "elif act == 'polish':\n"
+                    "    RESULT = {'polished': 'better ' + str(PARAMETERS.get('prompt', '')), 'album': JOB_ID}\n"
+                    "else:\n"
+                    "    STATE['seq'] += 1\n"
+                    "    ref_names = [f.get('name') for f in INPUT_FILES]\n"
+                    "    fname = f'img_{STATE[\"seq\"]}.txt'\n"
+                    "    p = os.path.join(ARTIFACT_DIR, fname)\n"
+                    "    open(p, 'w').write(str(PARAMETERS.get('prompt', '')) + '|' + ','.join(ref_names))\n"
+                    "    add_artifact(p, mime='text/plain', name=fname)\n"
+                    "    RESULT = {'album': JOB_ID, 'prompt': PARAMETERS.get('prompt'), 'refs': ref_names, 'file': fname}\n"
+                ),
+            },
+        )
+        self.assertEqual(st, 201, raw_nb.decode())
+        nb_id = json.loads(raw_nb)["notebook"]["id"]
+
+        # 1. Start service
+        st_s, _, raw_s = self._req(
+            f"/api/notebooks/{nb_id}/start",
+            method="POST",
+            headers=auth,
+            body={"spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}, "keep_alive_seconds": -1},
+        )
+        self.assertEqual(st_s, 200, raw_s.decode())
+
+        # 2. Initial Run Test creates 1 album job with ref_base.txt artifact
+        self.fake_executor.return_artifacts = [
+            {"name": "ref_base.txt", "mime": "text/plain", "kind": "text", "base64": base64.b64encode(b"baseline-bytes").decode()}
+        ]
+        st_r, _, raw_r = self._req(
+            f"/api/notebooks/{nb_id}/run",
+            method="POST",
+            headers=auth,
+            body={"values": {}, "wait": True},
+        )
+        self.assertEqual(st_r, 200, raw_r.decode())
+        job0 = json.loads(raw_r)
+        job_id = job0.get("job_id") or job0["id"]
+        self.assertEqual([a["name"] for a in job0["artifacts"]], ["ref_base.txt"])
+
+        # 3. Interact (mutate_job=True) with extra undeclared values + artifact_refs appends in place
+        self.fake_executor.return_artifacts = [
+            {"name": "img_1.txt", "mime": "text/plain", "kind": "text", "base64": base64.b64encode(b"img-1-bytes").decode()}
+        ]
+        st_i1, _, raw_i1 = self._req(
+            f"/api/jobs/{job_id}/interact",
+            method="POST",
+            headers=auth,
+            body={
+                "values": {"action": "generate", "prompt": "swimsuit"},
+                "artifact_refs": ["ref_base.txt"],
+                "mutate_job": True,
+            },
+        )
+        self.assertEqual(st_i1, 200, raw_i1.decode())
+        resp1 = json.loads(raw_i1)
+        self.assertTrue(resp1["mutated"])
+        self.assertEqual(resp1["job"]["id"], job_id)
+        self.assertEqual([a["name"] for a in resp1["job"]["result"]["artifacts"]], ["ref_base.txt", "img_1.txt"])
+        infer_calls = [p[2] for p in self.fake_executor.phases if p[0] == "infer"]
+        last_infer = infer_calls[-1]
+        self.assertEqual(last_infer["_job_id"], job_id)
+        self.assertEqual(last_infer["parameters"]["action"], "generate")
+        self.assertEqual(last_infer["parameters"]["prompt"], "swimsuit")
+        self.assertEqual([f["name"] for f in last_infer["files"]], ["ref_base.txt"])
+
+        # Appended artifact is served directly under the original target job's artifact URL
+        st_art, _, raw_art = self._req(f"/api/jobs/{job_id}/artifacts/img_1.txt", headers=auth)
+        self.assertEqual(st_art, 200)
+        self.assertEqual(raw_art, b"img-1-bytes")
+
+        # 4. Interact (mutate_job=False) runs lightweight LLM assist without mutating job artifacts/result
+        self.fake_executor.return_artifacts = []
+        st_i2, _, raw_i2 = self._req(
+            f"/api/jobs/{job_id}/interact",
+            method="POST",
+            headers=auth,
+            body={
+                "values": {"action": "polish", "prompt": "beach"},
+                "mutate_job": False,
+            },
+        )
+        self.assertEqual(st_i2, 200, raw_i2.decode())
+        resp2 = json.loads(raw_i2)
+        self.assertFalse(resp2["mutated"])
+        self.assertIn("step_result", resp2)
+        self.assertEqual([a["name"] for a in resp2["job"]["result"]["artifacts"]], ["ref_base.txt", "img_1.txt"])
+        assist_infer = [p[2] for p in self.fake_executor.phases if p[0] == "infer"][-1]
+        self.assertEqual(assist_infer["parameters"]["action"], "polish")
+        self.assertEqual(assist_infer["parameters"]["prompt"], "beach")
+
+        # 5. Run History still has ONLY 1 non-load_only job for this notebook
+        st_list, _, raw_list = self._req(f"/api/jobs?notebook_id={nb_id}", headers=auth)
+        self.assertEqual(st_list, 200)
+        non_load = [j for j in json.loads(raw_list)["jobs"] if not j.get("load_only")]
+        self.assertEqual(len(non_load), 1)
+        self.assertEqual(non_load[0]["id"], job_id)
+
 
 if __name__ == "__main__":
     unittest.main()

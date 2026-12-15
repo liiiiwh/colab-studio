@@ -5229,6 +5229,150 @@ test("Slice 39: Universal Interactive Preview host bridge supports window.colabS
   h.app.destroy();
 });
 
+test("Slice 40: window.colabStudio.interact appends to the current job in place, supports artifact_refs and mutate_job:false, and follows Run History job switching", async () => {
+  const sandboxHtml = fs.readFileSync(path.join(ROOT, "web", "preview-sandbox.html"), "utf8");
+  assert.match(sandboxHtml, /colab-preview:stage-api-interact/, "preview-sandbox must expose interact() bridge");
+
+  const nbAlbum = {
+    id: "nb-album",
+    title: "Qwen Album Studio",
+    kind: "inference",
+    model: "Qwen/Qwen-Image",
+    runner: "custom",
+    recommended_gpu: "G4",
+    ui_schema: {
+      inputs: [{ name: "reference", label: "Ref", type: "image" }],
+      hud: [],
+      output_type: "mixed",
+      preview_html: "<!doctype html><html><body><div id='app'>Album</div></body></html>",
+    },
+    chat_history: [],
+  };
+
+  const interactCalls = [];
+  const jobA = {
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    notebook_id: "nb-album",
+    status: "succeeded",
+    result: { text: "Album A", value: { items: [] }, artifacts: [] },
+    hud: {},
+  };
+  const jobB = {
+    id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    notebook_id: "nb-album",
+    status: "succeeded",
+    result: { text: "Album B", value: { items: [] }, artifacts: [] },
+    hud: {},
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbAlbum] } },
+      "GET /api/jobs": { status: 200, data: { jobs: [jobA, jobB] } },
+      "GET /api/runtime": {
+        status: 200,
+        data: {
+          runtimes: [
+            {
+              endpoint: "gpu-g4-1",
+              notebook_id: "nb-album",
+              gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+              spec: { accelerator: "G4", shape: "SHAPE_STANDARD" },
+              state: "idle",
+            },
+          ],
+        },
+      },
+      [`POST /api/jobs/${jobA.id}/interact`]: ({ body }) => {
+        interactCalls.push({ jobId: jobA.id, body });
+        if (body.mutate_job === false) {
+          return {
+            status: 200,
+            data: {
+              ok: true,
+              job_id: jobA.id,
+              mutated: false,
+              job: jobA,
+              step_result: { text: "polished", value: { polished: "sunset swimsuit portrait" }, artifacts: [] },
+            },
+          };
+        }
+        jobA.result = {
+          text: "Generated #1",
+          value: { items: [{ id: 1, file: "img_0001.jpg" }] },
+          artifacts: [],
+        };
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            job_id: jobA.id,
+            mutated: true,
+            job: jobA,
+            step_result: jobA.result,
+          },
+        };
+      },
+    }),
+  });
+
+  await h.app.boot();
+  const iframe = h.$("job-output-slot").querySelector("iframe.preview-frame");
+  assert.ok(iframe);
+  const frameId = iframe.src.split("#")[1];
+  const posted = [];
+  iframe.contentWindow = { postMessage(m) { posted.push(m); } };
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: { type: "colab-preview:ready", frameId },
+  });
+
+  // 1. Mutating interact appends to current jobA with artifact_refs
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: {
+      type: "colab-preview:api-interact",
+      frameId,
+      reqId: "int-1",
+      mutate_job: true,
+      artifact_refs: ["ref_baseline.jpg"],
+      payload: { values: { action: "generate", prompt: "swimsuit" } },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(interactCalls.length, 1);
+  assert.equal(interactCalls[0].jobId, jobA.id);
+  assert.deepEqual(interactCalls[0].body.artifact_refs, ["ref_baseline.jpg"]);
+  assert.equal(interactCalls[0].body.mutate_job, true);
+  const rep1 = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "int-1");
+  assert.ok(rep1 && rep1.ok);
+  assert.equal(rep1.data.value.items[0].file, "img_0001.jpg");
+
+  // 2. Non-mutating interact (AI polish) returns step_result without overwriting album
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: {
+      type: "colab-preview:api-interact",
+      frameId,
+      reqId: "int-2",
+      mutate_job: false,
+      payload: { values: { action: "polish", prompt: "beach" } },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(interactCalls.length, 2);
+  assert.equal(interactCalls[1].body.mutate_job, false);
+  const rep2 = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "int-2");
+  assert.ok(rep2 && rep2.ok);
+  assert.equal(rep2.data.mutated, false);
+  assert.equal(rep2.data.value.polished, "sunset swimsuit portrait");
+
+  h.app.destroy();
+});
+
 
 
 

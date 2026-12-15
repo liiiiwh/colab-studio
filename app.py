@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -1200,7 +1200,7 @@ class Handler(BaseHTTPRequestHandler):
                     drive_res = {"ok": True, "deleted": 0, "deleted_job_ids": []}
                 return self.send(200, {**res, "drive_cleanup": drive_res})
 
-        match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})(/cancel)?", path)
+        match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})(?:/(cancel|interact))?", path)
         if match and method == "DELETE" and not match.group(2):
             target_jid = match.group(1)
             res = s.jobs.delete(target_jid)
@@ -1209,10 +1209,97 @@ class Handler(BaseHTTPRequestHandler):
                 lambda sess: drive_mgr.delete_job_outputs(sess, [target_jid]),
             )
             return self.send(200, {**res, "drive_cleanup": drive_res})
-        if match and (method, bool(match.group(2))) in {("GET", False), ("POST", True)}:
+        if match and method == "POST" and match.group(2) == "interact":
+            target_jid = match.group(1)
+            existing_job = s.jobs.get(target_jid)
+            target_nb_id = existing_job.get("notebook_id")
+            if not target_nb_id:
+                raise Problem(400, "该任务未关联 Notebook，无法交互追加。", code="invalid_interact_target")
+            nb = store.get(target_nb_id)
+            req_body = self.optional_body(MAX_INFER_BODY)
+            studio_cfg = drive_mgr.get_settings()
+            merged_req = dict(req_body)
+            mutate_job = bool(merged_req.pop("mutate_job", True))
+            artifact_refs = merged_req.pop("artifact_refs", None)
+            rt_status = s.jobs.runtime_status(live=False)
+            rt_list = rt_status.get("runtimes")
+            if not isinstance(rt_list, list):
+                rt_list = [rt_status["warm"]] if rt_status.get("warm") else []
+            warm_rt = next((r for r in rt_list if isinstance(r, dict) and r.get("notebook_id") == target_nb_id), None)
+            if warm_rt is None and nb.get("model"):
+                warm_rt = next(
+                    (
+                        r for r in rt_list
+                        if isinstance(r, dict)
+                        and not r.get("notebook_id")
+                        and r.get("model")
+                        and str(r.get("model")).lower() == str(nb.get("model")).lower()
+                    ),
+                    None,
+                )
+            warm_matches = warm_rt is not None
+            if not merged_req.get("auto_gpu") and not merged_req.get("candidate_specs") and ("spec" not in merged_req or merged_req["spec"] is None):
+                if warm_matches and isinstance(warm_rt.get("spec"), dict):
+                    merged_req["spec"] = dict(warm_rt["spec"])
+                elif nb.get("recommended_gpu"):
+                    if str(nb["recommended_gpu"]).upper() == "AUTO":
+                        merged_req["auto_gpu"] = True
+                    else:
+                        rec_acc = nb["recommended_gpu"]
+                        rec_shape = (
+                            "SHAPE_STANDARD"
+                            if str(rec_acc).upper() in ("L4", "H100", "G4")
+                            else (nb.get("recommended_shape") or studio_cfg["default_shape"])
+                        )
+                        merged_req["spec"] = {
+                            "variant": "VARIANT_GPU",
+                            "accelerator": rec_acc,
+                            "shape": rec_shape,
+                        }
+                else:
+                    def_acc = studio_cfg["default_gpu"]
+                    def_shape = (
+                        "SHAPE_STANDARD"
+                        if str(def_acc).upper() in ("L4", "H100", "G4")
+                        else studio_cfg["default_shape"]
+                    )
+                    merged_req["spec"] = {
+                        "variant": "VARIANT_GPU",
+                        "accelerator": def_acc,
+                        "shape": def_shape,
+                    }
+            if "keep_alive_seconds" not in merged_req or merged_req["keep_alive_seconds"] is None:
+                merged_req["keep_alive_seconds"] = (
+                    warm_rt["keep_alive_seconds"]
+                    if warm_matches and warm_rt.get("keep_alive_seconds") is not None
+                    else studio_cfg["keep_alive_seconds"]
+                )
+            if "use_drive_cache" not in merged_req or merged_req["use_drive_cache"] is None:
+                merged_req["use_drive_cache"] = (
+                    bool(warm_rt.get("drive_mounted", False)) if warm_matches else studio_cfg["use_drive_cache"]
+                )
+            if "save_outputs_to_drive" not in merged_req or merged_req["save_outputs_to_drive"] is None:
+                merged_req["save_outputs_to_drive"] = studio_cfg.get("save_outputs_to_drive", True)
+            if "drive_cache_dir" not in merged_req or not merged_req["drive_cache_dir"]:
+                merged_req["drive_cache_dir"] = (
+                    warm_rt["drive_cache_dir"]
+                    if warm_matches and warm_rt.get("drive_cache_dir")
+                    else studio_cfg["drive_cache_dir"]
+                )
+            job_payload = store.build_run_payload(nb, merged_req)
+            src = "api" if primary else "panel"
+            res = s.jobs.interact(
+                target_jid,
+                job_payload,
+                source=src,
+                mutate_job=mutate_job,
+                artifact_refs=artifact_refs,
+            )
+            return self.send(200, res)
+        if match and (method, match.group(2)) in {("GET", None), ("POST", "cancel")}:
             if method == "GET" and not primary:
                 s.jobs.mark_ui_active()
-            row = s.jobs.get(match.group(1), cancel=bool(match.group(2)))
+            row = s.jobs.get(match.group(1), cancel=(match.group(2) == "cancel"))
             return self.send(202 if row["status"] == "cancelling" else 200, row)
 
         if path == "/api/infer" and method == "POST":

@@ -35,7 +35,7 @@
   const MAX_PI_SINGLE_BYTES = 10 * 1024 * 1024;
   const MAX_PI_TOTAL_BYTES = 16 * 1024 * 1024;
   const PREVIEW_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
-  const PREVIEW_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+  const PREVIEW_MAX_TOTAL_BYTES = 96 * 1024 * 1024;
   const PREVIEW_TEXT_MAX_BYTES = 512 * 1024;
   const FILE_FIELD_TYPES = new Set(["image", "video", "audio", "file"]);
   const CODE_PREVIEW_EXT_RE = /\.(py|json|txt|log|md|csv|ya?ml|xml|js|mjs|ts|css|sh|toml|ini|cfg|sql)$/i;
@@ -1197,7 +1197,11 @@
       : Array.isArray(job.result?.artifacts)
         ? job.result.artifacts
         : [];
-    if (MEDIA_OUTPUT_TYPES.has(outType) && arts.length === 0) {
+    const resultVal = job.result && typeof job.result.value === "object" ? job.result.value : null;
+    const isInteractiveSessionInit = Boolean(
+      resultVal && (resultVal.session_ready === true || resultVal.interactive === true || resultVal.quiet === true)
+    );
+    if (MEDIA_OUTPUT_TYPES.has(outType) && arts.length === 0 && !isInteractiveSessionInit) {
       reasons.push(
         L(
           `expected ${outType} artifact, but 0 files were produced`,
@@ -1388,6 +1392,7 @@
     let renderedNbListKey = "";
     let previewSeq = 0;
     const previewFrames = new Map();
+    const previewArtifactCache = new Map();
 
     const PREVIEW_DISALLOWED_RUN_KEYS = new Set([
       "notebook_id",
@@ -1411,6 +1416,8 @@
       "load_code",
       "run_code",
       "load_parameters",
+      "mutate_job",
+      "artifact_refs",
     ]);
 
     function sanitizePreviewRunPayload(rawPayload) {
@@ -1619,6 +1626,167 @@
         return;
       }
 
+      if (msg.type === "colab-preview:api-interact") {
+        let payload;
+        try {
+          payload = sanitizePreviewRunPayload(msg.payload);
+        } catch (err) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 400,
+            code: "invalid_payload",
+            error: formatError(err),
+          });
+          return;
+        }
+        const mutateJob = msg.mutate_job !== false;
+        const rawRefs = Array.isArray(msg.artifact_refs) ? msg.artifact_refs : null;
+        const cleanRefs = rawRefs
+          ? rawRefs
+              .map((r) => String(r || "").trim())
+              .filter((r) => r && /^[A-Za-z0-9._-]{1,128}$/.test(r))
+              .slice(0, 8)
+          : null;
+
+        const requestedJobId = String(msg.jobId || "").trim();
+        let targetJobId = requestedJobId || entry.jobId || "";
+        let targetJobObj = targetJobId ? jobsList.find((j) => j.id === targetJobId) || null : null;
+        if (targetJobObj && targetJobObj.notebook_id && targetJobObj.notebook_id !== nbId) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 403,
+            code: "preview_scope_denied",
+            error: "Preview may only interact with jobs belonging to its own Notebook.",
+          });
+          return;
+        }
+        if (targetJobObj && targetJobObj.load_only) {
+          targetJobId = "";
+          targetJobObj = null;
+        }
+
+        const attachColdRuntimeControls = (bodyObj) => {
+          const matchedWarm = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
+          if (matchedWarm) return;
+          const autoMode = isAutoGpuSelected();
+          const reuseEp = getSelectedReuseEndpoint();
+          const reuseRt = reuseEp ? getSelectedReuseRuntime() : null;
+          const spec = getCurrentSpec();
+          const kaRaw = $("keep-alive")?.value ?? "";
+          bodyObj.keep_alive_seconds = kaRaw === "" ? -1 : Number(kaRaw);
+          bodyObj.use_drive_cache = Boolean($("use-drive-cache")?.checked);
+          bodyObj.save_outputs_to_drive = $("setting-save-outputs-to-drive")
+            ? $("setting-save-outputs-to-drive").checked
+            : true;
+          bodyObj.drive_cache_dir = ($("drive-cache-dir")?.value || "").trim() || DEFAULT_DRIVE_CACHE_DIR;
+          if (reuseEp) {
+            bodyObj.reuse_endpoint = reuseEp;
+            if (reuseRt?.spec) bodyObj.spec = reuseRt.spec;
+          } else if (autoMode) {
+            bodyObj.auto_gpu = true;
+            if (currentCandidateSpecs.length > 0) {
+              bodyObj.candidate_specs = currentCandidateSpecs;
+            }
+          } else if (spec) {
+            bodyObj.spec = spec;
+          }
+        };
+
+        try {
+          if (!targetJobId) {
+            // No interactive session job exists yet for this Notebook: bootstrap the first job automatically.
+            attachColdRuntimeControls(payload);
+            const firstJob = await api(`notebooks/${encodeURIComponent(nbId)}/run`, "POST", payload);
+            if (!firstJob?.notebook_id) firstJob.notebook_id = nbId;
+            if (firstJob?.id) userInitiatedRunJobIds.add(firstJob.id);
+            upsertJob(firstJob);
+            entry.jobId = firstJob.id;
+            if (activeNotebook?.id === nbId) {
+              selectedJobId = firstJob.id;
+              renderJobArea();
+            }
+            renderNotebookList();
+            const isRunning = ["queued", "running", "cancelling"].includes(firstJob.status);
+            if (isRunning) scheduleJobPoll(firstJob.id);
+            const finalJob = isRunning ? await waitForPreviewJobResult(firstJob.id) : firstJob;
+            const finalArts =
+              (finalJob?.result && Array.isArray(finalJob.result.artifacts) ? finalJob.result.artifacts : null) ||
+              finalJob?.artifacts ||
+              [];
+            const hydrated = await hydratePreviewPayload(finalJob, finalArts);
+            if (finalJob.status === "succeeded") {
+              sendPreviewApiResult(targetWin, frameId, reqId, { ok: true, status: 200, data: hydrated });
+            } else {
+              sendPreviewApiResult(targetWin, frameId, reqId, {
+                ok: false,
+                status: 500,
+                code: finalJob.error_code || "job_failed",
+                error: finalJob.error || `Job ${finalJob.status}`,
+                data: hydrated,
+              });
+            }
+            await refreshRuntime(false);
+            return;
+          }
+
+          delete payload.async;
+          payload.mutate_job = mutateJob;
+          if (cleanRefs && cleanRefs.length > 0) {
+            payload.artifact_refs = cleanRefs;
+          }
+          attachColdRuntimeControls(payload);
+          const res = await api(`jobs/${encodeURIComponent(targetJobId)}/interact`, "POST", payload);
+          const updatedJob = res?.job || null;
+          if (updatedJob) {
+            if (!updatedJob.notebook_id) updatedJob.notebook_id = nbId;
+            upsertJob(updatedJob);
+            entry.jobId = updatedJob.id;
+            if (activeNotebook?.id === nbId) {
+              renderJobArea();
+            }
+          }
+          if (!mutateJob) {
+            const step = res?.step_result || {};
+            sendPreviewApiResult(targetWin, frameId, reqId, {
+              ok: true,
+              status: 200,
+              data: {
+                job_id: targetJobId,
+                notebook_id: nbId,
+                status: "succeeded",
+                mutated: false,
+                text: typeof step.text === "string" ? step.text : "",
+                value: step.value !== undefined ? step.value : null,
+                hud: updatedJob?.hud || {},
+                artifacts: [],
+              },
+            });
+          } else {
+            const mergedArts =
+              (updatedJob?.result && Array.isArray(updatedJob.result.artifacts) ? updatedJob.result.artifacts : null) ||
+              updatedJob?.artifacts ||
+              [];
+            const hydrated = await hydratePreviewPayload(updatedJob, mergedArts);
+            hydrated.mutated = true;
+            hydrated.step_result = res?.step_result || null;
+            sendPreviewApiResult(targetWin, frameId, reqId, {
+              ok: true,
+              status: 200,
+              data: hydrated,
+            });
+          }
+          await refreshRuntime(false);
+        } catch (err) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: err?.status || 500,
+            code: err?.code || null,
+            error: formatError(err),
+          });
+        }
+        return;
+      }
+
       if (msg.type === "colab-preview:api-run") {
         const requestedNbId = String(msg.requestedNotebookId || "").trim();
         if (requestedNbId && requestedNbId !== nbId) {
@@ -1752,6 +1920,7 @@
         }
       } else if (
         msg.type === "colab-preview:api-run" ||
+        msg.type === "colab-preview:api-interact" ||
         msg.type === "colab-preview:api-cancel" ||
         msg.type === "colab-preview:api-job" ||
         msg.type === "colab-preview:api-status"
@@ -4165,7 +4334,18 @@
         };
         if (size <= PREVIEW_MAX_ARTIFACT_BYTES && totalBytes + size <= PREVIEW_MAX_TOTAL_BYTES) {
           try {
-            const buf = await fetchArtifactBytes(art.url);
+            const cacheKey = `${art.url}:${size}`;
+            let buf = previewArtifactCache.get(cacheKey);
+            if (!buf) {
+              buf = await fetchArtifactBytes(art.url);
+              if (buf && buf.byteLength <= PREVIEW_MAX_ARTIFACT_BYTES) {
+                if (previewArtifactCache.size >= 64) {
+                  const oldestKey = previewArtifactCache.keys().next().value;
+                  previewArtifactCache.delete(oldestKey);
+                }
+                previewArtifactCache.set(cacheKey, buf);
+              }
+            }
             totalBytes += buf.byteLength;
             item.bytes = buf;
             if (decoder && buf.byteLength <= PREVIEW_TEXT_MAX_BYTES && (isTextPreviewArtifact(art) || isHtmlArtifact(art))) {
@@ -4209,6 +4389,7 @@
 
     function pushPreviewUpdate(frameId, entry, job, artifacts) {
       if (!entry || !previewFrames.has(frameId)) return;
+      entry.jobId = job && !job.load_only ? job.id || "" : "";
       const updateSeq = (entry.updateSeq || 0) + 1;
       entry.updateSeq = updateSeq;
       (async () => {
@@ -4283,6 +4464,7 @@
         defaultHeight,
         isStandalone: false,
         notebookId: boundNbId,
+        jobId: job && !job.load_only ? job.id || "" : "",
         isCustomNotebookPreview: Boolean(isCustomNotebookPreview),
         updateSeq: 0,
       };
@@ -4307,6 +4489,7 @@
           defaultHeight,
           isStandalone: true,
           notebookId: boundNbId,
+          jobId: entry.jobId || "",
           isCustomNotebookPreview: Boolean(isCustomNotebookPreview),
           updateSeq: 0,
         };

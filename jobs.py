@@ -408,6 +408,7 @@ class Jobs:
         self.waiting = deque()
         self.active_ids = {}  # job_id -> lane
         self._active_threads = {}  # job_id -> Thread
+        self._active_interact_by_job = {}  # target_job_id -> step_id
         self._allocating_count = 0
         self.events = {}
         self.done_events = {}
@@ -639,6 +640,8 @@ class Jobs:
         os.replace(tmp, self.runtime_state_path)
 
     def save(self, row):
+        if row.get("_ephemeral"):
+            return
         target = self.folder / ("job-" + row["id"] + ".json")
         temp = target.with_suffix(".tmp")
         temp.write_text(json.dumps(row, ensure_ascii=False))
@@ -659,26 +662,43 @@ class Jobs:
             if len(logs) > MAX_LOGS:
                 del logs[:-MAX_LOGS]
             self.save(row)
+            target_jid = row.get("_target_job_id")
+            if target_jid and row.get("_mutate_job", True):
+                target_row = self.rows.get(target_jid)
+                if target_row is not None:
+                    t_logs = target_row.setdefault("logs", [])
+                    t_logs.append(cleaned[:1000])
+                    if len(t_logs) > MAX_LOGS:
+                        del t_logs[:-MAX_LOGS]
+                    self.save(target_row)
 
     def update_hud(self, row, metrics):
         if not isinstance(metrics, dict) or not metrics:
             return
         with self.changed:
-            hud = row.setdefault("hud", {})
-            for key, val in metrics.items():
-                k = str(key).strip()[:64]
-                if not k or k.startswith("_"):
-                    continue
-                if isinstance(val, str):
-                    hud[k] = redact_secrets(val)[:300]
-                elif isinstance(val, (int, float, bool)) or val is None:
-                    hud[k] = val
-                else:
-                    hud[k] = redact_secrets(json.dumps(val, ensure_ascii=False, default=str))[:300]
-                if len(hud) >= 40:
-                    break
-            hud["_updated_at"] = utc()
-            self.save(row)
+            targets = [row]
+            target_jid = row.get("_target_job_id")
+            if target_jid:
+                target_row = self.rows.get(target_jid)
+                if target_row is not None:
+                    targets.append(target_row)
+            now_iso = utc()
+            for cur in targets:
+                hud = cur.setdefault("hud", {})
+                for key, val in metrics.items():
+                    k = str(key).strip()[:64]
+                    if not k or k.startswith("_"):
+                        continue
+                    if isinstance(val, str):
+                        hud[k] = redact_secrets(val)[:300]
+                    elif isinstance(val, (int, float, bool)) or val is None:
+                        hud[k] = val
+                    else:
+                        hud[k] = redact_secrets(json.dumps(val, ensure_ascii=False, default=str))[:300]
+                    if len(hud) >= 40:
+                        break
+                hud["_updated_at"] = now_iso
+                self.save(cur)
 
     def _format_runtime_view(self, w):
         if not w:
@@ -714,9 +734,10 @@ class Jobs:
         return self._format_runtime_view(next(iter(self.warm_runtimes.values()), None))
 
     def snapshot(self, row):
-        view = copy.deepcopy(row)
+        view = {k: copy.deepcopy(v) for k, v in row.items() if not str(k).startswith("_")}
         view.pop("owner", None)
         view["queue_position"] = next((i for i, item in enumerate(self.waiting, 1) if item[0] is row), None)
+        view["interacting"] = row.get("id") in self._active_interact_by_job
         return view
 
     def list(self):
@@ -753,7 +774,7 @@ class Jobs:
         jid = row.get("id")
         if row.get("status") not in TERMINAL:
             return False
-        if jid in self.active_ids or jid == self.active:
+        if jid in self.active_ids or jid == self.active or jid in self._active_interact_by_job:
             return False
         if row.get("resource_state") == "cleanup_pending":
             return False
@@ -982,32 +1003,239 @@ class Jobs:
             self.changed.notify_all()
             return self.snapshot(row)
 
+    @staticmethod
+    def _merge_artifacts(existing, incoming):
+        merged = [dict(a) for a in (existing or []) if isinstance(a, dict)]
+        index_by_name = {a.get("name"): i for i, a in enumerate(merged) if a.get("name")}
+        for item in incoming or []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if name and name in index_by_name:
+                merged[index_by_name[name]] = dict(item)
+            else:
+                if name:
+                    index_by_name[name] = len(merged)
+                merged.append(dict(item))
+        return merged
+
+    def interact(
+        self,
+        target_job_id: str,
+        body: dict,
+        *,
+        source: str = "panel",
+        mutate_job: bool = True,
+        artifact_refs: list[str] | None = None,
+        timeout: float = 900.0,
+    ) -> dict:
+        if not re.fullmatch(r"[0-9a-f]{32}", str(target_job_id)):
+            raise Problem(400, "无效的任务 ID。")
+        with self.changed:
+            target_row = self.rows.get(target_job_id)
+            if target_row is None:
+                raise Problem(404, "未找到任务。")
+            if target_row.get("load_only"):
+                raise Problem(400, "服务启动记录不支持交互追加，请先执行一次测试创建任务会话。", code="invalid_interact_target")
+            target_nb_id = target_row.get("notebook_id")
+
+        req_body = copy.deepcopy(body) if isinstance(body, dict) else {}
+        if artifact_refs is not None:
+            if not isinstance(artifact_refs, list):
+                raise Problem(400, "artifact_refs 须为文件名数组。")
+            staged_refs = []
+            for raw_name in artifact_refs[:8]:
+                fname = str(raw_name or "").strip()
+                if not fname:
+                    continue
+                art_path, mime = self.artifact_path(target_job_id, fname)
+                raw_bytes = art_path.read_bytes()
+                staged_refs.append({
+                    "name": fname,
+                    "mime": mime,
+                    "base64": base64.b64encode(raw_bytes).decode("ascii"),
+                })
+            if staged_refs:
+                existing_files = list(req_body.get("files") or [])
+                req_body["files"] = staged_refs + existing_files
+
+        parsed = parse_input(req_body, require_confirm_cu=False)
+        has_custom = bool(parsed["custom_load_code"].strip() or parsed["custom_infer_code"].strip())
+        try:
+            selection = self.hub.resolve_model_target(parsed["model"], runner=parsed["runner"], revision=parsed.get("revision"))
+            self.hub.validate_selection(selection, parsed)
+        except hub.HubError as exc:
+            if (parsed["runner"] == "custom" or has_custom) and exc.status == 503:
+                clean_repo = str(parsed["model"]).strip()
+                selection = {
+                    "repo": clean_repo,
+                    "revision": parsed.get("revision"),
+                    "kind": "custom",
+                    "architecture": "",
+                    "restricted": False,
+                    "suggested_runner": "custom",
+                    "source": "custom_offline_fallback",
+                    "pt_files": [],
+                }
+            else:
+                raise
+        try:
+            effective_runner = runners.resolve_runner(parsed["runner"], selection, has_custom_code=has_custom)
+        except ValueError as exc:
+            raise Problem(400, str(exc)) from None
+        if effective_runner == "custom" and not parsed["custom_infer_code"].strip():
+            raise Problem(400, "使用 custom 引擎时须提供 custom_infer_code。")
+
+        session = self.backend.credentials()
+        try:
+            info = self.backend.account(session)
+            approved(info, parsed["spec"], parsed.get("confirmed_positive_balance"))
+        finally:
+            session.close()
+
+        step_id = "interact-" + uuid4().hex[:16]
+        done_ev = Event()
+        with self.changed:
+            if self.rows.get(target_job_id) is None:
+                raise Problem(404, "未找到任务。")
+            if len(self.waiting) >= 32:
+                raise Problem(429, "队列已满（最多等待 32 个任务）。")
+            if any(r["resource_state"] == "cleanup_pending" for r in self.rows.values()) or self.orphaned_endpoints:
+                raise Problem(409, "上一台运行时释放待核实，请先完成清理后再提交新任务。", code="cleanup_pending")
+
+            step_row = {
+                "source": source,
+                "id": step_id,
+                "_ephemeral": True,
+                "_target_job_id": target_job_id,
+                "_mutate_job": bool(mutate_job),
+                "model": parsed["model"],
+                "model_label": selection["repo"],
+                "runner": effective_runner,
+                "mock": False,
+                "selection": selection,
+                "backend": "colab",
+                "prompt": _prompt_preview(parsed),
+                "parameters": parsed["parameters"],
+                "load_parameters": parsed["load_parameters"],
+                "spec": parsed["spec"],
+                "candidate_specs": parsed.get("candidate_specs") or [],
+                "keep_alive_seconds": parsed["keep_alive_seconds"],
+                "use_drive_cache": parsed["use_drive_cache"],
+                "save_outputs_to_drive": parsed["save_outputs_to_drive"] if mutate_job else False,
+                "drive_cache_dir": parsed["drive_cache_dir"],
+                "trust_remote_code": parsed["trust_remote_code"],
+                "extra_packages": parsed["extra_packages"],
+                "status": "queued",
+                "phase": None,
+                "created_at": utc(),
+                "stages": dict.fromkeys(PHASES),
+                "started_at": None,
+                "finished_at": None,
+                "queue_ms": None,
+                "total_ms": None,
+                "runtime": None,
+                "endpoint": None,
+                "resource_state": "not_acquired",
+                "gpu": None,
+                "task": None,
+                "output_tokens": None,
+                "cache_source": None,
+                "owner": info["owner"],
+                "confirm_cu": bool(parsed.get("confirm_cu", False)),
+                "balance_source": "account" if info.get("usage") else "operator",
+                "image_sha256": parsed["_image_sha256"],
+                "file_names": [f["name"] for f in parsed["files"]],
+                "notebook_id": target_nb_id or parsed.get("notebook_id"),
+                "load_only": False,
+                "reuse_endpoint": parsed.get("reuse_endpoint"),
+                "locale": self._job_locale(),
+                "drive_output_dir": None,
+                "drive_auth_url": None,
+                "hud": {},
+                "logs": [],
+                "error": None,
+                "error_code": None,
+                "error_detail": None,
+                "result": None,
+            }
+            self.events[step_id] = Event()
+            self.done_events[step_id] = done_ev
+            self._active_interact_by_job[target_job_id] = step_id
+            self.waiting.append((step_row, parsed, time.monotonic()))
+            self.changed.notify_all()
+
+        finished = done_ev.wait(max(5.0, float(timeout)))
+        with self.changed:
+            self.done_events.pop(step_id, None)
+            if self._active_interact_by_job.get(target_job_id) == step_id:
+                self._active_interact_by_job.pop(target_job_id, None)
+            target_snap = self.snapshot(self.rows[target_job_id]) if target_job_id in self.rows else None
+
+        if not finished:
+            ev = self.events.get(step_id)
+            if ev:
+                ev.set()
+            raise Problem(504, "交互请求执行超时。", code="interact_timeout")
+
+        if step_row["status"] == "cancelled":
+            raise Problem(499, "交互请求已取消。", code="cancelled")
+        if step_row["status"] != "succeeded":
+            raise Problem(
+                502,
+                step_row.get("error") or "交互执行失败。",
+                code=step_row.get("error_code") or "interact_failed",
+                detail=step_row.get("error_detail"),
+            )
+        return {
+            "ok": True,
+            "job_id": target_job_id,
+            "status": "succeeded",
+            "mutated": bool(mutate_job),
+            "job": target_snap,
+            "step_result": step_row.get("result") or {},
+        }
+
     def get(self, job_id, cancel=False):
         with self.changed:
             row = self.rows.get(job_id)
             if row is None:
                 raise Problem(404, "未找到任务。")
-            if cancel and row["status"] not in TERMINAL:
-                ev = self.events.get(job_id)
-                if ev:
-                    ev.set()
-                if row["status"] == "queued":
-                    item = next((it for it in self.waiting if it[0] is row), None)
-                    if item is not None:
-                        self.waiting.remove(item)
-                        self.events.pop(job_id, None)
-                        self.update(
-                            row,
-                            status="cancelled",
-                            finished_at=utc(),
-                            total_ms=elapsed(item[2]),
-                            queue_ms=elapsed(item[2]),
-                        )
-                        done = self.done_events.get(job_id)
+            if cancel:
+                active_step_id = self._active_interact_by_job.get(job_id)
+                if active_step_id:
+                    step_ev = self.events.get(active_step_id)
+                    if step_ev:
+                        step_ev.set()
+                    queued_step = next((it for it in self.waiting if it[0].get("id") == active_step_id), None)
+                    if queued_step is not None:
+                        self.waiting.remove(queued_step)
+                        self.events.pop(active_step_id, None)
+                        queued_step[0]["status"] = "cancelled"
+                        done = self.done_events.get(active_step_id)
                         if done:
                             done.set()
-                else:
-                    self.update(row, status="cancelling")
+                if row["status"] not in TERMINAL:
+                    ev = self.events.get(job_id)
+                    if ev:
+                        ev.set()
+                    if row["status"] == "queued":
+                        item = next((it for it in self.waiting if it[0] is row), None)
+                        if item is not None:
+                            self.waiting.remove(item)
+                            self.events.pop(job_id, None)
+                            self.update(
+                                row,
+                                status="cancelled",
+                                finished_at=utc(),
+                                total_ms=elapsed(item[2]),
+                                queue_ms=elapsed(item[2]),
+                            )
+                            done = self.done_events.get(job_id)
+                            if done:
+                                done.set()
+                    else:
+                        self.update(row, status="cancelling")
             return self.snapshot(row)
 
     def phase(self, row, name, fn):
@@ -1696,7 +1924,8 @@ class Jobs:
                 for k in ("prompt", "inputs", "messages", "parameters", "load_parameters", "image_base64", "files")
                 if k in body and body[k] is not None
             }
-            infer_payload["_job_id"] = row["id"]
+            artifact_owner_id = row.get("_target_job_id") or row["id"]
+            infer_payload["_job_id"] = artifact_owner_id
             infer_payload["_save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive", False))
 
             load_fp = self._load_fingerprint(row, body)
@@ -1872,7 +2101,12 @@ class Jobs:
                 elif phase_name == "infer":
                     self.update(row, output_tokens=val.get("tokens"))
                 else:
-                    saved_artifacts = self._save_artifacts(row["id"], val.get("artifacts") or [])
+                    target_jid = row.get("_target_job_id")
+                    mutate_target = bool(row.get("_mutate_job", True))
+                    if target_jid and not mutate_target:
+                        saved_artifacts = []
+                    else:
+                        saved_artifacts = self._save_artifacts(artifact_owner_id, val.get("artifacts") or [])
                     drive_output_dir = val.get("drive_output_dir")
                     output = {
                         "kind": row.get("task") or row["selection"].get("kind") or row["runner"],
@@ -1884,6 +2118,26 @@ class Jobs:
                         "artifacts": saved_artifacts,
                         "drive_output_dir": drive_output_dir,
                     }
+                    if target_jid and mutate_target:
+                        with self.changed:
+                            target_row = self.rows.get(target_jid)
+                            if target_row is not None:
+                                prev_res = target_row.get("result") if isinstance(target_row.get("result"), dict) else {}
+                                merged_arts = self._merge_artifacts(prev_res.get("artifacts") or [], saved_artifacts)
+                                target_row["result"] = {
+                                    "kind": prev_res.get("kind") or output["kind"],
+                                    "runner": prev_res.get("runner") or output["runner"],
+                                    "mock": False,
+                                    "text": output["text"] if output["text"] else prev_res.get("text", ""),
+                                    "value": output["value"],
+                                    "revision": output["revision"] or prev_res.get("revision"),
+                                    "artifacts": merged_arts,
+                                    "drive_output_dir": drive_output_dir or prev_res.get("drive_output_dir"),
+                                }
+                                if drive_output_dir:
+                                    target_row["drive_output_dir"] = drive_output_dir
+                                target_row["updated_at"] = utc()
+                                self.save(target_row)
                     if drive_output_dir:
                         self.update(row, drive_output_dir=drive_output_dir)
                     if row.get("output_tokens") is None and val.get("tokens") is not None:
@@ -2071,6 +2325,9 @@ class Jobs:
                     total_ms=elapsed(start),
                 )
                 self.events.pop(row["id"], None)
+                target_jid = row.get("_target_job_id")
+                if target_jid and self._active_interact_by_job.get(target_jid) == row["id"]:
+                    self._active_interact_by_job.pop(target_jid, None)
                 done = self.done_events.get(row["id"])
                 if done:
                     done.set()

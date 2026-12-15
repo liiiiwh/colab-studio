@@ -1446,6 +1446,14 @@ class NotebookStore:
                 elif isinstance(coerced, dict):
                     files.append(coerced)
 
+        if values is not None:
+            declared_names = {field["name"] for field in schema_inputs}
+            for k, v in values.items():
+                if k in declared_names or k in _RUN_RESERVED_KEYS:
+                    continue
+                if isinstance(k, str) and k.strip() and v is not None:
+                    parameters[k] = v
+
         if "parameters" in req and req["parameters"] is not None:
             parameters.update(_validate_param_dict(req["parameters"], "parameters"))
         if "load_parameters" in req and req["load_parameters"] is not None:
@@ -1454,6 +1462,8 @@ class NotebookStore:
         prompt_val: str | None = "\n".join(prompt_parts) if prompt_parts else None
         if prompt_val is None and "prompt" in req and req["prompt"] is not None:
             prompt_val = str(req["prompt"])
+        elif prompt_val is None and values is not None and isinstance(values.get("prompt"), str):
+            prompt_val = str(values["prompt"])
 
         raw_spec = req.get("spec")
         raw_candidates = req.get("candidate_specs")

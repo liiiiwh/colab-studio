@@ -1685,6 +1685,96 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertIn("/tun/m/gpu-g4-test/keep-alive/", seen_req[0][0])
         self.assertEqual(seen_req[0][2]["X-Colab-Tunnel"], "Google")
 
+    def test_interact_appends_artifacts_in_place_stages_artifact_refs_and_supports_non_mutating_assist(self):
+        seen_payloads = []
+        orig_run_phase = self.executor.run_phase
+
+        def custom_run_phase(conn, **kwargs):
+            phase = kwargs["phase"]
+            payload = kwargs.get("payload") or {}
+            if phase == "infer":
+                seen_payloads.append(payload)
+                return kwargs.get("kernel_id") or "k-1", {"tokens": 0}
+            if phase == "return":
+                params = payload.get("parameters") or {}
+                action = params.get("action") or "init"
+                if action == "init":
+                    return kwargs.get("kernel_id") or "k-1", {
+                        "text": "Album initialized",
+                        "value": {"album_id": payload.get("_job_id"), "items": []},
+                        "artifacts": [{"name": "ref_baseline.png", "mime": "image/png", "bytes": b"BASE_PNG"}],
+                    }
+                if action == "generate":
+                    return kwargs.get("kernel_id") or "k-1", {
+                        "text": "Generated #1",
+                        "value": {"album_id": payload.get("_job_id"), "items": [{"id": 1, "file": "img_0001.png"}]},
+                        "artifacts": [{"name": "img_0001.png", "mime": "image/png", "bytes": b"GEN_PNG_1"}],
+                    }
+                if action == "polish":
+                    return kwargs.get("kernel_id") or "k-1", {
+                        "text": "polished prompt",
+                        "value": {"action": "polish", "polished": "cinematic sunlit portrait"},
+                        "artifacts": [],
+                    }
+            return orig_run_phase(conn, **kwargs)
+
+        self.executor.run_phase = custom_run_phase
+
+        # 1. Initial Run Test creates 1 Run History entry with ref_baseline.png
+        j0 = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-album",
+                    model="org/qwen",
+                    keep_alive_seconds=-1,
+                    parameters={"action": "init"},
+                )
+            )
+        )
+        self.assertEqual(j0["status"], "succeeded")
+        self.assertEqual(len(self.queue.list()["jobs"]), 1)
+        self.assertEqual([a["name"] for a in j0["result"]["artifacts"]], ["ref_baseline.png"])
+
+        # 2. Interact (mutate_job=True) with artifact_refs stages ref_baseline.png and appends img_0001.png to the SAME job
+        res_gen = self.queue.interact(
+            j0["id"],
+            self._body(
+                notebook_id="nb-album",
+                model="org/qwen",
+                keep_alive_seconds=-1,
+                parameters={"action": "generate", "prompt": "swimsuit"},
+            ),
+            mutate_job=True,
+            artifact_refs=["ref_baseline.png"],
+        )
+        self.assertTrue(res_gen["ok"])
+        self.assertEqual(res_gen["job_id"], j0["id"])
+        self.assertEqual(len(self.queue.list()["jobs"]), 1, "interact must NOT create a new Run History entry")
+        merged_names = [a["name"] for a in res_gen["job"]["result"]["artifacts"]]
+        self.assertEqual(merged_names, ["ref_baseline.png", "img_0001.png"])
+        self.assertEqual(seen_payloads[-1]["_job_id"], j0["id"])
+        self.assertEqual(seen_payloads[-1]["files"][0]["name"], "ref_baseline.png")
+        self.assertEqual(base64.b64decode(seen_payloads[-1]["files"][0]["base64"]), b"BASE_PNG")
+
+        # 3. Interact (mutate_job=False) returns LLM polish result without overwriting album value/artifacts
+        res_polish = self.queue.interact(
+            j0["id"],
+            self._body(
+                notebook_id="nb-album",
+                model="org/qwen",
+                keep_alive_seconds=-1,
+                parameters={"action": "polish", "prompt": "beach"},
+            ),
+            mutate_job=False,
+        )
+        self.assertTrue(res_polish["ok"])
+        self.assertFalse(res_polish["mutated"])
+        self.assertEqual(res_polish["step_result"]["value"]["polished"], "cinematic sunlit portrait")
+        latest_job = self.queue.get(j0["id"])
+        self.assertEqual(len(self.queue.list()["jobs"]), 1)
+        self.assertEqual(latest_job["result"]["value"]["items"][0]["file"], "img_0001.png")
+        self.assertEqual([a["name"] for a in latest_job["result"]["artifacts"]], ["ref_baseline.png", "img_0001.png"])
+
 
 if __name__ == "__main__":
     unittest.main()

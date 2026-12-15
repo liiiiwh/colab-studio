@@ -113,6 +113,13 @@
           "      var wait = opts.wait !== false;",
           "      return callHost('colab-preview:stage-api-run', { payload: payload || {}, wait: wait });",
           "    },",
+          "    interact: function(payload, options){",
+          "      var opts = options && typeof options === 'object' ? options : {};",
+          "      var mutateJob = opts.mutate_job !== undefined ? Boolean(opts.mutate_job) : (payload && payload.mutate_job !== undefined ? Boolean(payload.mutate_job) : true);",
+          "      var artifactRefs = Array.isArray(opts.artifact_refs) ? opts.artifact_refs : (payload && Array.isArray(payload.artifact_refs) ? payload.artifact_refs : null);",
+          "      var targetJobId = opts.job_id || (window.COLAB_STUDIO && window.COLAB_STUDIO.job_id) || '';",
+          "      return callHost('colab-preview:stage-api-interact', { payload: payload || {}, mutate_job: mutateJob, artifact_refs: artifactRefs, jobId: targetJobId });",
+          "    },",
           "    cancel: function(jobId){",
           "      return callHost('colab-preview:stage-api-cancel', { jobId: jobId || '' });",
           "    },",
@@ -142,6 +149,8 @@
           "      }",
           "      var mRun = pathOnly.match(/^\\/api\\/notebooks\\/([^\\/]+)\\/run$/);",
           "      if (mRun) return { kind: 'run', notebookId: decodeURIComponent(mRun[1]) };",
+          "      var mInteract = pathOnly.match(/^\\/api\\/jobs\\/([^\\/]+)\\/interact$/);",
+          "      if (mInteract) return { kind: 'interact', jobId: decodeURIComponent(mInteract[1]) };",
           "      var mCancel = pathOnly.match(/^\\/api\\/jobs\\/([^\\/]+)\\/cancel$/);",
           "      if (mCancel) return { kind: 'cancel', jobId: decodeURIComponent(mCancel[1]) };",
           "      var mJob = pathOnly.match(/^\\/api\\/jobs\\/([^\\/]+)$/);",
@@ -170,6 +179,19 @@
           "        }",
           "        return callHost('colab-preview:stage-api-run', { payload: parsedBody, wait: false, requestedNotebookId: matched.notebookId })",
           "          .then(function(data){ return makeJsonResp(202, data); })",
+          "          .catch(function(err){ return makeJsonResp(err && err.status ? err.status : 500, { error: String(err && err.message || err), code: err && err.code || null }); });",
+          "      }",
+          "      if (matched.kind === 'interact' && method === 'POST') {",
+          "        var parsedInteract = {};",
+          "        try {",
+          "          var rawInteract = init && init.body !== undefined ? init.body : null;",
+          "          if (typeof rawInteract === 'string' && rawInteract.trim()) parsedInteract = JSON.parse(rawInteract);",
+          "          else if (rawInteract && typeof rawInteract === 'object') parsedInteract = rawInteract;",
+          "        } catch (e) {",
+          "          return Promise.resolve(makeJsonResp(400, { error: 'Invalid JSON body' }));",
+          "        }",
+          "        return callHost('colab-preview:stage-api-interact', { payload: parsedInteract, mutate_job: parsedInteract.mutate_job !== undefined ? Boolean(parsedInteract.mutate_job) : true, artifact_refs: Array.isArray(parsedInteract.artifact_refs) ? parsedInteract.artifact_refs : null, jobId: matched.jobId })",
+          "          .then(function(data){ return makeJsonResp(200, data); })",
           "          .catch(function(err){ return makeJsonResp(err && err.status ? err.status : 500, { error: String(err && err.message || err), code: err && err.code || null }); });",
           "      }",
           "      if (matched.kind === 'job' && method === 'GET') {",
@@ -265,6 +287,16 @@
               payload: msg.payload || {},
               wait: msg.wait !== false,
               requestedNotebookId: msg.requestedNotebookId || ""
+            }, "*");
+          } else if (msg.type === "colab-preview:stage-api-interact" && hostWin) {
+            hostWin.postMessage({
+              type: "colab-preview:api-interact",
+              frameId: frameId,
+              reqId: msg.reqId,
+              payload: msg.payload || {},
+              mutate_job: msg.mutate_job !== false,
+              artifact_refs: Array.isArray(msg.artifact_refs) ? msg.artifact_refs : null,
+              jobId: msg.jobId || ""
             }, "*");
           } else if (msg.type === "colab-preview:stage-api-cancel" && hostWin) {
             hostWin.postMessage({

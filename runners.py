@@ -2930,6 +2930,7 @@ def _custom_infer_body() -> str:
         custom_ns = {
             "MODEL_NAME": state.get("model_name"),
             "REVISION": state.get("revision"),
+            "JOB_ID": payload.get("_job_id"),
             "CACHE_DIR": cache_dirs["hf"] if cache_dirs else None,
             "PAYLOAD": payload,
             "INPUT_FILES": staged_files,

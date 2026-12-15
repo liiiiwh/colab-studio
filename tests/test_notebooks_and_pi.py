@@ -2030,6 +2030,38 @@ STATE["pipe"] = None
             self.assertEqual(ctx2.exception.status, 400)
             self.assertEqual(ctx2.exception.code, "invalid_pi_config")
 
+    def test_build_run_payload_forwards_extra_preview_values_into_parameters(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = notebooks.NotebookStore(Path(td) / "nbs")
+            nb = store.create({
+                "title": "Gallery",
+                "model": "org/qwen",
+                "runner": "custom",
+                "run_code": "RESULT = PARAMETERS",
+                "ui_schema": {
+                    "inputs": [{"name": "reference", "label": "Ref", "type": "image", "target": "files"}],
+                    "hud": [],
+                    "output_type": "mixed",
+                },
+            })
+            payload = store.build_run_payload(
+                nb,
+                {
+                    "values": {
+                        "mode": "portrait",
+                        "action": "generate",
+                        "prompt": "换一身泳衣",
+                        "quality": "fast",
+                        "spec": {"accelerator": "H100"},  # reserved key must be ignored
+                    }
+                },
+            )
+            self.assertEqual(payload["parameters"]["mode"], "portrait")
+            self.assertEqual(payload["parameters"]["action"], "generate")
+            self.assertEqual(payload["parameters"]["quality"], "fast")
+            self.assertEqual(payload["prompt"], "换一身泳衣")
+            self.assertNotIn("spec", payload["parameters"])
+
 
 if __name__ == "__main__":
     unittest.main()
