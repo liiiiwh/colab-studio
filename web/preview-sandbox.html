@@ -10,14 +10,19 @@
   </style>
 </head>
 <body>
-  <iframe id="stage" referrerpolicy="no-referrer"></iframe>
+  <iframe id="stage" referrerpolicy="no-referrer" allow="camera; microphone; fullscreen; autoplay"></iframe>
   <script>
     (function () {
       var frameId = location.hash ? location.hash.slice(1) : "";
       var stage = document.getElementById("stage");
+      var hostWin = (window.parent && window.parent !== window) ? window.parent : window.opener;
       var pendingData = null;
       var deliveredToken = 0;
       var currentToken = 0;
+
+      function isLoopbackOrigin(origin) {
+        return typeof origin === "string" && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+      }
 
       function normalizePayload(rawPayload) {
         var src = rawPayload && typeof rawPayload === "object" ? rawPayload : {};
@@ -144,13 +149,14 @@
             pushDataToStage(true);
           } else if (msg.type === "colab-preview:stage-height") {
             var h = Number(msg.height || 0);
-            if (Number.isFinite(h) && h > 0) {
-              window.parent.postMessage({ type: "colab-preview:height", frameId: frameId, height: h }, "*");
+            if (Number.isFinite(h) && h > 0 && hostWin && window.parent && window.parent !== window) {
+              hostWin.postMessage({ type: "colab-preview:height", frameId: frameId, height: h }, "*");
             }
           }
           return;
         }
-        if (ev.source !== window.parent) return;
+        if (!hostWin || ev.source !== hostWin) return;
+        if (ev.origin && ev.origin !== "null" && !isLoopbackOrigin(ev.origin)) return;
         if (msg.frameId && frameId && msg.frameId !== frameId) return;
         if (msg.type === "colab-preview:render") {
           currentToken += 1;
@@ -163,7 +169,9 @@
         }
       });
 
-      window.parent.postMessage({ type: "colab-preview:ready", frameId: frameId }, "*");
+      if (hostWin) {
+        hostWin.postMessage({ type: "colab-preview:ready", frameId: frameId }, "*");
+      }
     })();
   </script>
 </body>

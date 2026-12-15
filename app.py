@@ -31,11 +31,15 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
+VERSION = "0.1.0"
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT.parent / ".colab-panel"
-KEY = ROOT.parent / ".local-inference-key"
+_STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
+_BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
+DATA = _BASE_DIR / ".colab-panel"
+KEY = _BASE_DIR / ".local-inference-key"
 FILES = (
     "app.py",
+    "cli.py",
     "start.py",
     "start.sh",
     "打开推理台.command",
@@ -71,13 +75,13 @@ CSP = (
 )
 PREVIEW_SANDBOX_CSP = (
     "default-src 'none'; "
-    "script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; "
+    "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; "
     "style-src 'unsafe-inline' blob: data: https:; "
     "img-src data: blob: https:; "
     "media-src data: blob: https:; "
     "font-src data: blob: https:; "
     "connect-src data: blob: https:; "
-    "worker-src blob:; "
+    "worker-src blob: https:; "
     "child-src blob: data:; "
     "frame-ancestors 'self'"
 )
@@ -311,7 +315,25 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
 
         host = f"127.0.0.1:{s.server_port}"
-        if self.headers.get_all("Host") != [host]:
+        preview_host = f"localhost:{s.server_port}"
+        req_hosts = self.headers.get_all("Host")
+        if method == "GET" and path == "/preview-sandbox" and req_hosts == [preview_host]:
+            # Cross-origin isolated loopback alias strictly for /preview-sandbox:
+            # has zero access to 127.0.0.1 cookies/session/API while being a real Secure Context
+            # so browser media APIs (getUserMedia camera/microphone) work safely.
+            origin_hdr = self.headers.get("Origin")
+            if origin_hdr not in (None, "http://" + host, "http://" + preview_host):
+                raise Problem(403, "只接受本机同源请求。")
+            sandbox_path = ROOT / "web" / "preview-sandbox.html"
+            if not sandbox_path.is_file():
+                raise Problem(404, "预览沙箱页面缺失。")
+            cross_csp = PREVIEW_SANDBOX_CSP.replace(
+                "frame-ancestors 'self'",
+                f"frame-ancestors 'self' http://{host}",
+            )
+            return self.send(200, sandbox_path.read_bytes(), "text/html", csp=cross_csp)
+
+        if req_hosts != [host]:
             raise Problem(400, "请使用启动时显示的本机地址。")
         if self.headers.get("Origin") not in (None, "http://" + host):
             raise Problem(403, "只接受本机同源请求。")
@@ -326,7 +348,12 @@ class Handler(BaseHTTPRequestHandler):
             asset_path = ROOT / "web" / name
             if not asset_path.is_file():
                 raise Problem(404, "前端静态资源缺失。")
-            return self.send(200, asset_path.read_bytes(), mime)
+            page_csp = (
+                CSP.replace("frame-src 'self'", f"frame-src 'self' http://{preview_host}")
+                if path == "/"
+                else CSP
+            )
+            return self.send(200, asset_path.read_bytes(), mime, csp=page_csp)
 
         if method == "GET" and path == "/favicon.ico":
             return self.send(204, b"", "image/x-icon")
@@ -341,6 +368,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(
                 200,
                 {
+                    "version": VERSION,
                     "build": BUILD,
                     "mode": "real",
                     "address": f"http://{host}",
@@ -1239,7 +1267,7 @@ def main():
         print(secrets.token_urlsafe(32))
         return
 
-    DATA.mkdir(exist_ok=True)
+    DATA.mkdir(parents=True, exist_ok=True)
     lock = (DATA / "service.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if not KEY.exists():

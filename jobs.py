@@ -371,11 +371,12 @@ class Jobs:
         hub_client=None,
         executor=None,
         reaper_interval=30.0,
-        heartbeat_interval=300.0,
+        heartbeat_interval=180.0,
         discover_interval=60.0,
         assign_retry_delays=_ASSIGN_RETRY_DELAYS,
         desktop_notifier=None,
         kernel_pinger=None,
+        kernel_toucher=None,
         max_concurrent_runtimes=DEFAULT_MAX_CONCURRENT_RUNTIMES,
         locale_getter=None,
     ):
@@ -393,6 +394,7 @@ class Jobs:
         self.discover_interval = float(discover_interval)
         self._last_discover_monotonic = 0.0
         self._kernel_pinger = kernel_pinger
+        self._kernel_toucher = kernel_toucher
         self._assign_retry_delays = tuple(float(d) for d in assign_retry_delays) or (10.0,)
         self._desktop_notifier = _default_desktop_notify if desktop_notifier is None else desktop_notifier
         self._last_ui_poll_monotonic = 0.0
@@ -523,6 +525,9 @@ class Jobs:
                         self.orphaned_endpoints.add(ep)
             except (OSError, ValueError) as exc:
                 logger.warning("Could not parse persisted runtime-state.json: %s", exc)
+        if self.warm_runtimes:
+            # Fire a keep-alive heartbeat shortly after restart to refresh restored GPUs.
+            self._last_heartbeat_monotonic = time.monotonic() - self.heartbeat_interval + 3.0
 
         for p in sorted(self.folder.glob("job-*.json"), key=lambda x: x.stat().st_mtime):
             try:
@@ -2150,17 +2155,65 @@ class Jobs:
         )
         return resp.status_code
 
+    def _touch_warm_kernel_activity(self, conn, kernel_id):
+        """Execute a zero-VRAM no-op (`pass`) on an idle kernel to refresh Jupyter last_activity
+        and Colab kernel_manager_proxy connection liveness so Always-On runtimes aren't idle-reaped at 20m."""
+        if callable(self._kernel_toucher):
+            return bool(self._kernel_toucher(conn, kernel_id))
+        # Only run live WebSocket no-op when using the real kernel_step executor (never in fake unit tests)
+        if self._executor is not None:
+            return False
+        base = str(conn.get("url") or "").rstrip("/")
+        token = str(conn.get("token") or "")
+        if not base or not token or not kernel_id:
+            return False
+        try:
+            import requests as _requests
+            kr = _requests.get(
+                f"{base}/api/kernels/{kernel_id}",
+                headers={"X-Colab-Runtime-Proxy-Token": token},
+                timeout=(5, 8),
+            )
+            if kr.status_code != 200:
+                return False
+            kstate = str((kr.json() or {}).get("execution_state") or "").lower()
+            if kstate != "idle":
+                return False
+            # Also exercise Colab's resources endpoint (same ping colab-vscode uses)
+            try:
+                _requests.get(
+                    f"{base}/api/colab/resources",
+                    headers={"X-Colab-Runtime-Proxy-Token": token},
+                    timeout=(5, 8),
+                )
+            except Exception:
+                pass
+            executor = self._get_executor()
+            if callable(getattr(executor, "probe_kernel", None)):
+                _kid, res = executor.probe_kernel(conn, "pass", kernel_id=kernel_id, timeout=10.0)
+                return bool(isinstance(res, dict) and res.get("ok"))
+        except Exception as exc:
+            logger.debug("Warm kernel no-op touch skipped: %s", redact_secrets(exc))
+        return False
+
     def _heartbeat_warm_runtime(self):
         if self.heartbeat_interval <= 0:
             return
         now_mono = time.monotonic()
         if (now_mono - self._last_heartbeat_monotonic) < self.heartbeat_interval:
             return
+        now_ts = time.time()
         with self.changed:
             targets = [
-                (ep, w.get("kernel_id"))
+                (ep, w.get("kernel_id"), bool(w.get("needs_kernel_restart")))
                 for ep, w in self.warm_runtimes.items()
                 if w.get("state") == "idle"
+                and w.get("keep_alive_seconds", 0) != 0
+                and (
+                    w.get("keep_alive_seconds") == -1
+                    or w.get("idle_deadline_epoch") is None
+                    or float(w.get("idle_deadline_epoch")) > now_ts
+                )
             ]
             if not targets:
                 return
@@ -2169,8 +2222,20 @@ class Jobs:
         session = None
         try:
             session = self.backend.credentials()
-            for endpoint, kernel_id in targets:
+            keep_alive_fn = getattr(self.backend, "keep_alive_runtime", None)
+            for endpoint, kernel_id, needs_restart in targets:
                 try:
+                    tfe_ok = None
+                    if callable(keep_alive_fn):
+                        tfe_ok = keep_alive_fn(session, endpoint)
+                        if tfe_ok is False:
+                            logger.info("Warm runtime %s returned 404 on TFE keep-alive; clearing stale warm state", endpoint)
+                            with self.changed:
+                                w_rt = self.warm_runtimes.get(endpoint)
+                                if w_rt is not None and w_rt.get("state") == "idle":
+                                    self.warm_runtimes.pop(endpoint, None)
+                                    self._persist_runtime_state()
+                            continue
                     refreshed = self.backend.refresh_runtime_connection(session, endpoint)
                     with self.changed:
                         w_rt = self.warm_runtimes.get(endpoint)
@@ -2179,6 +2244,7 @@ class Jobs:
                             w_rt["token"] = refreshed["token"]
                             w_rt["expires_at"] = refreshed["expires_at"]
                             self._persist_runtime_state()
+                    touched = False
                     if kernel_id:
                         try:
                             status_code = self._ping_warm_kernel(refreshed["url"], refreshed["token"], kernel_id)
@@ -2190,8 +2256,23 @@ class Jobs:
                                         w_rt["kernel_id"] = None
                                         w_rt["loaded_fingerprint"] = None
                                         self._persist_runtime_state()
+                            elif status_code == 200 and not needs_restart:
+                                with self.changed:
+                                    still_idle = (
+                                        not self.waiting
+                                        and endpoint in self.warm_runtimes
+                                        and self.warm_runtimes[endpoint].get("state") == "idle"
+                                    )
+                                if still_idle:
+                                    touched = self._touch_warm_kernel_activity(refreshed, kernel_id)
                         except Exception as ping_exc:
                             logger.debug("Warm kernel heartbeat ping ignored for %s: %s", endpoint, redact_secrets(ping_exc))
+                    logger.info(
+                        "Keep-alive heartbeat for %s (tfe=%s, kernel_touch=%s)",
+                        endpoint,
+                        tfe_ok,
+                        touched,
+                    )
                 except Problem as exc:
                     if exc.status == 404 or exc.code == "runtime_not_found":
                         logger.info("Warm runtime %s no longer exists in Colab; clearing stale warm state", endpoint)

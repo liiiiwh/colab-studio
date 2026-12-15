@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import keyring
@@ -701,6 +701,38 @@ def refresh_runtime_connection(session, endpoint, client_factory=None):
                 "expires_at": item["expires_at"],
             }
     raise Problem(404, f"Colab 运行时 {endpoint} 已不存在或已被回收。", code="runtime_not_found")
+
+
+def keep_alive_runtime(session, endpoint, *, timeout=(5.0, 10.0)):
+    """Ping Google Colab's Tunnel Frontend keep-alive route to refresh idle LastActiveTime.
+
+    Returns True if accepted (or on read timeout after TFE received the ping),
+    False if the runtime no longer exists (HTTP 404), or None on transient network errors.
+    """
+    ep = str(endpoint or "").strip()
+    if not ep:
+        return None
+    url = f"{Prod.domain.rstrip('/')}/tun/m/{quote(ep, safe='')}/keep-alive/"
+    headers = {
+        "X-Colab-Tunnel": "Google",
+        "X-Colab-Client-Agent": "colab-cli",
+        "Accept": "application/json",
+    }
+    try:
+        resp = session.get(url, params={"authuser": "0"}, headers=headers, timeout=timeout)
+    except requests.ReadTimeout:
+        # Colab TFE updates LastActiveTime upon receipt even if response body stalls.
+        return True
+    except Exception as exc:
+        logger.debug("Colab TFE keep-alive failed for %s: %s", ep, redact_secrets(exc))
+        return None
+    status = getattr(resp, "status_code", 0)
+    if status in (200, 204):
+        return True
+    if status == 404:
+        return False
+    logger.debug("Colab TFE keep-alive for %s returned HTTP %s", ep, status)
+    return None
 
 
 def release_runtime(session, endpoint, client_factory=None):

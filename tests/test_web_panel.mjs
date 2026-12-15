@@ -4802,6 +4802,54 @@ test("Slice 35: Refreshing the page re-attaches to an in-progress backend Pi Age
   h.app.destroy();
 });
 
+test("Slice 36: Interactive preview_html with getUserMedia renders immediately with 0 jobs via cross-origin localhost sandbox and Open in Tab", async () => {
+  const nbCam = {
+    id: "nb-cam",
+    title: "Gesture Cam",
+    kind: "inference",
+    model: "prithivMLmods/Hand-Gesture-19",
+    runner: "custom",
+    recommended_gpu: "T4",
+    ui_schema: {
+      inputs: [{ name: "image", label: "Photo", type: "image" }],
+      hud: [],
+      output_type: "mixed",
+      preview_html:
+        "<!doctype html><html><body><button id='start'>Start Camera</button><script>navigator.mediaDevices.getUserMedia({video:true});</script></body></html>",
+    },
+    chat_history: [],
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbCam] } },
+      "GET /api/jobs": { status: 200, data: { jobs: [] } },
+    }),
+  });
+
+  await h.app.boot();
+
+  // 1. Even with ZERO jobs run, Interactive Preview renders immediately!
+  const frames = h.$("job-output-slot").querySelectorAll("iframe.preview-frame");
+  assert.equal(frames.length, 1, "camera preview_html must render immediately before any GPU job runs");
+  assert.match(
+    frames[0].src,
+    /^http:\/\/localhost:8870\/preview-sandbox#pf-\d+$/,
+    "media-device preview must use cross-origin localhost Secure Context"
+  );
+  assert.equal(frames[0].getAttribute("sandbox"), null, "cross-origin camera iframe must not impose opaque null origin");
+  assert.match(frames[0].getAttribute("allow") || "", /camera \*/);
+
+  // 2. Open in Tab button opens standalone preview tab on cross-origin localhost
+  const openBtn = h.$("job-output-slot").querySelector(".btn-preview-open-tab");
+  assert.ok(openBtn, "Interactive Preview header should expose Open in Tab button");
+  await openBtn.click();
+  assert.equal(h.openedTabs.length, 1);
+  assert.match(h.openedTabs[0].url, /^http:\/\/localhost:8870\/preview-sandbox#pf-\d+$/);
+
+  h.app.destroy();
+});
+
 
 
 

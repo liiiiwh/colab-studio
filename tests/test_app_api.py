@@ -1207,6 +1207,27 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertIsNone(rts2[0]["notebook_id"])
         self.assertTrue(rts2[0]["adopted"])
 
+    def test_cross_origin_localhost_allowed_strictly_for_preview_sandbox_only(self):
+        port = self.server.server_port
+        # 1. GET /preview-sandbox on Host: localhost:<port> succeeds with strict connect-src (zero http://) and 127.0.0.1 frame-ancestors
+        st, hdrs, raw = self._req("/preview-sandbox", headers={"Host": f"localhost:{port}"})
+        self.assertEqual(st, 200, raw.decode(errors="ignore"))
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertIn(f"frame-ancestors 'self' http://127.0.0.1:{port}", csp)
+        self.assertIn("connect-src data: blob: https:", csp)
+        self.assertIn("'wasm-unsafe-eval'", csp)
+        self.assertIn(b'allow="camera; microphone; fullscreen; autoplay"', raw)
+
+        # 2. Every other route (/, /health, /api/notebooks) MUST still reject Host: localhost:<port> with 400
+        for blocked_path in ("/", "/health", "/api/notebooks"):
+            st_b, _, _ = self._req(blocked_path, headers={"Host": f"localhost:{port}"})
+            self.assertEqual(st_b, 400, f"{blocked_path} must reject localhost Host")
+
+        # 3. Main page CSP allows framing http://localhost:<port> for cross-origin media-device previews
+        st_idx, hdrs_idx, _ = self._req("/")
+        self.assertEqual(st_idx, 200)
+        self.assertIn(f"frame-src 'self' http://localhost:{port}", hdrs_idx.get("Content-Security-Policy", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

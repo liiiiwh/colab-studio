@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import colab_backend
 from colab_backend import Problem
 import jobs
 
@@ -1640,6 +1641,46 @@ class JobLifecycleSliceTests(unittest.TestCase):
 
         self.assertEqual(jc["status"], "failed")
         self.assertEqual(jc["error_code"], "too_many_assignments")
+
+    def test_heartbeat_calls_colab_tfe_keep_alive_and_kernel_touch_for_idle_persistent_runtime(self):
+        tfe_calls = []
+        touched_calls = []
+
+        self.backend.keep_alive_runtime = lambda sess, ep: (tfe_calls.append(ep) or True)
+        self.queue._kernel_pinger = lambda url, tok, kid: 200
+        self.queue._kernel_toucher = lambda conn, kid: (touched_calls.append((conn["endpoint"], kid)) or True)
+        self.queue.heartbeat_interval = 0.01
+
+        j = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-ka",
+                    model="org/ka",
+                    keep_alive_seconds=-1,
+                    load_only=True,
+                )
+            )
+        )
+        self.assertEqual(j["status"], "succeeded")
+        ep = next(iter(self.queue.warm_runtimes.keys()))
+        kid = self.queue.warm_runtimes[ep]["kernel_id"]
+        self.queue._last_heartbeat_monotonic = 0.0
+        self.queue._heartbeat_warm_runtime()
+        self.assertEqual(tfe_calls, [ep])
+        self.assertEqual(touched_calls, [(ep, kid)])
+
+        # Also verify colab_backend.keep_alive_runtime hits /tun/m/<ep>/keep-alive/ with X-Colab-Tunnel: Google
+        seen_req = []
+
+        class _FakeSess:
+            def get(self, url, params=None, headers=None, timeout=None):
+                seen_req.append((url, params, headers))
+                return type("R", (), {"status_code": 200})()
+
+        self.assertTrue(colab_backend.keep_alive_runtime(_FakeSess(), "gpu-g4-test"))
+        self.assertEqual(len(seen_req), 1)
+        self.assertIn("/tun/m/gpu-g4-test/keep-alive/", seen_req[0][0])
+        self.assertEqual(seen_req[0][2]["X-Colab-Tunnel"], "Google")
 
 
 if __name__ == "__main__":

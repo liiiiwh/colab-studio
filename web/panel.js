@@ -1370,18 +1370,20 @@
       const msg = ev?.data;
       if (!msg || typeof msg !== "object" || !msg.frameId) return;
       const entry = previewFrames.get(msg.frameId);
-      if (!entry || !entry.iframe) return;
-      if (ev.source && entry.iframe.contentWindow && ev.source !== entry.iframe.contentWindow) return;
+      if (!entry) return;
+      const targetWin = entry.iframe ? entry.iframe.contentWindow : entry.win;
+      if (!targetWin) return;
+      if (ev.source && ev.source !== targetWin) return;
       if (msg.type === "colab-preview:ready") {
         entry.ready = true;
-        if (entry.pendingMessage && entry.iframe.contentWindow) {
+        if (entry.pendingMessage) {
           try {
-            entry.iframe.contentWindow.postMessage(entry.pendingMessage, "*");
+            targetWin.postMessage(entry.pendingMessage, "*");
           } catch {
-            // Ignore detached iframe postMessage error
+            // Ignore detached iframe/window postMessage error
           }
         }
-      } else if (msg.type === "colab-preview:height") {
+      } else if (msg.type === "colab-preview:height" && entry.iframe) {
         const h = Number(msg.height || 0);
         if (Number.isFinite(h) && h > 0 && !entry.expanded) {
           const minH = Math.max(260, Number(entry.defaultHeight || 440));
@@ -3775,27 +3777,83 @@
       };
     }
 
+    function previewNeedsMediaDevices(html) {
+      return /\b(?:getUserMedia|mediaDevices|webkitGetUserMedia|mozGetUserMedia)\b/i.test(String(html || ""));
+    }
+
+    function getCrossOriginPreviewBase() {
+      try {
+        const u = new URL(location.origin);
+        if (u.protocol === "http:" && u.hostname === "127.0.0.1") {
+          return `http://localhost${u.port ? `:${u.port}` : ""}`;
+        }
+      } catch {
+        // Fallback to relative same-origin sandbox
+      }
+      return "";
+    }
+
     function createSandboxedPreviewCard({ title, html, htmlArtifactUrl = null, job, artifacts, defaultHeight = 440 }) {
       const card = makeEl("div", "", "output-card preview-card");
       const frameId = `pf-${++previewSeq}`;
       const head = makeEl("div", "", "output-head");
       head.append(makeEl("strong", title || L("Interactive Preview", "交互预览")));
 
+      const needsMedia = previewNeedsMediaDevices(html);
+      const crossBase = getCrossOriginPreviewBase();
+      const useCrossOrigin = Boolean(needsMedia && crossBase);
+
       const actions = makeEl("div", "", "preview-actions");
+      const openTabBtn = makeEl("button", L("Open in Tab", "新窗口打开"), "quiet small btn-preview-open-tab");
+      openTabBtn.type = "button";
+      openTabBtn.title = L(
+        "Open interactive preview in a standalone browser tab",
+        "在独立浏览器标签页中打开交互预览"
+      );
       const expandBtn = makeEl("button", L("Expand", "展开"), "quiet small");
       expandBtn.type = "button";
-      actions.append(expandBtn);
+      actions.append(openTabBtn, expandBtn);
       head.append(actions);
 
       const iframe = document.createElement("iframe");
       iframe.className = "preview-frame";
-      iframe.setAttribute("sandbox", "allow-scripts");
       iframe.setAttribute("referrerpolicy", "no-referrer");
-      iframe.src = `/preview-sandbox#${frameId}`;
+      if (useCrossOrigin) {
+        // Cross-origin isolated loopback (localhost vs 127.0.0.1): browser Same-Origin Policy
+        // isolates cookies/session/API while keeping a real Secure Context for camera/microphone.
+        iframe.setAttribute("allow", "camera *; microphone *; fullscreen *; autoplay *");
+        iframe.src = `${crossBase}/preview-sandbox#${frameId}`;
+      } else {
+        iframe.setAttribute("sandbox", "allow-scripts");
+        iframe.setAttribute("allow", "fullscreen");
+        iframe.src = `/preview-sandbox#${frameId}`;
+      }
       if (iframe.style) iframe.style.height = `${defaultHeight}px`;
 
-      const entry = { iframe, ready: false, pendingMessage: null, expanded: false, defaultHeight };
+      const entry = { iframe, ready: false, pendingMessage: null, expanded: false, defaultHeight, isStandalone: false };
       previewFrames.set(frameId, entry);
+
+      openTabBtn.addEventListener("click", () => {
+        const tabFrameId = `pf-${++previewSeq}`;
+        const tabUrl = `${crossBase || ""}/preview-sandbox#${tabFrameId}`;
+        const tabWin = typeof window.open === "function" ? window.open(tabUrl, "_blank") : null;
+        if (!tabWin) {
+          notice(L("Popup blocked — allow popups for this page to open in a new tab", "浏览器拦截了弹窗，请允许本页打开新标签页"), true);
+          return;
+        }
+        const tabEntry = {
+          iframe: null,
+          win: tabWin,
+          ready: false,
+          pendingMessage: entry.pendingMessage
+            ? { ...entry.pendingMessage, frameId: tabFrameId }
+            : null,
+          expanded: true,
+          defaultHeight,
+          isStandalone: true,
+        };
+        previewFrames.set(tabFrameId, tabEntry);
+      });
 
       expandBtn.addEventListener("click", () => {
         entry.expanded = !entry.expanded;
@@ -4162,12 +4220,16 @@
       const resObj = job?.result || null;
       const artifactsList = (resObj && Array.isArray(resObj.artifacts) ? resObj.artifacts : null) || job?.artifacts || [];
       const customPreviewHtml =
-        !job?.load_only && typeof activeNotebook?.ui_schema?.preview_html === "string"
+        typeof activeNotebook?.ui_schema?.preview_html === "string"
           ? activeNotebook.ui_schema.preview_html.trim()
           : "";
+      const previewJob = job && !job.load_only ? job : null;
+      const previewArtifacts = previewJob ? artifactsList : [];
       const outputKey = JSON.stringify({
         loc: getLocale(),
+        nbId: activeNotebook?.id || "",
         id: job?.id || "",
+        loadOnly: Boolean(job?.load_only),
         driveOutDir,
         hasResult: Boolean(resObj),
         textLen: typeof resObj?.text === "string" ? resObj.text.length : -1,
@@ -4180,25 +4242,30 @@
 
       if (outputKey !== renderedOutputKey) {
         renderedOutputKey = outputKey;
-        previewFrames.clear();
+        for (const [k, ent] of previewFrames.entries()) {
+          if (!ent.isStandalone || ent.win?.closed) {
+            previewFrames.delete(k);
+          }
+        }
         const outNodes = [];
         if (driveOutDir) {
           outNodes.push(makeEl("div", L(`Drive Output: ${driveOutDir}`, `Drive 输出: ${driveOutDir}`), "drive-output-pill"));
         }
+        if (customPreviewHtml) {
+          outNodes.push(
+            createSandboxedPreviewCard({
+              title: L("Interactive Preview", "交互预览"),
+              html: customPreviewHtml,
+              job: previewJob,
+              artifacts: previewArtifacts,
+              defaultHeight: previewNeedsMediaDevices(customPreviewHtml) ? 520 : 460,
+            })
+          );
+        }
         if (resObj) {
           const hasHtmlArtifact = artifactsList.some(isHtmlArtifact);
           const hasGlbArtifact = artifactsList.some(isGlbArtifact);
-          if (customPreviewHtml) {
-            outNodes.push(
-              createSandboxedPreviewCard({
-                title: L("Interactive Preview", "交互预览"),
-                html: customPreviewHtml,
-                job,
-                artifacts: artifactsList,
-                defaultHeight: 460,
-              })
-            );
-          } else if (hasGlbArtifact && !hasHtmlArtifact) {
+          if (!customPreviewHtml && hasGlbArtifact && !hasHtmlArtifact) {
             outNodes.push(
               createSandboxedPreviewCard({
                 title: L("3D Model Preview", "3D 模型预览"),
