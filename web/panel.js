@@ -1695,8 +1695,10 @@
         try {
           if (!targetJobId) {
             // No interactive session job exists yet for this Notebook: bootstrap the first job automatically.
+            payload.async = true;
             attachColdRuntimeControls(payload);
             const firstJob = await api(`notebooks/${encodeURIComponent(nbId)}/run`, "POST", payload);
+            if (!firstJob?.id && firstJob?.job_id) firstJob.id = firstJob.job_id;
             if (!firstJob?.notebook_id) firstJob.notebook_id = nbId;
             if (firstJob?.id) userInitiatedRunJobIds.add(firstJob.id);
             upsertJob(firstJob);
