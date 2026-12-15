@@ -399,6 +399,21 @@
               <input id="pi-timeout" type="number" min="0" max="86400" step="1" value="0" placeholder="0 (unlimited)" data-i18n-placeholder="pi.timeoutPlaceholder">
             </div>
 
+            <div class="pi-field-row">
+              <div class="pi-field">
+                <label for="pi-context-window" data-i18n="pi.contextWindow">Context Window</label>
+                <input id="pi-context-window" type="number" min="1024" max="10000000" step="1024" placeholder="Default" data-i18n-placeholder="pi.defaultAutoPlaceholder">
+              </div>
+              <div class="pi-field">
+                <label for="pi-max-tokens" data-i18n="pi.maxTokens">Max Output</label>
+                <input id="pi-max-tokens" type="number" min="256" max="2000000" step="256" placeholder="Default" data-i18n-placeholder="pi.defaultAutoPlaceholder">
+              </div>
+            </div>
+            <div id="pi-limits-meta" class="pi-limits-meta" hidden>
+              <span id="pi-limits-hint" class="muted"></span>
+              <button id="btn-pi-reset-limits" type="button" class="quiet small" data-i18n="btn.resetDefault" hidden>Reset Default</button>
+            </div>
+
             <div class="pi-field">
               <label for="pi-api-key">API Key</label>
               <input id="pi-api-key" type="password" autocomplete="off" placeholder="Enter API Key" data-i18n-placeholder="pi.apiKeyPlaceholder">
@@ -442,6 +457,16 @@
               <div class="pi-field">
                 <label for="pi-custom-models" data-i18n="pi.modelsList">Models</label>
                 <input id="pi-custom-models" type="text" placeholder="Comma-separated model IDs" data-i18n-placeholder="pi.modelsPlaceholder" required>
+              </div>
+              <div class="pi-field-row">
+                <div class="pi-field">
+                  <label for="pi-custom-context-window" data-i18n="pi.contextWindow">Context Window</label>
+                  <input id="pi-custom-context-window" type="number" min="1024" max="10000000" step="1024" placeholder="128000">
+                </div>
+                <div class="pi-field">
+                  <label for="pi-custom-max-tokens" data-i18n="pi.maxTokens">Max Output</label>
+                  <input id="pi-custom-max-tokens" type="number" min="256" max="2000000" step="256" placeholder="16384">
+                </div>
               </div>
               <div class="pi-config-actions">
                 <button id="btn-pi-save-custom" type="submit" class="small" data-i18n="btn.saveCustomProvider">Save Provider</button>

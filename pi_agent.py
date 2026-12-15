@@ -49,13 +49,20 @@ _CONFIGURE_FIELDS = frozenset({
     "default_model",
     "default_thinking_level",
     "chat_timeout_seconds",
+    "context_window",
+    "max_tokens",
     "provider_auth",
     "custom_provider",
     "delete_custom_provider",
 })
+_MIN_CONTEXT_WINDOW = 1024
+_MAX_CONTEXT_WINDOW = 10_000_000
+_MIN_MAX_TOKENS = 256
+_MAX_MAX_TOKENS = 2_000_000
 _CLIENT_ERROR_CODES = frozenset({
     "pi_model_not_configured",
     "invalid_provider",
+    "invalid_pi_config",
     "invalid_base_url",
     "invalid_session_id",
     "empty_message",
@@ -1090,6 +1097,46 @@ class PiAssistant:
                         code="invalid_pi_config",
                     )
                 cleaned["chat_timeout_seconds"] = int(round(num_to))
+        for field_name, min_v, max_v, label in (
+            ("context_window", _MIN_CONTEXT_WINDOW, _MAX_CONTEXT_WINDOW, "上下文长度"),
+            ("max_tokens", _MIN_MAX_TOKENS, _MAX_MAX_TOKENS, "输出预算"),
+        ):
+            if field_name in cleaned:
+                raw_lim = cleaned[field_name]
+                if raw_lim is None or raw_lim == "":
+                    cleaned[field_name] = None
+                elif isinstance(raw_lim, bool):
+                    raise Problem(
+                        400,
+                        f"{label}须为 {min_v} 到 {max_v} 之间的正整数（留空则恢复默认）。",
+                        code="invalid_pi_config",
+                    )
+                else:
+                    try:
+                        num_lim = float(raw_lim)
+                    except (TypeError, ValueError):
+                        raise Problem(
+                            400,
+                            f"{label}须为 {min_v} 到 {max_v} 之间的正整数（留空则恢复默认）。",
+                            code="invalid_pi_config",
+                        ) from None
+                    if not math.isfinite(num_lim) or num_lim < min_v or num_lim > max_v:
+                        raise Problem(
+                            400,
+                            f"{label}须在 {min_v} 到 {max_v} 之间（留空则恢复默认）。",
+                            code="invalid_pi_config",
+                        )
+                    cleaned[field_name] = int(round(num_lim))
+        if (
+            isinstance(cleaned.get("context_window"), int)
+            and isinstance(cleaned.get("max_tokens"), int)
+            and cleaned["max_tokens"] > cleaned["context_window"]
+        ):
+            raise Problem(
+                400,
+                "输出预算（max_tokens）不能大于上下文长度（context_window）。",
+                code="invalid_pi_config",
+            )
         payload = {"cmd": "configure", "agent_dir": str(self.agent_dir), **cleaned}
         return self._call_bridge(payload, timeout=self._control_timeout())
 

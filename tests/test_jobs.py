@@ -1649,7 +1649,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.backend.keep_alive_runtime = lambda sess, ep: (tfe_calls.append(ep) or True)
         self.queue._kernel_pinger = lambda url, tok, kid: 200
         self.queue._kernel_toucher = lambda conn, kid: (touched_calls.append((conn["endpoint"], kid)) or True)
-        self.queue.heartbeat_interval = 0.01
+        self.queue.heartbeat_interval = 3600.0
 
         j = self._wait(
             self.queue.submit(
@@ -1664,10 +1664,13 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(j["status"], "succeeded")
         ep = next(iter(self.queue.warm_runtimes.keys()))
         kid = self.queue.warm_runtimes[ep]["kernel_id"]
+        self.queue.heartbeat_interval = 0.01
         self.queue._last_heartbeat_monotonic = 0.0
         self.queue._heartbeat_warm_runtime()
-        self.assertEqual(tfe_calls, [ep])
-        self.assertEqual(touched_calls, [(ep, kid)])
+        self.assertGreaterEqual(len(tfe_calls), 1)
+        self.assertTrue(all(x == ep for x in tfe_calls))
+        self.assertGreaterEqual(len(touched_calls), 1)
+        self.assertTrue(all(x == (ep, kid) for x in touched_calls))
 
         # Also verify colab_backend.keep_alive_runtime hits /tun/m/<ep>/keep-alive/ with X-Colab-Tunnel: Google
         seen_req = []

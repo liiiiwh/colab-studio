@@ -4850,6 +4850,132 @@ test("Slice 36: Interactive preview_html with getUserMedia renders immediately w
   h.app.destroy();
 });
 
+test("Slice 37: Pi Model Settings displays normal context_window/max_tokens defaults, saves custom limits, resets to default, and supports custom provider limits", async () => {
+  const configCalls = [];
+  let catalogState = {
+    sdk_version: "1.8.0",
+    settings: {
+      defaultProvider: "deepseek",
+      defaultModel: "deepseek-flash",
+      defaultThinkingLevel: "medium",
+      chatTimeoutSeconds: 0,
+    },
+    thinking_levels: ["off", "minimal", "low", "medium", "high", "xhigh"],
+    apis: ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"],
+    configured_providers: ["deepseek"],
+    providers: [
+      {
+        id: "deepseek",
+        name: "DeepSeek",
+        configured: true,
+        has_stored_key: true,
+        is_custom: false,
+        models: [
+          {
+            id: "deepseek-flash",
+            name: "DeepSeek Flash",
+            reasoning: true,
+            context_window: 1000000,
+            max_tokens: 384000,
+            default_context_window: 1000000,
+            default_max_tokens: 384000,
+            has_override: false,
+          },
+          {
+            id: "deepseek-v4-pro",
+            name: "DeepSeek V4 Pro",
+            reasoning: true,
+            context_window: 512000,
+            max_tokens: 128000,
+            default_context_window: 512000,
+            default_max_tokens: 128000,
+            has_override: false,
+          },
+        ],
+      },
+    ],
+    custom_providers: {},
+    models_error: null,
+  };
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/pi/catalog": () => ({ status: 200, data: catalogState }),
+      "PUT /api/pi/config": ({ body }) => {
+        configCalls.push(body);
+        if (body.default_provider) catalogState.settings.defaultProvider = body.default_provider;
+        if (body.default_model) catalogState.settings.defaultModel = body.default_model;
+        if (body.default_provider === "deepseek") {
+          const prov = catalogState.providers.find((p) => p.id === "deepseek");
+          const mod = prov.models.find((m) => m.id === (body.default_model || "deepseek-flash"));
+          if (mod) {
+            if ("context_window" in body) {
+              mod.context_window = body.context_window === null ? mod.default_context_window : body.context_window;
+            }
+            if ("max_tokens" in body) {
+              mod.max_tokens = body.max_tokens === null ? mod.default_max_tokens : body.max_tokens;
+            }
+            mod.has_override =
+              mod.context_window !== mod.default_context_window || mod.max_tokens !== mod.default_max_tokens;
+          }
+        }
+        return { status: 200, data: { ok: true, catalog: catalogState } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+  await h.$("btn-pi-config").click();
+
+  // 1. Populates selected model's normal defaults automatically
+  assert.equal(h.$("pi-context-window").value, "1000000");
+  assert.equal(h.$("pi-max-tokens").value, "384000");
+  assert.equal(h.$("pi-limits-meta").hidden, false);
+  assert.equal(h.$("btn-pi-reset-limits").hidden, true);
+
+  // 2. Switching model updates context & output inputs automatically
+  h.$("pi-model").value = "deepseek-v4-pro";
+  await h.$("pi-model").dispatchEvent({ type: "change" });
+  assert.equal(h.$("pi-context-window").value, "512000");
+  assert.equal(h.$("pi-max-tokens").value, "128000");
+
+  // 3. Rejects max_tokens > context_window client-side
+  h.$("pi-context-window").value = "65536";
+  h.$("pi-max-tokens").value = "131072";
+  await h.$("pi-config-form").dispatchEvent({ type: "submit" });
+  assert.equal(configCalls.length, 0);
+
+  // 4. Saves custom context_window & max_tokens
+  h.$("pi-context-window").value = "256000";
+  h.$("pi-max-tokens").value = "65536";
+  await h.$("pi-config-form").dispatchEvent({ type: "submit" });
+  assert.equal(configCalls.length, 1);
+  assert.equal(configCalls[0].context_window, 256000);
+  assert.equal(configCalls[0].max_tokens, 65536);
+  assert.equal(h.$("btn-pi-reset-limits").hidden, false, "Reset Default button should show for customized model");
+
+  // 5. Clicking Reset Default sends null overrides and restores normal defaults
+  await h.$("btn-pi-reset-limits").click();
+  assert.equal(configCalls.length, 2);
+  assert.equal(configCalls[1].context_window, null);
+  assert.equal(configCalls[1].max_tokens, null);
+  assert.equal(h.$("pi-context-window").value, "512000");
+  assert.equal(h.$("pi-max-tokens").value, "128000");
+
+  // 6. Custom provider form forwards custom contextWindow & maxTokens
+  h.$("pi-custom-id").value = "my-vllm";
+  h.$("pi-custom-base-url").value = "http://127.0.0.1:8000/v1";
+  h.$("pi-custom-models").value = "qwen3-coder";
+  h.$("pi-custom-context-window").value = "262144";
+  h.$("pi-custom-max-tokens").value = "65536";
+  await h.$("pi-custom-form").dispatchEvent({ type: "submit" });
+  assert.equal(configCalls.length, 3);
+  assert.equal(configCalls[2].custom_provider.models[0].contextWindow, 262144);
+  assert.equal(configCalls[2].custom_provider.models[0].maxTokens, 65536);
+
+  h.app.destroy();
+});
+
 
 
 

@@ -400,6 +400,10 @@
     "pi.thinking": ["Thinking", "思考强度"],
     "pi.timeout": ["Timeout (s, 0 = Unlimited)", "超时限制（秒，0 不限时）"],
     "pi.timeoutPlaceholder": ["0 (unlimited)", "0（不限时）"],
+    "pi.contextWindow": ["Context Window", "上下文长度"],
+    "pi.maxTokens": ["Max Output", "输出预算"],
+    "pi.defaultAutoPlaceholder": ["Default", "默认"],
+    "btn.resetDefault": ["Reset Default", "恢复默认"],
     "pi.apiKeyPlaceholder": ["Enter API Key", "输入 API Key"],
     "btn.saveConfig": ["Save Config", "保存配置"],
     "btn.clearKey": ["Clear Key", "清除密钥"],
@@ -1020,7 +1024,7 @@
       .filter(Boolean);
   }
 
-  function parseCustomModelsInput(raw) {
+  function parseCustomModelsInput(raw, { contextWindow = null, maxTokens = null } = {}) {
     const ids = String(raw || "")
       .split(/[\n,]+/)
       .map((s) => s.trim())
@@ -1030,7 +1034,14 @@
     for (const id of ids) {
       if (seen.has(id)) continue;
       seen.add(id);
-      models.push({ id, name: id, reasoning: false });
+      const item = { id, name: id, reasoning: false };
+      if (Number.isFinite(contextWindow) && contextWindow > 0) {
+        item.contextWindow = Math.round(contextWindow);
+      }
+      if (Number.isFinite(maxTokens) && maxTokens > 0) {
+        item.maxTokens = Math.round(maxTokens);
+      }
+      models.push(item);
     }
     return models;
   }
@@ -4542,6 +4553,74 @@
       }, delayMs);
     }
 
+    function formatTokenCount(n) {
+      if (!Number.isFinite(n) || n <= 0) return "";
+      try {
+        return Number(n).toLocaleString("en-US");
+      } catch {
+        return String(Math.round(n));
+      }
+    }
+
+    function getSelectedPiModelInfo() {
+      const providers = Array.isArray(piCatalog?.providers) ? piCatalog.providers : [];
+      const selectedProv = $("pi-provider")?.value || "";
+      const provider = providers.find((p) => p.id === selectedProv) || null;
+      const customId = ($("pi-model-custom")?.value || "").trim();
+      const selectedModelId = customId || $("pi-model")?.value || "";
+      const models = Array.isArray(provider?.models) ? provider.models : [];
+      const model = models.find((m) => m.id === selectedModelId) || null;
+      return { provider, model, modelId: selectedModelId };
+    }
+
+    function updatePiLimitsHint(model) {
+      const metaEl = $("pi-limits-meta");
+      const hintEl = $("pi-limits-hint");
+      const resetBtn = $("btn-pi-reset-limits");
+      if (!metaEl || !hintEl || !resetBtn) return;
+
+      const defCtx = typeof model?.default_context_window === "number" ? model.default_context_window : model?.context_window ?? null;
+      const defMax = typeof model?.default_max_tokens === "number" ? model.default_max_tokens : model?.max_tokens ?? null;
+      const curCtxRaw = ($("pi-context-window")?.value ?? "").trim();
+      const curMaxRaw = ($("pi-max-tokens")?.value ?? "").trim();
+      const curCtx = curCtxRaw !== "" ? Number(curCtxRaw) : null;
+      const curMax = curMaxRaw !== "" ? Number(curMaxRaw) : null;
+      const differsFromDefault =
+        Boolean(model?.has_override) ||
+        (defCtx !== null && curCtx !== null && Number.isFinite(curCtx) && Math.round(curCtx) !== defCtx) ||
+        (defMax !== null && curMax !== null && Number.isFinite(curMax) && Math.round(curMax) !== defMax);
+
+      if (defCtx === null && defMax === null) {
+        metaEl.hidden = true;
+        resetBtn.hidden = true;
+        return;
+      }
+
+      const parts = [];
+      if (defCtx !== null) parts.push(L(`${formatTokenCount(defCtx)} ctx`, `${formatTokenCount(defCtx)} 上下文`));
+      if (defMax !== null) parts.push(L(`${formatTokenCount(defMax)} out`, `${formatTokenCount(defMax)} 输出`));
+      const customSuffix = model?.has_override ? L(" · Custom", " · 已自定义") : "";
+      hintEl.textContent = L(`Default: ${parts.join(" / ")}${customSuffix}`, `默认：${parts.join(" / ")}${customSuffix}`);
+      metaEl.hidden = false;
+      resetBtn.hidden = !differsFromDefault;
+    }
+
+    function syncPiModelLimitFields() {
+      const ctxEl = $("pi-context-window");
+      const maxEl = $("pi-max-tokens");
+      if (!ctxEl || !maxEl) return;
+      const { model } = getSelectedPiModelInfo();
+      const effCtx = typeof model?.context_window === "number" ? model.context_window : null;
+      const effMax = typeof model?.max_tokens === "number" ? model.max_tokens : null;
+      const defCtx = typeof model?.default_context_window === "number" ? model.default_context_window : effCtx;
+      const defMax = typeof model?.default_max_tokens === "number" ? model.default_max_tokens : effMax;
+      ctxEl.value = effCtx !== null ? String(effCtx) : "";
+      maxEl.value = effMax !== null ? String(effMax) : "";
+      ctxEl.placeholder = defCtx !== null ? String(defCtx) : L("Default", "默认");
+      maxEl.placeholder = defMax !== null ? String(defMax) : L("Default", "默认");
+      updatePiLimitsHint(model);
+    }
+
     function syncPiProviderFields() {
       const providers = Array.isArray(piCatalog?.providers) ? piCatalog.providers : [];
       const selectedId = $("pi-provider").value;
@@ -4574,6 +4653,7 @@
         ? L("Saved (leave blank to keep)", "已保存，留空不变")
         : L("Enter API Key", "输入 API Key");
       $("btn-pi-clear-key").disabled = !provider?.has_stored_key;
+      syncPiModelLimitFields();
     }
 
     function renderPiCustomProviders() {
@@ -4605,6 +4685,15 @@
               ? L("Saved (leave blank to keep)", "已保存，留空不变")
               : L("Enter API Key", "输入 API Key");
             $("pi-custom-models").value = (p.models || []).map((m) => m.id).join(", ");
+            const firstCustomModel = Array.isArray(p.models) && p.models.length > 0 ? p.models[0] : null;
+            if ($("pi-custom-context-window")) {
+              const cw = firstCustomModel?.context_window ?? firstCustomModel?.contextWindow ?? null;
+              $("pi-custom-context-window").value = typeof cw === "number" && cw > 0 ? String(cw) : "";
+            }
+            if ($("pi-custom-max-tokens")) {
+              const mt = firstCustomModel?.max_tokens ?? firstCustomModel?.maxTokens ?? null;
+              $("pi-custom-max-tokens").value = typeof mt === "number" && mt > 0 ? String(mt) : "";
+            }
             $("pi-custom-provider-drawer").open = true;
           });
 
@@ -6754,6 +6843,45 @@
     });
 
     $("pi-provider").addEventListener("change", syncPiProviderFields);
+    if ($("pi-model")) {
+      $("pi-model").addEventListener("change", syncPiModelLimitFields);
+    }
+    if ($("pi-model-custom")) {
+      $("pi-model-custom").addEventListener("input", syncPiModelLimitFields);
+    }
+    if ($("pi-context-window")) {
+      $("pi-context-window").addEventListener("input", () => updatePiLimitsHint(getSelectedPiModelInfo().model));
+    }
+    if ($("pi-max-tokens")) {
+      $("pi-max-tokens").addEventListener("input", () => updatePiLimitsHint(getSelectedPiModelInfo().model));
+    }
+    if ($("btn-pi-reset-limits")) {
+      $("btn-pi-reset-limits").addEventListener("click", async () => {
+        const { provider, model, modelId } = getSelectedPiModelInfo();
+        const defCtx = typeof model?.default_context_window === "number" ? model.default_context_window : model?.context_window ?? null;
+        const defMax = typeof model?.default_max_tokens === "number" ? model.default_max_tokens : model?.max_tokens ?? null;
+        if ($("pi-context-window")) $("pi-context-window").value = defCtx !== null ? String(defCtx) : "";
+        if ($("pi-max-tokens")) $("pi-max-tokens").value = defMax !== null ? String(defMax) : "";
+        updatePiLimitsHint(model);
+        if (model?.has_override && provider?.id && modelId) {
+          $("btn-pi-reset-limits").disabled = true;
+          try {
+            const res = await api("pi/config", "PUT", {
+              default_provider: provider.id,
+              default_model: modelId,
+              context_window: null,
+              max_tokens: null,
+            });
+            applyPiConfigResponse(res);
+            notice(L("Model context & output limits reset to default", "已恢复该模型的默认上下文与输出预算"));
+          } catch (err) {
+            notice(L(`Failed to reset limits: ${formatError(err)}`, `恢复默认限制失败：${formatError(err)}`), true);
+          } finally {
+            $("btn-pi-reset-limits").disabled = false;
+          }
+        }
+      });
+    }
 
     $("pi-config-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -6763,6 +6891,8 @@
       const thinking = $("pi-thinking").value || "medium";
       const rawTimeout = ($("pi-timeout")?.value ?? "").trim();
       const timeoutSec = rawTimeout === "" ? 0 : Number(rawTimeout);
+      const rawCtxWin = ($("pi-context-window")?.value ?? "").trim();
+      const rawMaxTok = ($("pi-max-tokens")?.value ?? "").trim();
       const apiKey = ($("pi-api-key").value || "").trim();
 
       if (!provider || !model) {
@@ -6773,13 +6903,46 @@
         notice(L("Timeout must be between 0 and 86400 seconds (0 = unlimited)", "超时时间须在 0 到 86400 秒之间（0 表示不限时）"), true);
         return;
       }
+      let ctxWinVal = undefined;
+      if (rawCtxWin !== "") {
+        const n = Number(rawCtxWin);
+        if (!Number.isFinite(n) || n < 1024 || n > 10000000) {
+          notice(L("Context window must be between 1,024 and 10,000,000 tokens", "上下文长度须在 1,024 到 10,000,000 tokens 之间"), true);
+          return;
+        }
+        ctxWinVal = Math.round(n);
+      }
+      let maxTokVal = undefined;
+      if (rawMaxTok !== "") {
+        const n = Number(rawMaxTok);
+        if (!Number.isFinite(n) || n < 256 || n > 2000000) {
+          notice(L("Max output tokens must be between 256 and 2,000,000", "输出预算须在 256 到 2,000,000 tokens 之间"), true);
+          return;
+        }
+        maxTokVal = Math.round(n);
+      }
+      if (ctxWinVal !== undefined && maxTokVal !== undefined && maxTokVal > ctxWinVal) {
+        notice(L("Max output tokens cannot exceed context window", "输出预算不能大于上下文长度"), true);
+        return;
+      }
 
+      const selectedModelInfo = getSelectedPiModelInfo().model;
       const body = {
         default_provider: provider,
         default_model: model,
         default_thinking_level: thinking,
         chat_timeout_seconds: Math.round(timeoutSec),
       };
+      if (ctxWinVal !== undefined) {
+        body.context_window = ctxWinVal;
+      } else if (selectedModelInfo?.has_override) {
+        body.context_window = null;
+      }
+      if (maxTokVal !== undefined) {
+        body.max_tokens = maxTokVal;
+      } else if (selectedModelInfo?.has_override) {
+        body.max_tokens = null;
+      }
       if (apiKey) {
         body.provider_auth = { provider, api_key: apiKey };
       }
@@ -6832,7 +6995,34 @@
       const baseUrl = ($("pi-custom-base-url").value || "").trim();
       const apiType = $("pi-custom-api").value || "openai-completions";
       const apiKey = ($("pi-custom-api-key").value || "").trim();
-      const models = parseCustomModelsInput($("pi-custom-models").value);
+      const rawCustomCtx = ($("pi-custom-context-window")?.value ?? "").trim();
+      const rawCustomMax = ($("pi-custom-max-tokens")?.value ?? "").trim();
+      let customCtx = null;
+      let customMax = null;
+      if (rawCustomCtx !== "") {
+        const n = Number(rawCustomCtx);
+        if (!Number.isFinite(n) || n < 1024 || n > 10000000) {
+          notice(L("Context window must be between 1,024 and 10,000,000 tokens", "上下文长度须在 1,024 到 10,000,000 tokens 之间"), true);
+          return;
+        }
+        customCtx = Math.round(n);
+      }
+      if (rawCustomMax !== "") {
+        const n = Number(rawCustomMax);
+        if (!Number.isFinite(n) || n < 256 || n > 2000000) {
+          notice(L("Max output tokens must be between 256 and 2,000,000", "输出预算须在 256 到 2,000,000 tokens 之间"), true);
+          return;
+        }
+        customMax = Math.round(n);
+      }
+      if ((customCtx ?? 128000) < (customMax ?? 16384)) {
+        notice(L("Max output tokens cannot exceed context window", "输出预算不能大于上下文长度"), true);
+        return;
+      }
+      const models = parseCustomModelsInput($("pi-custom-models").value, {
+        contextWindow: customCtx,
+        maxTokens: customMax,
+      });
 
       if (!id || !baseUrl || models.length === 0) {
         notice(L("Please enter Provider ID, Base URL, and models", "请填写提供商 ID、Base URL 和模型列表"), true);
@@ -6851,6 +7041,8 @@
         $("pi-custom-api-key").value = "";
         $("pi-custom-api-key").placeholder = L("Enter API Key", "输入 API Key");
         $("pi-custom-models").value = "";
+        if ($("pi-custom-context-window")) $("pi-custom-context-window").value = "";
+        if ($("pi-custom-max-tokens")) $("pi-custom-max-tokens").value = "";
         applyPiConfigResponse(res);
         notice(L(`Saved custom provider: ${id}`, `已保存自定义提供商：${id}`));
       } catch (err) {

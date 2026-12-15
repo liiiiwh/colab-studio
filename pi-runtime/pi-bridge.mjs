@@ -17,6 +17,44 @@ const SUPPORTED_APIS = [
   "google-generative-ai",
 ];
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const DEFAULT_CUSTOM_CONTEXT_WINDOW = 128000;
+const DEFAULT_CUSTOM_MAX_TOKENS = 16384;
+const MIN_CONTEXT_WINDOW = 1024;
+const MAX_CONTEXT_WINDOW = 10000000;
+const MIN_MAX_TOKENS = 256;
+const MAX_MAX_TOKENS = 2000000;
+
+function parseTokenLimit(raw, fieldLabel, minVal, maxVal) {
+  if (raw === undefined) return { provided: false, value: undefined };
+  if (raw === null || raw === "") return { provided: true, value: null };
+  if (typeof raw === "boolean") {
+    return { ok: false, error: `${fieldLabel} must be an integer between ${minVal} and ${maxVal}.` };
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < minVal || num > maxVal) {
+    return { ok: false, error: `${fieldLabel} must be between ${minVal} and ${maxVal}.` };
+  }
+  return { provided: true, value: Math.round(num) };
+}
+
+function isEmptyProviderEntry(entry) {
+  if (!entry || typeof entry !== "object") return true;
+  const hasModels = Array.isArray(entry.models) && entry.models.length > 0;
+  const hasOverrides =
+    entry.modelOverrides && typeof entry.modelOverrides === "object" && Object.keys(entry.modelOverrides).length > 0;
+  const hasHeaders = entry.headers && typeof entry.headers === "object" && Object.keys(entry.headers).length > 0;
+  const hasCompat = entry.compat && typeof entry.compat === "object" && Object.keys(entry.compat).length > 0;
+  return (
+    !hasModels &&
+    !hasOverrides &&
+    !hasHeaders &&
+    !hasCompat &&
+    !entry.baseUrl &&
+    !entry.apiKey &&
+    !entry.oauth &&
+    entry.authHeader === undefined
+  );
+}
 
 function readJsonFile(filePath, fallback) {
   try {
@@ -86,6 +124,12 @@ async function buildCatalog(agentDir) {
     rawModels && typeof rawModels.providers === "object" && rawModels.providers
       ? rawModels.providers
       : {};
+  const hasAnyModelOverrides = Object.values(rawProviders).some(
+    (cfg) => cfg && typeof cfg === "object" && cfg.modelOverrides && Object.keys(cfg.modelOverrides).length > 0
+  );
+  const baseRuntime = hasAnyModelOverrides
+    ? await ModelRuntime.create({ allowModelNetwork: false })
+    : null;
 
   const providers = [];
   const configuredProviders = [];
@@ -95,6 +139,7 @@ async function buildCatalog(agentDir) {
     const status = modelRuntime.getProviderAuthStatus(pid) || {};
     const hasStoredKey = Boolean(rawAuth[pid] && rawAuth[pid].key);
     const customCfg = rawProviders[pid] || null;
+    const isCustom = Boolean(customCfg && customCfg.baseUrl && customCfg.models);
     const configured = Boolean(
       modelRuntime.hasConfiguredAuth(pid) ||
         status.configured ||
@@ -104,21 +149,50 @@ async function buildCatalog(agentDir) {
     if (configured) {
       configuredProviders.push(pid);
     }
-    const models = modelRuntime.getModels(pid).map((m) => ({
-      id: m.id,
-      name: m.name || m.id,
-      api: m.api || null,
-      reasoning: Boolean(m.reasoning),
-      context_window: typeof m.contextWindow === "number" ? m.contextWindow : null,
-      max_tokens: typeof m.maxTokens === "number" ? m.maxTokens : null,
-    }));
+    const models = modelRuntime.getModels(pid).map((m) => {
+      const overrideObj =
+        customCfg && customCfg.modelOverrides && typeof customCfg.modelOverrides === "object"
+          ? customCfg.modelOverrides[m.id] || null
+          : null;
+      const baseModel = !isCustom && overrideObj && baseRuntime ? baseRuntime.getModel(pid, m.id) : null;
+      const ctxWin = typeof m.contextWindow === "number" ? m.contextWindow : null;
+      const maxTok = typeof m.maxTokens === "number" ? m.maxTokens : null;
+      const defaultCtxWin = isCustom
+        ? DEFAULT_CUSTOM_CONTEXT_WINDOW
+        : typeof baseModel?.contextWindow === "number"
+          ? baseModel.contextWindow
+          : ctxWin;
+      const defaultMaxTok = isCustom
+        ? DEFAULT_CUSTOM_MAX_TOKENS
+        : typeof baseModel?.maxTokens === "number"
+          ? baseModel.maxTokens
+          : maxTok;
+      const hasOverride = isCustom
+        ? (ctxWin !== null && ctxWin !== DEFAULT_CUSTOM_CONTEXT_WINDOW) ||
+          (maxTok !== null && maxTok !== DEFAULT_CUSTOM_MAX_TOKENS)
+        : Boolean(
+            overrideObj &&
+              (typeof overrideObj.contextWindow === "number" || typeof overrideObj.maxTokens === "number")
+          );
+      return {
+        id: m.id,
+        name: m.name || m.id,
+        api: m.api || null,
+        reasoning: Boolean(m.reasoning),
+        context_window: ctxWin,
+        max_tokens: maxTok,
+        default_context_window: defaultCtxWin,
+        default_max_tokens: defaultMaxTok,
+        has_override: hasOverride,
+      };
+    });
 
     providers.push({
       id: pid,
       name: prov.name || (customCfg && customCfg.name) || pid,
       configured,
       has_stored_key: hasStoredKey || Boolean(customCfg && customCfg.apiKey),
-      is_custom: Boolean(customCfg && customCfg.baseUrl && customCfg.models),
+      is_custom: isCustom,
       base_url: (customCfg && customCfg.baseUrl) || "",
       api: (customCfg && customCfg.api) || (models[0] && models[0].api) || "",
       models,
@@ -133,6 +207,9 @@ async function buildCatalog(agentDir) {
 
   const customProvidersView = {};
   for (const [pid, cfg] of Object.entries(rawProviders)) {
+    if (!cfg || typeof cfg !== "object" || (!cfg.baseUrl && !(Array.isArray(cfg.models) && cfg.models.length > 0))) {
+      continue;
+    }
     const clean = sanitizeCustomProviderForView(pid, cfg);
     if (clean) customProvidersView[pid] = clean;
   }
@@ -254,8 +331,14 @@ async function handleConfigure(req) {
           reasoning: Boolean(item.reasoning),
           input: ["text", "image"],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: Number(item.contextWindow) > 0 ? Number(item.contextWindow) : 128000,
-          maxTokens: Number(item.maxTokens) > 0 ? Number(item.maxTokens) : 16384,
+          contextWindow:
+            Number(item.contextWindow) >= MIN_CONTEXT_WINDOW && Number(item.contextWindow) <= MAX_CONTEXT_WINDOW
+              ? Math.round(Number(item.contextWindow))
+              : DEFAULT_CUSTOM_CONTEXT_WINDOW,
+          maxTokens:
+            Number(item.maxTokens) >= MIN_MAX_TOKENS && Number(item.maxTokens) <= MAX_MAX_TOKENS
+              ? Math.round(Number(item.maxTokens))
+              : DEFAULT_CUSTOM_MAX_TOKENS,
         });
       }
       if (cleanedModels.length > 0) {
@@ -266,9 +349,165 @@ async function handleConfigure(req) {
     writeJsonAtomic(modelsPath, rawModels, 0o600);
   }
 
-  // 3. Update settings.json via SettingsManager (preserving/updating chatTimeoutSeconds)
+  // 2b. Update per-model contextWindow / maxTokens limits (custom model or built-in modelOverrides)
+  const cwParsed = parseTokenLimit(req.context_window, "Context window", MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW);
+  if (cwParsed.ok === false) {
+    return { ok: false, code: "invalid_pi_config", error: cwParsed.error };
+  }
+  const mtParsed = parseTokenLimit(req.max_tokens, "Max output tokens", MIN_MAX_TOKENS, MAX_MAX_TOKENS);
+  if (mtParsed.ok === false) {
+    return { ok: false, code: "invalid_pi_config", error: mtParsed.error };
+  }
+  if (
+    cwParsed.provided &&
+    mtParsed.provided &&
+    cwParsed.value !== null &&
+    mtParsed.value !== null &&
+    mtParsed.value > cwParsed.value
+  ) {
+    return {
+      ok: false,
+      code: "invalid_pi_config",
+      error: "Max output tokens cannot exceed context window.",
+    };
+  }
+
   const settingsPath = path.join(agentDir, "settings.json");
   const prevSettings = readJsonFile(settingsPath, {});
+
+  if (cwParsed.provided || mtParsed.provided) {
+    const targetProvider =
+      (typeof req.default_provider === "string" && req.default_provider.trim()) ||
+      (typeof prevSettings.defaultProvider === "string" && prevSettings.defaultProvider.trim()) ||
+      "";
+    const targetModel =
+      (typeof req.default_model === "string" && req.default_model.trim()) ||
+      (typeof prevSettings.defaultModel === "string" && prevSettings.defaultModel.trim()) ||
+      "";
+    if (!targetProvider || !targetModel) {
+      return {
+        ok: false,
+        code: "invalid_pi_config",
+        error: "Select a provider and model before configuring context window or max output tokens.",
+      };
+    }
+
+    const rawModels = readJsonFile(modelsPath, {});
+    if (!rawModels.providers || typeof rawModels.providers !== "object") {
+      rawModels.providers = {};
+    }
+    const existingProv =
+      rawModels.providers[targetProvider] && typeof rawModels.providers[targetProvider] === "object"
+        ? { ...rawModels.providers[targetProvider] }
+        : {};
+    const customList = Array.isArray(existingProv.models) ? existingProv.models : null;
+    const customIdx = customList
+      ? customList.findIndex((m) => m && typeof m === "object" && m.id === targetModel)
+      : -1;
+
+    if (customIdx >= 0) {
+      const updatedModels = customList.map((m, idx) => {
+        if (idx !== customIdx) return m;
+        const nextModel = { ...m };
+        if (cwParsed.provided) {
+          nextModel.contextWindow = cwParsed.value === null ? DEFAULT_CUSTOM_CONTEXT_WINDOW : cwParsed.value;
+        }
+        if (mtParsed.provided) {
+          nextModel.maxTokens = mtParsed.value === null ? DEFAULT_CUSTOM_MAX_TOKENS : mtParsed.value;
+        }
+        return nextModel;
+      });
+      const nextCtx = updatedModels[customIdx].contextWindow;
+      const nextMax = updatedModels[customIdx].maxTokens;
+      if (typeof nextCtx === "number" && typeof nextMax === "number" && nextMax > nextCtx) {
+        return {
+          ok: false,
+          code: "invalid_pi_config",
+          error: `Max output tokens (${nextMax}) cannot exceed context window (${nextCtx}).`,
+        };
+      }
+      existingProv.models = updatedModels;
+      if (existingProv.modelOverrides && typeof existingProv.modelOverrides === "object") {
+        const nextOverrides = { ...existingProv.modelOverrides };
+        delete nextOverrides[targetModel];
+        if (Object.keys(nextOverrides).length > 0) {
+          existingProv.modelOverrides = nextOverrides;
+        } else {
+          delete existingProv.modelOverrides;
+        }
+      }
+      rawModels.providers[targetProvider] = existingProv;
+      writeJsonAtomic(modelsPath, rawModels, 0o600);
+    } else {
+      const baseRuntime = await ModelRuntime.create({ allowModelNetwork: false });
+      const baseModel = baseRuntime.getModel(targetProvider, targetModel);
+      const prevOverrides =
+        existingProv.modelOverrides && typeof existingProv.modelOverrides === "object"
+          ? { ...existingProv.modelOverrides }
+          : {};
+      const prevModelOverride =
+        prevOverrides[targetModel] && typeof prevOverrides[targetModel] === "object"
+          ? { ...prevOverrides[targetModel] }
+          : {};
+
+      const nextCtxEffective = cwParsed.provided
+        ? cwParsed.value === null
+          ? baseModel?.contextWindow ?? null
+          : cwParsed.value
+        : prevModelOverride.contextWindow ?? baseModel?.contextWindow ?? null;
+      const nextMaxEffective = mtParsed.provided
+        ? mtParsed.value === null
+          ? baseModel?.maxTokens ?? null
+          : mtParsed.value
+        : prevModelOverride.maxTokens ?? baseModel?.maxTokens ?? null;
+
+      if (
+        typeof nextCtxEffective === "number" &&
+        typeof nextMaxEffective === "number" &&
+        nextMaxEffective > nextCtxEffective
+      ) {
+        return {
+          ok: false,
+          code: "invalid_pi_config",
+          error: `Max output tokens (${nextMaxEffective}) cannot exceed context window (${nextCtxEffective}).`,
+        };
+      }
+
+      if (cwParsed.provided) {
+        if (cwParsed.value === null || (baseModel && cwParsed.value === baseModel.contextWindow)) {
+          delete prevModelOverride.contextWindow;
+        } else {
+          prevModelOverride.contextWindow = cwParsed.value;
+        }
+      }
+      if (mtParsed.provided) {
+        if (mtParsed.value === null || (baseModel && mtParsed.value === baseModel.maxTokens)) {
+          delete prevModelOverride.maxTokens;
+        } else {
+          prevModelOverride.maxTokens = mtParsed.value;
+        }
+      }
+
+      if (Object.keys(prevModelOverride).length > 0) {
+        prevOverrides[targetModel] = prevModelOverride;
+      } else {
+        delete prevOverrides[targetModel];
+      }
+      if (Object.keys(prevOverrides).length > 0) {
+        existingProv.modelOverrides = prevOverrides;
+      } else {
+        delete existingProv.modelOverrides;
+      }
+      if (isEmptyProviderEntry(existingProv)) {
+        delete rawModels.providers[targetProvider];
+      } else {
+        rawModels.providers[targetProvider] = existingProv;
+      }
+      writeJsonAtomic(modelsPath, rawModels, 0o600);
+    }
+  }
+
+  // 3. Update settings.json via SettingsManager (preserving/updating chatTimeoutSeconds)
   const prevTimeout = prevSettings.chatTimeoutSeconds;
   let nextTimeout = prevTimeout;
   if (req.chat_timeout_seconds !== undefined && req.chat_timeout_seconds !== null) {

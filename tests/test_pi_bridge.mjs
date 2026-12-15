@@ -110,6 +110,112 @@ test("pi-bridge configure persists native auth.json, settings.json, and custom m
   }
 });
 
+test("pi-bridge configure supports per-model context_window and max_tokens overrides and clean reset", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-limits-"));
+  try {
+    const cat0 = runBridge({ cmd: "catalog", agent_dir: tmp });
+    assert.equal(cat0.ok, true);
+    const deepseek0 = cat0.providers.find((p) => p.id === "deepseek");
+    assert.ok(deepseek0, "deepseek provider should exist in catalog");
+    const flash0 = deepseek0.models.find((m) => m.id === "deepseek-flash");
+    assert.ok(flash0, "deepseek-flash should exist in catalog");
+    const origCtx = flash0.context_window;
+    const origMax = flash0.max_tokens;
+    assert.ok(origCtx > 0 && origMax > 0);
+    assert.equal(flash0.default_context_window, origCtx);
+    assert.equal(flash0.default_max_tokens, origMax);
+    assert.equal(flash0.has_override, false);
+
+    // Override context_window & max_tokens on built-in model via native modelOverrides
+    const res1 = runBridge({
+      cmd: "configure",
+      agent_dir: tmp,
+      default_provider: "deepseek",
+      default_model: "deepseek-flash",
+      context_window: 256000,
+      max_tokens: 65536,
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.models_error, null);
+    const deepseek1 = res1.providers.find((p) => p.id === "deepseek");
+    assert.equal(deepseek1.is_custom, false, "override-only built-in provider must not be marked custom");
+    assert.equal(res1.custom_providers.deepseek, undefined, "override-only built-in provider must not appear in custom_providers");
+    const flash1 = deepseek1.models.find((m) => m.id === "deepseek-flash");
+    assert.equal(flash1.context_window, 256000);
+    assert.equal(flash1.max_tokens, 65536);
+    assert.equal(flash1.default_context_window, origCtx);
+    assert.equal(flash1.default_max_tokens, origMax);
+    assert.equal(flash1.has_override, true);
+
+    // Reject max_tokens > context_window
+    const bad = runBridge({
+      cmd: "configure",
+      agent_dir: tmp,
+      default_provider: "deepseek",
+      default_model: "deepseek-flash",
+      context_window: 32768,
+      max_tokens: 65536,
+    });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.code, "invalid_pi_config");
+
+    // Reset back to built-in defaults via null removes empty modelOverrides cleanly
+    const resReset = runBridge({
+      cmd: "configure",
+      agent_dir: tmp,
+      default_provider: "deepseek",
+      default_model: "deepseek-flash",
+      context_window: null,
+      max_tokens: null,
+    });
+    assert.equal(resReset.ok, true);
+    assert.equal(resReset.models_error, null);
+    const flashReset = resReset.providers.find((p) => p.id === "deepseek").models.find((m) => m.id === "deepseek-flash");
+    assert.equal(flashReset.context_window, origCtx);
+    assert.equal(flashReset.max_tokens, origMax);
+    assert.equal(flashReset.has_override, false);
+    const rawModelsAfter = JSON.parse(fs.readFileSync(path.join(tmp, "models.json"), "utf8"));
+    assert.equal(rawModelsAfter.providers.deepseek, undefined);
+
+    // Custom provider model limits update directly in models[]
+    const resCustom = runBridge({
+      cmd: "configure",
+      agent_dir: tmp,
+      custom_provider: {
+        id: "local-vllm",
+        name: "Local vLLM",
+        baseUrl: "http://127.0.0.1:8000/v1",
+        api: "openai-completions",
+        apiKey: "sk-local-123",
+        models: [{ id: "qwen3-coder", name: "Qwen3 Coder", contextWindow: 131072, maxTokens: 32768 }],
+      },
+      default_provider: "local-vllm",
+      default_model: "qwen3-coder",
+    });
+    assert.equal(resCustom.ok, true);
+    assert.equal(resCustom.models_error, null);
+    let cm = resCustom.providers.find((p) => p.id === "local-vllm").models[0];
+    assert.equal(cm.context_window, 131072);
+    assert.equal(cm.max_tokens, 32768);
+
+    const resCustomUpd = runBridge({
+      cmd: "configure",
+      agent_dir: tmp,
+      default_provider: "local-vllm",
+      default_model: "qwen3-coder",
+      context_window: 262144,
+      max_tokens: 65536,
+    });
+    assert.equal(resCustomUpd.ok, true);
+    assert.equal(resCustomUpd.models_error, null);
+    cm = resCustomUpd.providers.find((p) => p.id === "local-vllm").models[0];
+    assert.equal(cm.context_window, 262144);
+    assert.equal(cm.max_tokens, 65536);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("pi-bridge chat fails visibly with pi_model_not_configured when no credentials exist", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-chat-"));
   try {

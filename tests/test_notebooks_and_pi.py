@@ -1995,6 +1995,41 @@ STATE["pipe"] = None
         with self.assertRaises(hub.HubError):
             hub.inspect_github_file("huggingface/diffusers", "../secret")
 
+    def test_pi_configure_validates_context_window_and_max_tokens(self):
+        seen_payloads = []
+
+        def fake_bridge(payload, **_kw):
+            seen_payloads.append(payload)
+            return {"ok": True, "settings": {}, "providers": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = notebooks.NotebookStore(root / "notebooks-limits")
+            assistant = pi_agent.PiAssistant(store, root / "pi-limits", bridge_runner=fake_bridge)
+
+            assistant.configure({
+                "default_provider": "deepseek",
+                "default_model": "deepseek-flash",
+                "context_window": 256000,
+                "max_tokens": 65536,
+            })
+            self.assertEqual(seen_payloads[-1]["context_window"], 256000)
+            self.assertEqual(seen_payloads[-1]["max_tokens"], 65536)
+
+            assistant.configure({"context_window": "", "max_tokens": None})
+            self.assertIsNone(seen_payloads[-1]["context_window"])
+            self.assertIsNone(seen_payloads[-1]["max_tokens"])
+
+            with self.assertRaises(Problem) as ctx:
+                assistant.configure({"context_window": 32000, "max_tokens": 64000})
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "invalid_pi_config")
+
+            with self.assertRaises(Problem) as ctx2:
+                assistant.configure({"context_window": 100})
+            self.assertEqual(ctx2.exception.status, 400)
+            self.assertEqual(ctx2.exception.code, "invalid_pi_config")
+
 
 if __name__ == "__main__":
     unittest.main()
