@@ -22,6 +22,7 @@ except Exception:  # pragma: no cover - defensive fallback when google-auth is a
 
 _DRIVE_NET_ERRORS = (requests.RequestException, _GoogleTransportError)
 
+import colab_backend
 import runners
 from colab_backend import Problem, is_valid_gpu_accelerator, redact_secrets
 
@@ -159,7 +160,8 @@ class DriveStateManager:
         self._timeout = timeout
         self._lock = Lock()
         self._folder_cache: dict[tuple[str, str], str] = {}
-        self._quota_project: str | None = None
+        init_qp = self._read_raw_settings().get("drive_quota_project")
+        self._quota_project: str | None = init_qp.strip() if isinstance(init_qp, str) and init_qp.strip() else None
         self.last_sync = self._load_sync_status()
 
     def _load_sync_status(self) -> dict:
@@ -204,6 +206,7 @@ class DriveStateManager:
             "use_drive_cache": False,
             "save_outputs_to_drive": True,
             "drive_cache_dir": runners.DEFAULT_DRIVE_CACHE_DIR,
+            "drive_quota_project": None,
             "ui_locale": DEFAULT_LOCALE,
             "pi_auto_gpu_test": True,
             "pi_auto_diagnose": True,
@@ -237,6 +240,7 @@ class DriveStateManager:
             "use_drive_cache": bool(raw.get("use_drive_cache", False)),
             "save_outputs_to_drive": bool(raw.get("save_outputs_to_drive", True)),
             "drive_cache_dir": raw.get("drive_cache_dir") or runners.DEFAULT_DRIVE_CACHE_DIR,
+            "drive_quota_project": raw.get("drive_quota_project") or None,
             "ui_locale": ui_locale,
             "pi_auto_gpu_test": bool(raw.get("pi_auto_gpu_test", True)),
             "pi_auto_diagnose": bool(raw.get("pi_auto_diagnose", True)),
@@ -294,6 +298,19 @@ class DriveStateManager:
                     cur["ui_locale"] = "zh"
                 else:
                     raise Problem(400, f"Unsupported UI locale: {raw_loc}")
+            if "drive_quota_project" in patch:
+                raw_qp = patch["drive_quota_project"]
+                if raw_qp is None or raw_qp == "":
+                    cur["drive_quota_project"] = None
+                    self._quota_project = None
+                    colab_backend.set_persisted_quota_project(None)
+                elif isinstance(raw_qp, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{1,127}", raw_qp.strip()):
+                    clean_qp = raw_qp.strip()
+                    cur["drive_quota_project"] = clean_qp
+                    self._quota_project = clean_qp
+                    colab_backend.set_persisted_quota_project(clean_qp)
+                else:
+                    raise Problem(400, "Drive 配额项目 ID 格式无效。")
             if "hf_token" in patch:
                 tok = patch["hf_token"]
                 if tok is None or tok == "":
@@ -310,6 +327,31 @@ class DriveStateManager:
             sync_res = self.push_settings(session)
         return self.get_settings(), sync_res
 
+    def get_quota_project(self) -> str | None:
+        return self._quota_project
+
+    def set_quota_project(self, project_id: str | None, *, persist: bool = True) -> str | None:
+        clean = project_id.strip() if isinstance(project_id, str) else ""
+        if clean and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{1,127}", clean):
+            return self._quota_project
+        val = clean or None
+        self._quota_project = val
+        colab_backend.set_persisted_quota_project(val)
+        if persist:
+            try:
+                with self._lock:
+                    cur = self._read_raw_settings()
+                    if cur.get("drive_quota_project") != val:
+                        cur["drive_quota_project"] = val
+                        _write_bytes_atomic(
+                            self.settings_path,
+                            json.dumps(cur, ensure_ascii=False, indent=2).encode("utf-8"),
+                            0o600,
+                        )
+            except OSError as exc:
+                logger.warning("Failed to persist drive_quota_project: %s", exc)
+        return val
+
     def _quota_headers(self, extra: dict | None = None) -> dict[str, str]:
         hdrs = dict(extra or {})
         if self._quota_project:
@@ -319,6 +361,20 @@ class DriveStateManager:
     def _discover_quota_project(self, session) -> str | None:
         try:
             resp = session.get(CRM_PROJECTS_URL, params={"pageSize": 20}, timeout=self._timeout)
+        except _GoogleRefreshError as exc:
+            raise Problem(
+                401,
+                "Google 授权已失效，请重新关联 Google 账号。",
+                code="auth_expired",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        except _DRIVE_NET_ERRORS as exc:
+            raise Problem(
+                503,
+                "无法连接 Google Cloud（cloudresourcemanager.googleapis.com）自动发现 Drive 配额项目，请检查网络或代理规则后重试。",
+                code="drive_network_error",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
         except Exception:
             return None
         if not getattr(resp, "ok", False):
@@ -345,7 +401,7 @@ class DriveStateManager:
             except Exception:
                 continue
             if getattr(probe, "ok", False):
-                self._quota_project = pid
+                self.set_quota_project(pid, persist=True)
                 return pid
         first_pid = active_pids[0]
         enable_url = f"https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project={first_pid}"
@@ -380,6 +436,8 @@ class DriveStateManager:
                 detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
             ) from exc
         if self._is_quota_or_disabled_403(resp):
+            if self._quota_project:
+                self._quota_project = None
             discovered = self._discover_quota_project(session)
             if discovered:
                 try:
@@ -788,6 +846,11 @@ class DriveStateManager:
                         if not local_ts or remote_ts > local_ts:
                             merged = self._default_settings()
                             merged.update(remote_cfg)
+                            if not merged.get("drive_quota_project") and local_cfg.get("drive_quota_project"):
+                                merged["drive_quota_project"] = local_cfg["drive_quota_project"]
+                            if isinstance(merged.get("drive_quota_project"), str) and merged["drive_quota_project"].strip():
+                                self._quota_project = merged["drive_quota_project"].strip()
+                                colab_backend.set_persisted_quota_project(self._quota_project)
                             _write_bytes_atomic(
                                 self.settings_path,
                                 json.dumps(merged, ensure_ascii=False, indent=2).encode("utf-8"),

@@ -417,6 +417,69 @@ class DriveStateSyncTests(unittest.TestCase):
             self.assertEqual(r_auth["code"], "auth_expired")
             self.assertTrue(b_auth.last_session.closed)
 
+    def test_quota_project_persists_across_restarts_and_crm_timeout_surfaces_503(self):
+        import colab_backend
+        import requests
+
+        class _FakeResp:
+            def __init__(self, status_code, payload=None, text=""):
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self._payload = payload
+                self.text = text or (json.dumps(payload) if payload is not None else "")
+
+            def json(self):
+                return self._payload
+
+        crm_calls = []
+
+        class _QuotaSession:
+            def __init__(self, *, fail_crm=False):
+                self.fail_crm = fail_crm
+
+            def get(self, url, params=None, headers=None, timeout=None):
+                hdrs = headers or {}
+                if url == drive_state.CRM_PROJECTS_URL:
+                    crm_calls.append(url)
+                    if self.fail_crm:
+                        raise requests.ConnectTimeout("timed out connecting to cloudresourcemanager")
+                    return _FakeResp(
+                        200,
+                        {"projects": [{"projectId": "proj-disabled", "lifecycleState": "ACTIVE"}, {"projectId": "proj-ok", "lifecycleState": "ACTIVE"}]},
+                    )
+                if hdrs.get("X-Goog-User-Project") == "proj-ok":
+                    return _FakeResp(200, {"files": []})
+                if hdrs.get("X-Goog-User-Project") == "proj-disabled":
+                    return _FakeResp(403, text="Google Drive API has not been used in project proj-disabled")
+                return _FakeResp(403, text="The drive.googleapis.com API requires a quota project")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            colab_backend.set_persisted_quota_project(None)
+            self.addCleanup(lambda: colab_backend.set_persisted_quota_project(None))
+
+            # 1. CRM timeout surfaces clear 503 drive_network_error (NOT false 403 permission denied!)
+            mgr0 = drive_state.DriveStateManager(p, p / "pi", p / "notebooks")
+            with self.assertRaises(colab_backend.Problem) as ctx:
+                mgr0._drive_get(_QuotaSession(fail_crm=True), drive_state.DRIVE_FILES_URL)
+            self.assertEqual(ctx.exception.status, 503)
+            self.assertEqual(ctx.exception.code, "drive_network_error")
+
+            # 2. First successful discovery persists drive_quota_project on disk
+            crm_calls.clear()
+            resp1 = mgr0._drive_get(_QuotaSession(fail_crm=False), drive_state.DRIVE_FILES_URL)
+            self.assertTrue(resp1.ok)
+            self.assertEqual(mgr0.get_quota_project(), "proj-ok")
+            self.assertEqual(colab_backend.get_persisted_quota_project(), "proj-ok")
+            self.assertEqual(len(crm_calls), 1)
+
+            # 3. New DriveStateManager after restart reuses persisted quota project with ZERO CRM calls!
+            mgr_restarted = drive_state.DriveStateManager(p, p / "pi", p / "notebooks")
+            self.assertEqual(mgr_restarted.get_quota_project(), "proj-ok")
+            resp2 = mgr_restarted._drive_get(_QuotaSession(fail_crm=True), drive_state.DRIVE_FILES_URL)
+            self.assertTrue(resp2.ok)
+            self.assertEqual(len(crm_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

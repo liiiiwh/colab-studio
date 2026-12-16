@@ -76,15 +76,37 @@ _CACHE_LOCK = threading.Lock()
 _CACHED_CREDS = None
 _CACHED_IDENTITY = None  # tuple[refresh_token, expires_monotonic, user_dict]
 _CACHED_QUOTA_PROJECT = None  # tuple[refresh_token, project_id]
+_PERSISTED_QUOTA_PROJECT = None  # str | None (loaded from studio-settings.json across restarts)
+_QUOTA_PROJECT_CALLBACK = None  # optional callable(project_id: str)
 _IDENTITY_TTL_SECONDS = 600.0
+_SAFE_QUOTA_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
+
+
+def set_persisted_quota_project(project_id):
+    global _PERSISTED_QUOTA_PROJECT
+    clean = project_id.strip() if isinstance(project_id, str) else ""
+    with _CACHE_LOCK:
+        _PERSISTED_QUOTA_PROJECT = clean if (clean and _SAFE_QUOTA_PROJECT_RE.fullmatch(clean)) else None
+
+
+def get_persisted_quota_project():
+    with _CACHE_LOCK:
+        return _PERSISTED_QUOTA_PROJECT
+
+
+def set_quota_project_callback(cb):
+    global _QUOTA_PROJECT_CALLBACK
+    with _CACHE_LOCK:
+        _QUOTA_PROJECT_CALLBACK = cb if callable(cb) else None
 
 
 def clear_credential_cache():
-    global _CACHED_CREDS, _CACHED_IDENTITY, _CACHED_QUOTA_PROJECT, _LIVE_GPU_CATALOG
+    global _CACHED_CREDS, _CACHED_IDENTITY, _CACHED_QUOTA_PROJECT, _PERSISTED_QUOTA_PROJECT, _LIVE_GPU_CATALOG
     with _CACHE_LOCK:
         _CACHED_CREDS = None
         _CACHED_IDENTITY = None
         _CACHED_QUOTA_PROJECT = None
+        _PERSISTED_QUOTA_PROJECT = None
         _LIVE_GPU_CATALOG = None
 
 
@@ -897,7 +919,7 @@ def drive_api_credentials(session):
     Never exposes the long-lived refresh_token. Used so Colab VMs can stream cached model files
     directly to/from Google Drive via Drive API v3 without per-VM browser OAuth (dfs_ephemeral).
     """
-    global _CACHED_QUOTA_PROJECT
+    global _CACHED_QUOTA_PROJECT, _PERSISTED_QUOTA_PROJECT
     creds = getattr(session, "credentials", None)
     if creds is None:
         raise Problem(401, "尚未关联 Google 账号，无法访问 Google Drive。", code="auth_required")
@@ -944,10 +966,11 @@ def drive_api_credentials(session):
 
     cache_key = getattr(creds, "refresh_token", None) or ""
     quota_project = None
-    if cache_key:
-        with _CACHE_LOCK:
-            if _CACHED_QUOTA_PROJECT and _CACHED_QUOTA_PROJECT[0] == cache_key:
-                quota_project = _CACHED_QUOTA_PROJECT[1]
+    with _CACHE_LOCK:
+        if cache_key and _CACHED_QUOTA_PROJECT and _CACHED_QUOTA_PROJECT[0] == cache_key:
+            quota_project = _CACHED_QUOTA_PROJECT[1]
+        elif _PERSISTED_QUOTA_PROJECT:
+            quota_project = _PERSISTED_QUOTA_PROJECT
 
     drive_files_url = "https://www.googleapis.com/drive/v3/files"
     if not quota_project:
@@ -996,9 +1019,17 @@ def drive_api_credentials(session):
                         continue
                     if getattr(p2, "ok", False):
                         quota_project = pid
-                        if cache_key:
-                            with _CACHE_LOCK:
+                        cb = None
+                        with _CACHE_LOCK:
+                            if cache_key:
                                 _CACHED_QUOTA_PROJECT = (cache_key, pid)
+                            _PERSISTED_QUOTA_PROJECT = pid
+                            cb = _QUOTA_PROJECT_CALLBACK
+                        if cb is not None:
+                            try:
+                                cb(pid)
+                            except Exception:
+                                pass
                         break
                 if not quota_project and active_pids:
                     first_pid = active_pids[0]
