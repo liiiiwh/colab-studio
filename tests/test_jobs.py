@@ -1775,6 +1775,47 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(latest_job["result"]["value"]["items"][0]["file"], "img_0001.png")
         self.assertEqual([a["name"] for a in latest_job["result"]["artifacts"]], ["ref_baseline.png", "img_0001.png"])
 
+    def test_stale_cleanup_pending_without_endpoint_or_gone_endpoint_unblocks_on_live_reconcile(self):
+        jid_no_ep = "a" * 32
+        jid_gone_ep = "b" * 32
+        with self.queue.changed:
+            self.queue.rows[jid_no_ep] = {
+                "id": jid_no_ep,
+                "status": "failed",
+                "resource_state": "cleanup_pending",
+                "endpoint": None,
+                "error": "本机服务意外中断；正在核实运行时释放状态。",
+                "logs": [],
+            }
+            self.queue.rows[jid_gone_ep] = {
+                "id": jid_gone_ep,
+                "status": "failed",
+                "resource_state": "cleanup_pending",
+                "endpoint": "m-s-already-gone",
+                "error": "本机服务意外中断；正在核实运行时释放状态。",
+                "logs": [],
+            }
+            self.queue.orphaned_endpoints.add("m-s-already-gone")
+            self.queue.save(self.queue.rows[jid_no_ep])
+            self.queue.save(self.queue.rows[jid_gone_ep])
+
+        # Before live check, submit is safely blocked with 409 cleanup_pending
+        with self.assertRaises(Problem) as ctx:
+            self.queue.submit(self._body(model="org/m1"))
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.code, "cleanup_pending")
+
+        # Live check confirms Colab has 0 live runtimes -> BOTH stale cleanup_pending rows auto-reconcile!
+        rt = self.queue.runtime_status(live=True)
+        self.assertEqual(rt["live_assignments"], [])
+        self.assertEqual(rt["orphaned_endpoints"], [])
+        self.assertEqual(self.queue.rows[jid_no_ep]["resource_state"], "not_acquired")
+        self.assertEqual(self.queue.rows[jid_gone_ep]["resource_state"], "released")
+
+        # Submitting a new job now succeeds immediately!
+        j_new = self._wait(self.queue.submit(self._body(model="org/m1")))
+        self.assertEqual(j_new["status"], "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()

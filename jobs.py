@@ -2616,6 +2616,38 @@ class Jobs:
                 self._persist_runtime_state()
         return detached
 
+    def _reconcile_cleanup_pending_locked(self, remaining_live_eps: set[str]) -> bool:
+        """Clear stale cleanup_pending jobs and orphaned endpoints confirmed absent from Colab."""
+        changed = False
+        for ep in list(self.orphaned_endpoints):
+            if ep not in remaining_live_eps:
+                self.orphaned_endpoints.discard(ep)
+                changed = True
+                rt = self.warm_runtimes.get(ep)
+                if rt is not None and rt.get("state") == "cleanup_pending":
+                    self.warm_runtimes.pop(ep, None)
+        for row in self.rows.values():
+            if row.get("resource_state") != "cleanup_pending":
+                continue
+            ep = row.get("endpoint")
+            if not ep:
+                row.update(resource_state="not_acquired", release_verified_at=utc())
+                self._clear_stale_release_warning(row)
+                self.save(row)
+                changed = True
+            elif ep not in remaining_live_eps:
+                row.update(resource_state="released", release_verified_at=utc())
+                self._clear_stale_release_warning(row)
+                self.save(row)
+                changed = True
+        has_pending = bool(self.orphaned_endpoints) or any(
+            r.get("resource_state") == "cleanup_pending" for r in self.rows.values()
+        )
+        if not has_pending and self.recovery_error:
+            self.recovery_error = None
+            changed = True
+        return changed
+
     def reconcile_live_assignments(
         self,
         live_items,
@@ -2736,6 +2768,8 @@ class Jobs:
                         self.warm_runtimes.pop(ep, None)
                         dirty = True
                         logger.info("Removed stale warm runtime %s no longer listed by Colab", ep)
+                if self._reconcile_cleanup_pending_locked(live_ep_set):
+                    dirty = True
 
             if dirty:
                 self._persist_runtime_state()
@@ -3102,9 +3136,13 @@ class Jobs:
                                 self.save(row)
                 except Exception as exc:
                     failed.append({"endpoint": ep, "error": redact_secrets(str(exc))})
-            if not failed:
-                with self.changed:
+            remaining_live = set(live_eps) - set(released)
+            with self.changed:
+                reconciled = self._reconcile_cleanup_pending_locked(remaining_live)
+                if not failed:
                     self.recovery_error = None
+                if reconciled:
+                    self._persist_runtime_state()
         finally:
             session.close()
         return {"released": released, "failed": failed, "skipped": skipped}
