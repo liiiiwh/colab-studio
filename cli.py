@@ -196,6 +196,19 @@ class ServiceController:
         local_key = os.environ.get("LOCAL_INFERENCE_KEY", "").strip()
         if local_key:
             env["LOCAL_INFERENCE_KEY"] = local_key
+        for proxy_var in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ):
+            proxy_val = os.environ.get(proxy_var, "").strip()
+            if proxy_val:
+                env[proxy_var] = proxy_val
         return {
             "Label": self.label,
             "ProgramArguments": [self.python_bin, str(self.root / "app.py"), "--port", str(port)],

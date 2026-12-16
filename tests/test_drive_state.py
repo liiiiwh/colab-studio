@@ -378,6 +378,45 @@ class DriveStateSyncTests(unittest.TestCase):
             names_after_2 = {c["name"] for c in mgr._drive_list_children(fake_drive, out_fid, mime_type=drive_state.FOLDER_MIME)}
             self.assertEqual(names_after_2, {j3, "manual-notes"})
 
+    def test_sync_best_effort_handles_google_auth_transport_and_refresh_errors(self):
+        class _DummySession:
+            def __init__(self, exc):
+                self._exc = exc
+                self.closed = False
+
+            def get(self, *args, **kwargs):
+                raise self._exc
+
+            def close(self):
+                self.closed = True
+
+        class _DummyBackend:
+            def __init__(self, exc):
+                self._exc = exc
+                self.last_session = None
+
+            def credentials(self):
+                self.last_session = _DummySession(self._exc)
+                return self.last_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            mgr = drive_state.DriveStateManager(p, p / "pi", p / "notebooks")
+
+            # TransportError during OAuth refresh must convert cleanly to drive_network_error (no uncaught crash)
+            b_net = _DummyBackend(drive_state._GoogleTransportError("Connection reset by peer"))
+            r_net = mgr.sync_best_effort(b_net, lambda s: mgr._drive_get(s, drive_state.DRIVE_FILES_URL))
+            self.assertFalse(r_net["ok"])
+            self.assertEqual(r_net["code"], "drive_network_error")
+            self.assertTrue(b_net.last_session.closed)
+
+            # RefreshError must convert cleanly to auth_expired
+            b_auth = _DummyBackend(drive_state._GoogleRefreshError("invalid_grant"))
+            r_auth = mgr.sync_best_effort(b_auth, lambda s: mgr._drive_get(s, drive_state.DRIVE_FILES_URL))
+            self.assertFalse(r_auth["ok"])
+            self.assertEqual(r_auth["code"], "auth_expired")
+            self.assertTrue(b_auth.last_session.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

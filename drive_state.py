@@ -11,6 +11,16 @@ from threading import Lock
 from uuid import uuid4
 
 import requests
+try:
+    from google.auth.exceptions import RefreshError as _GoogleRefreshError, TransportError as _GoogleTransportError
+except Exception:  # pragma: no cover - defensive fallback when google-auth is absent
+    class _GoogleRefreshError(Exception):
+        pass
+
+    class _GoogleTransportError(Exception):
+        pass
+
+_DRIVE_NET_ERRORS = (requests.RequestException, _GoogleTransportError)
 
 import runners
 from colab_backend import Problem, is_valid_gpu_accelerator, redact_secrets
@@ -355,7 +365,14 @@ class DriveStateManager:
     def _drive_get(self, session, url: str, *, params=None, action: str = "drive_get"):
         try:
             resp = session.get(url, params=params, headers=self._quota_headers(), timeout=self._timeout)
-        except requests.RequestException as exc:
+        except _GoogleRefreshError as exc:
+            raise Problem(
+                401,
+                "Google 授权已失效，请重新关联 Google 账号。",
+                code="auth_expired",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        except _DRIVE_NET_ERRORS as exc:
             raise Problem(
                 503,
                 "无法连接 Google Drive，请检查网络后重试。",
@@ -367,7 +384,14 @@ class DriveStateManager:
             if discovered:
                 try:
                     resp = session.get(url, params=params, headers=self._quota_headers(), timeout=self._timeout)
-                except requests.RequestException as exc:
+                except _GoogleRefreshError as exc:
+                    raise Problem(
+                        401,
+                        "Google 授权已失效，请重新关联 Google 账号。",
+                        code="auth_expired",
+                        detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                    ) from exc
+                except _DRIVE_NET_ERRORS as exc:
                     raise Problem(
                         503,
                         "无法连接 Google Drive，请检查网络后重试。",
@@ -421,7 +445,14 @@ class DriveStateManager:
                 json={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
                 timeout=self._timeout,
             )
-        except requests.RequestException as exc:
+        except _GoogleRefreshError as exc:
+            raise Problem(
+                401,
+                "Google 授权已失效，请重新关联 Google 账号。",
+                code="auth_expired",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        except _DRIVE_NET_ERRORS as exc:
             raise Problem(
                 503,
                 "创建 Google Drive 目录失败，请检查网络后重试。",
@@ -466,7 +497,14 @@ class DriveStateManager:
                     data=body,
                     timeout=self._timeout,
                 )
-            except requests.RequestException as exc:
+            except _GoogleRefreshError as exc:
+                raise Problem(
+                    401,
+                    "Google 授权已失效，请重新关联 Google 账号。",
+                    code="auth_expired",
+                    detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                ) from exc
+            except _DRIVE_NET_ERRORS as exc:
                 raise Problem(
                     503,
                     f"更新 Google Drive 文件 {filename} 失败。",
@@ -489,7 +527,14 @@ class DriveStateManager:
                 data=body,
                 timeout=self._timeout,
             )
-        except requests.RequestException as exc:
+        except _GoogleRefreshError as exc:
+            raise Problem(
+                401,
+                "Google 授权已失效，请重新关联 Google 账号。",
+                code="auth_expired",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        except _DRIVE_NET_ERRORS as exc:
             raise Problem(
                 503,
                 f"上传 Google Drive 文件 {filename} 失败。",
@@ -513,7 +558,14 @@ class DriveStateManager:
                     headers=self._quota_headers(),
                     timeout=self._timeout,
                 )
-            except requests.RequestException as exc:
+            except _GoogleRefreshError as exc:
+                raise Problem(
+                    401,
+                    "Google 授权已失效，请重新关联 Google 账号。",
+                    code="auth_expired",
+                    detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+                ) from exc
+            except _DRIVE_NET_ERRORS as exc:
                 raise Problem(
                     503,
                     f"删除 Google Drive 文件 {filename} 失败。",
@@ -636,7 +688,14 @@ class DriveStateManager:
                 headers=self._quota_headers(),
                 timeout=self._timeout,
             )
-        except requests.RequestException as exc:
+        except _GoogleRefreshError as exc:
+            raise Problem(
+                401,
+                "Google 授权已失效，请重新关联 Google 账号。",
+                code="auth_expired",
+                detail=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            ) from exc
+        except _DRIVE_NET_ERRORS as exc:
             raise Problem(
                 503,
                 f"删除 Google Drive 目录 {label} 失败。",
@@ -932,6 +991,14 @@ class DriveStateManager:
         except Problem as exc:
             self._record_sync_status(ok=False, error=str(exc), code=exc.code, detail=exc.detail)
             return {"ok": False, "code": exc.code, "error": str(exc), "detail": exc.detail}
+        except _GoogleRefreshError as exc:
+            detail = redact_secrets(f"{type(exc).__name__}: {exc}")
+            self._record_sync_status(ok=False, error="Google 授权已失效，请重新关联 Google 账号。", code="auth_expired", detail=detail)
+            return {"ok": False, "code": "auth_expired", "error": "Google 授权已失效，请重新关联 Google 账号。", "detail": detail}
+        except _DRIVE_NET_ERRORS as exc:
+            detail = redact_secrets(f"{type(exc).__name__}: {exc}")
+            self._record_sync_status(ok=False, error="无法连接 Google Drive，请检查网络或代理设置后重试。", code="drive_network_error", detail=detail)
+            return {"ok": False, "code": "drive_network_error", "error": "无法连接 Google Drive，请检查网络或代理设置后重试。", "detail": detail}
         finally:
             if session is not None:
                 session.close()

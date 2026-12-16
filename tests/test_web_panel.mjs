@@ -5452,6 +5452,68 @@ test("Slice 41: ui_schema.hide_default_output hides redundant default Output/Art
   h.app.destroy();
 });
 
+test("Slice 42: transient 503 network outage preserves linked Google state, retries on boot, and auto-recovers in background", async () => {
+  let accountCallCount = 0;
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/account/status": {
+        status: 200,
+        data: {
+          previous: {
+            time: "2026-12-16T06:15:05Z",
+            identity_verified: true,
+            email: "user@example.com",
+            connected: false,
+            runtime_error: 503,
+          },
+          attempt: { time: "2026-12-16T06:15:05Z", status: 503 },
+        },
+      },
+      "GET /api/account": () => {
+        accountCallCount += 1;
+        if (accountCallCount === 1) {
+          return {
+            status: 503,
+            data: {
+              connected: false,
+              identity_verified: true,
+              email: "user@example.com",
+              error: "Unable to reach Google Colab",
+              blocker: { status: 503, error: "Unable to reach Google Colab" },
+            },
+          };
+        }
+        return {
+          status: 200,
+          data: {
+            connected: true,
+            identity_verified: true,
+            email: "user@example.com",
+            usage: { paid_compute_units_balance: 123.45 },
+            specs: [{ key: { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" }, eligible: true, vram_gb: 96 }],
+          },
+        };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  // 1. Even though previous.connected was false from a 503, boot MUST retry /api/account instead of sticking on Disconnected
+  assert.equal(accountCallCount, 1);
+  assert.ok(h.$("account-pill").textContent.includes("Network Error"), `Expected Network Error pill, got: ${h.$("account-pill").textContent}`);
+  assert.equal(h.$("google-first-banner").hidden, true, "Must NOT show Connect Google banner during transient 503 outage");
+
+  // 2. Manual refresh (or next quiet background retry) heals automatically when network returns
+  await h.$("detect").click();
+  assert.equal(accountCallCount, 2);
+  assert.ok(h.$("account-pill").textContent.includes("user@example.com"));
+  assert.ok(h.$("account-pill").textContent.includes("123.45 CU"));
+  assert.equal(h.$("google-first-banner").hidden, true);
+
+  h.app.destroy();
+});
+
 
 
 

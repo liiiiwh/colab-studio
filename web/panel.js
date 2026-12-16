@@ -1268,6 +1268,9 @@
     let runtimeState = null;
     let accountInfo = null;
     let accountUsageAt = 0;
+    let accountHadVerifiedIdentity = false;
+    let accountLastEmail = "";
+    let accountNetworkDegraded = false;
     let lastDriveSyncInfo = null;
     let localeUserToggled = false;
     setLocale(localStore?.getItem("panelLocale") || "en");
@@ -3223,16 +3226,36 @@
       }
     }
 
+    function isAccountAuthFailure(info, errStatus = null) {
+      const code = String(info?.code || "").trim().toLowerCase();
+      if (["not_authenticated", "auth_expired", "invalid_credentials"].includes(code)) return true;
+      if (info?.errors && typeof info.errors === "object" && info.errors.permission) return true;
+      const st = Number(errStatus || info?.blocker?.status || 0);
+      return st === 401 || st === 403 || st === 428;
+    }
+
     async function refreshAccountQuiet() {
-      if (!token || !accountInfo?.connected || accountQuietInFlight || destroyed) return;
+      if (!token || (!accountInfo?.connected && !accountNetworkDegraded) || accountQuietInFlight || destroyed) return;
       accountQuietInFlight = true;
       try {
         const fresh = await api("account");
         if (fresh && typeof fresh === "object" && fresh.connected) {
+          const recovered = accountNetworkDegraded;
+          accountNetworkDegraded = false;
+          accountHadVerifiedIdentity = true;
+          if (fresh.email) accountLastEmail = fresh.email;
           accountInfo = fresh;
           accountUsageAt = getNow();
           renderAccountWarnings(accountInfo.warnings);
+          if (recovered) {
+            populateSpecOptions(accountInfo.specs, {
+              minVramGb: getNotebookMinVramGb(activeNotebook),
+              keepSpec: getActiveSpecForNotebook(activeNotebook),
+            });
+            if (activeNotebook) applyNotebookSpecOptions(activeNotebook);
+          }
           renderAccountAndCuEta();
+          updateGoogleBanner(true);
         }
       } catch {
         // Ignore transient background poll errors; manual refresh surfaces errors visibly
@@ -3245,13 +3268,23 @@
       $("account-pill").textContent = L("Loading…", "读取中…");
       $("account-pill").className = "pill pill-muted";
       renderAccountWarnings(null);
+      let errStatus = null;
       try {
         accountInfo = await api("account");
         accountUsageAt = getNow();
       } catch (e) {
+        errStatus = e?.status || null;
         accountInfo = e.data && typeof e.data === "object" ? { ...e.data } : {};
+        if (!accountInfo.code && e?.code) accountInfo.code = e.code;
         if (!accountInfo.error) accountInfo.error = formatError(e);
         if (!accountInfo.detail && e.detail) accountInfo.detail = e.detail;
+      }
+
+      if (accountInfo.identity_verified || accountInfo.connected) {
+        accountHadVerifiedIdentity = true;
+      }
+      if (accountInfo.email) {
+        accountLastEmail = accountInfo.email;
       }
 
       renderAccountWarnings(accountInfo.warnings);
@@ -3264,6 +3297,7 @@
       }
 
       if (accountInfo.connected) {
+        accountNetworkDegraded = false;
         renderAccountAndCuEta();
         updateGoogleBanner(true);
         if (Array.isArray(accountInfo.adopted_endpoints) && accountInfo.adopted_endpoints.length > 0) {
@@ -3277,15 +3311,29 @@
           );
         }
       } else {
+        const authFailed = isAccountAuthFailure(accountInfo, errStatus);
+        const transientNet = !authFailed && (accountInfo.identity_verified || accountHadVerifiedIdentity);
+        const displayEmail = accountInfo.email || accountLastEmail || "";
         const errText = accountInfo.error
           ? formatError({ message: accountInfo.error, detail: accountInfo.detail })
           : L("Disconnected", "未连接");
-        $("account-pill").textContent = accountInfo.email
-          ? L(`${accountInfo.email} · Auth Needed`, `${accountInfo.email} · 需授权`)
-          : L("Disconnected", "未连接");
-        $("account-pill").className = "pill pill-warn";
-        renderAccountAndCuEta();
-        updateGoogleBanner(false);
+        if (transientNet) {
+          accountNetworkDegraded = true;
+          $("account-pill").textContent = displayEmail
+            ? L(`${displayEmail} · Network Error`, `${displayEmail} · 网络异常`)
+            : L("Network Error", "网络异常");
+          $("account-pill").className = "pill pill-warn";
+          renderAccountAndCuEta();
+          updateGoogleBanner(true);
+        } else {
+          accountNetworkDegraded = false;
+          $("account-pill").textContent = accountInfo.email
+            ? L(`${accountInfo.email} · Auth Needed`, `${accountInfo.email} · 需授权`)
+            : L("Disconnected", "未连接");
+          $("account-pill").className = "pill pill-warn";
+          renderAccountAndCuEta();
+          updateGoogleBanner(false);
+        }
         if (accountInfo.error) notice(errText, true);
       }
     }
@@ -3295,14 +3343,18 @@
         const { previous, attempt } = await api("account/status");
         const expired = attempt?.status === 401 && (!previous || attempt.time >= previous.time);
         if (expired) {
+          accountNetworkDegraded = false;
           $("account-pill").textContent = L("Auth Expired", "授权过期");
           $("account-pill").className = "pill pill-warn";
           updateGoogleBanner(false);
           return;
         }
-        if (previous?.identity_verified && previous.connected) {
+        if (previous?.identity_verified) {
+          accountHadVerifiedIdentity = true;
+          if (previous.email) accountLastEmail = previous.email;
           await refreshAccount();
         } else {
+          accountNetworkDegraded = false;
           $("account-pill").textContent = L("Disconnected", "未连接");
           $("account-pill").className = "pill pill-muted";
           updateGoogleBanner(false);
@@ -6323,8 +6375,8 @@
             if (bgPollTick % 20 === 0) {
               tasks.push(refreshSettings());
             }
-            if (accountInfo?.connected) {
-              const refreshEvery = hasActiveRuntimeActivity() ? 5 : 10;
+            if (accountInfo?.connected || accountNetworkDegraded) {
+              const refreshEvery = accountNetworkDegraded ? 3 : hasActiveRuntimeActivity() ? 5 : 10;
               if (bgPollTick % refreshEvery === 0) {
                 tasks.push(refreshAccountQuiet());
               }

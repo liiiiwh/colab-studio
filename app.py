@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -718,6 +718,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "time": checked,
                     "identity_verified": data["identity_verified"],
+                    "email": data.get("email"),
                     "connected": data["connected"],
                     "runtime_error": blocker.get("status"),
                     "positive_balance": bool(data.get("usage") and data["usage"].get("paid_compute_units_balance", 0) > 0),
@@ -1390,10 +1391,14 @@ def main():
 
     def _auto_drive_sync_loop():
         while not server._drive_sync_stop.is_set():
-            res = server.drive_state.sync_best_effort(
-                colab_backend,
-                lambda s: server.drive_state.reconcile_all(s, server.notebooks, ipynb_builder=notebooks.export_ipynb),
-            )
+            try:
+                res = server.drive_state.sync_best_effort(
+                    colab_backend,
+                    lambda s: server.drive_state.reconcile_all(s, server.notebooks, ipynb_builder=notebooks.export_ipynb),
+                )
+            except Exception as exc:
+                logger.warning("Auto Google Drive sync unexpected error (will retry): %s", redact_secrets(exc))
+                res = {"ok": False, "error": redact_secrets(str(exc))}
             if res.get("ok"):
                 _seed_hf_token_from_drive(server.drive_state, hub)
                 logger.info("Auto Google Drive sync completed: %s", res)
