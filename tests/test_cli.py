@@ -244,7 +244,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("0.1.0", out)
 
-    def test_build_plist_forwards_proxy_env_vars_when_present(self):
+    def test_build_plist_does_not_freeze_shell_proxy_env_vars(self):
         ctrl = self._ctrl(build="build-proxy")
         with mock.patch.dict(
             os.environ,
@@ -258,16 +258,8 @@ class CLITests(unittest.TestCase):
         ):
             pl = ctrl._build_plist(8870)
             env_vars = pl["EnvironmentVariables"]
-            self.assertEqual(env_vars["http_proxy"], "http://127.0.0.1:7890")
-            self.assertEqual(env_vars["https_proxy"], "http://127.0.0.1:7890")
-            self.assertEqual(env_vars["ALL_PROXY"], "socks5://127.0.0.1:7891")
-            self.assertEqual(env_vars["NO_PROXY"], "localhost,127.0.0.1")
-
-        clean_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
-        with mock.patch.dict(os.environ, clean_env, clear=True):
-            pl2 = ctrl._build_plist(8870)
-            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
-                self.assertNotIn(k, pl2["EnvironmentVariables"])
+            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+                self.assertNotIn(k, env_vars)
 
 
 if __name__ == "__main__":
