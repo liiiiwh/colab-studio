@@ -1706,38 +1706,24 @@
           return;
         }
 
-        const attachColdRuntimeControls = (bodyObj) => {
-          const matchedWarm = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
-          if (matchedWarm) return;
-          const autoMode = isAutoGpuSelected();
-          const reuseEp = getSelectedReuseEndpoint();
-          const reuseRt = reuseEp ? getSelectedReuseRuntime() : null;
-          const spec = getCurrentSpec();
-          const kaRaw = $("keep-alive")?.value ?? "";
-          bodyObj.keep_alive_seconds = kaRaw === "" ? -1 : Number(kaRaw);
-          bodyObj.use_drive_cache = Boolean($("use-drive-cache")?.checked);
-          bodyObj.save_outputs_to_drive = $("setting-save-outputs-to-drive")
-            ? $("setting-save-outputs-to-drive").checked
-            : true;
-          bodyObj.drive_cache_dir = ($("drive-cache-dir")?.value || "").trim() || DEFAULT_DRIVE_CACHE_DIR;
-          if (reuseEp) {
-            bodyObj.reuse_endpoint = reuseEp;
-            if (reuseRt?.spec) bodyObj.spec = reuseRt.spec;
-          } else if (autoMode) {
-            bodyObj.auto_gpu = true;
-            if (currentCandidateSpecs.length > 0) {
-              bodyObj.candidate_specs = currentCandidateSpecs;
-            }
-          } else if (spec) {
-            bodyObj.spec = spec;
-          }
-        };
+        const matchedWarm = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
+        if (!matchedWarm || matchedWarm.needs_kernel_restart) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 409,
+            code: "service_not_started",
+            error: L(
+              "Service is not started yet. Click Start Service first — interactive previews never auto-start GPUs.",
+              "服务尚未启动，请先点击「启动服务」启动 GPU；交互预览不会自动启动服务。"
+            ),
+          });
+          return;
+        }
 
         try {
           if (!targetJobId) {
-            // No interactive session job exists yet for this Notebook: bootstrap the first job automatically.
+            // Warm service is ready and no interactive session job exists yet: bootstrap on the warm GPU only.
             payload.async = true;
-            attachColdRuntimeControls(payload);
             const firstJob = await api(`notebooks/${encodeURIComponent(nbId)}/run`, "POST", payload);
             if (!firstJob?.id && firstJob?.job_id) firstJob.id = firstJob.job_id;
             if (!firstJob?.notebook_id) firstJob.notebook_id = nbId;
@@ -1781,7 +1767,6 @@
           if (cleanRefs && cleanRefs.length > 0) {
             payload.artifact_refs = cleanRefs;
           }
-          attachColdRuntimeControls(payload);
           const optimisticTarget = jobsList.find((j) => j.id === targetJobId) || null;
           if (optimisticTarget) {
             optimisticTarget.interacting = true;
@@ -1881,29 +1866,17 @@
         }
 
         const matchedWarm = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
-        if (!matchedWarm) {
-          const autoMode = isAutoGpuSelected();
-          const reuseEp = getSelectedReuseEndpoint();
-          const reuseRt = reuseEp ? getSelectedReuseRuntime() : null;
-          const spec = getCurrentSpec();
-          const kaRaw = $("keep-alive")?.value ?? "";
-          payload.keep_alive_seconds = kaRaw === "" ? -1 : Number(kaRaw);
-          payload.use_drive_cache = Boolean($("use-drive-cache")?.checked);
-          payload.save_outputs_to_drive = $("setting-save-outputs-to-drive")
-            ? $("setting-save-outputs-to-drive").checked
-            : true;
-          payload.drive_cache_dir = ($("drive-cache-dir")?.value || "").trim() || DEFAULT_DRIVE_CACHE_DIR;
-          if (reuseEp) {
-            payload.reuse_endpoint = reuseEp;
-            if (reuseRt?.spec) payload.spec = reuseRt.spec;
-          } else if (autoMode) {
-            payload.auto_gpu = true;
-            if (currentCandidateSpecs.length > 0) {
-              payload.candidate_specs = currentCandidateSpecs;
-            }
-          } else if (spec) {
-            payload.spec = spec;
-          }
+        if (!matchedWarm || matchedWarm.needs_kernel_restart) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 409,
+            code: "service_not_started",
+            error: L(
+              "Service is not started yet. Click Start Service first — interactive previews never auto-start GPUs.",
+              "服务尚未启动，请先点击「启动服务」启动 GPU；交互预览不会自动启动服务。"
+            ),
+          });
+          return;
         }
 
         try {

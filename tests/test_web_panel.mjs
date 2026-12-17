@@ -5578,6 +5578,20 @@ test("Slice 43: interacting state hides delete button and shows stop, queued job
         status: 200,
         data: { jobs: [jobQueued, jobRunning, jobInteracting, jobFailed], active_id: jobRunning.id, warm_runtimes: [] },
       },
+      "GET /api/runtime": {
+        status: 200,
+        data: {
+          runtimes: [
+            {
+              endpoint: "gpu-h3-warm",
+              notebook_id: "nb-h3",
+              gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+              spec: { accelerator: "G4", shape: "SHAPE_STANDARD" },
+              state: "idle",
+            },
+          ],
+        },
+      },
       [`POST /api/jobs/${jobFailed.id}/interact`]: () => {
         failedInteractCalls += 1;
         return { status: 400, data: { error: "should not interact with failed job" } };
@@ -5891,6 +5905,95 @@ test("Slice 46: sidebar Import .ipynb button imports shared tasks, selects them,
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(importedPayloads.length, 1, "Malformed file must not call backend");
   assert.ok(h.$("notice").textContent.includes("broken.ipynb"));
+
+  h.app.destroy();
+});
+
+test("Slice 47: interactive preview interact() and run() strictly refuse with 409 service_not_started when no warm GPU is running", async () => {
+  const nb = {
+    id: "nb-cold-preview",
+    title: "Qwen4 vLLM",
+    kind: "inference",
+    model: "org/qwen4",
+    runner: "custom",
+    recommended_gpu: "AUTO",
+    min_vram_gb: 80,
+    load_code: "pass",
+    run_code: "RESULT = {'ok': True}",
+    ui_schema: {
+      inputs: [],
+      hud: [],
+      output_type: "mixed",
+      preview_html: "<!doctype html><html><body><div id='app'>vLLM</div></body></html>",
+    },
+    chat_history: [],
+  };
+  let runCalls = 0;
+  let interactCalls = 0;
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "GET /api/jobs": { status: 200, data: { jobs: [], active_id: null, warm_runtimes: [] } },
+      "GET /api/runtime": { status: 200, data: { runtimes: [] } },
+      "POST /api/notebooks/nb-cold-preview/run": () => {
+        runCalls += 1;
+        return { status: 200, data: { id: "should-never-run" } };
+      },
+      "POST /api/jobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/interact": () => {
+        interactCalls += 1;
+        return { status: 200, data: { ok: true } };
+      },
+    }),
+  });
+  await h.app.boot();
+
+  const iframe = h.$("job-output-slot").querySelector("iframe.preview-frame");
+  assert.ok(iframe);
+  const frameId = iframe.src.split("#")[1];
+  const posted = [];
+  iframe.contentWindow = { postMessage(m) { posted.push(m); } };
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: { type: "colab-preview:ready", frameId },
+  });
+
+  // 1. preview interact() without a started warm GPU -> 409 service_not_started, 0 backend calls
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: {
+      type: "colab-preview:api-interact",
+      frameId,
+      reqId: "cold-interact",
+      payload: { values: { action: "status" } },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const repInteract = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "cold-interact");
+  assert.ok(repInteract && repInteract.ok === false);
+  assert.equal(repInteract.status, 409);
+  assert.equal(repInteract.code, "service_not_started");
+  assert.equal(runCalls, 0, "Preview interact must NEVER cold-start a GPU");
+  assert.equal(interactCalls, 0);
+
+  // 2. preview run() without a started warm GPU -> 409 service_not_started, 0 backend calls
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: {
+      type: "colab-preview:api-run",
+      frameId,
+      reqId: "cold-run",
+      payload: { values: { prompt: "hello" } },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const repRun = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "cold-run");
+  assert.ok(repRun && repRun.ok === false);
+  assert.equal(repRun.status, 409);
+  assert.equal(repRun.code, "service_not_started");
+  assert.equal(runCalls, 0, "Preview run must NEVER cold-start a GPU");
 
   h.app.destroy();
 });
