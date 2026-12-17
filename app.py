@@ -17,7 +17,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Event, Lock
 from urllib.parse import parse_qs, quote, urlsplit
 
 import colab_backend
@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.18"
+VERSION = "0.1.19"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -292,6 +292,87 @@ class Handler(BaseHTTPRequestHandler):
         if not raw_len or raw_len == "0":
             return {}
         return self.body(limit=limit)
+
+    def _raw_body(self, limit=MAX_INFER_BODY) -> bytes:
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len or raw_len == "0":
+            return b""
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise Problem(400, "无效的 Content-Length。") from None
+        if length < 0 or length > limit:
+            raise Problem(413, "请求大小超出限制。")
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _proxy_service_stream(
+        self,
+        jobs_mgr,
+        *,
+        notebook_id: str | None = None,
+        model: str | None = None,
+        method: str = "GET",
+        subpath: str = "/health",
+        raw_body: bytes = b"",
+        req_headers: dict | None = None,
+    ):
+        headers_sent = False
+        cancel_ev = Event()
+        client_gone = False
+
+        def _on_head(status_code: int, resp_headers: dict):
+            nonlocal headers_sent
+            if headers_sent:
+                return
+            headers_sent = True
+            self.close_connection = True
+            self.send_response(int(status_code or 200))
+            ct = None
+            extra = [("X-Accel-Buffering", "no"), ("Connection", "close")]
+            for k, v in (resp_headers or {}).items():
+                lk = str(k or "").lower()
+                if lk == "content-type":
+                    ct = str(v)
+                elif lk in ("x-request-id", "openai-model", "openai-processing-ms"):
+                    extra.append((str(k), str(v)))
+            self.send_header("Content-Type", ct or "application/octet-stream")
+            self._base_headers(extra)
+            self.end_headers()
+            try:
+                self.wfile.flush()
+            except OSError:
+                cancel_ev.set()
+
+        def _on_chunk(chunk: bytes):
+            nonlocal client_gone
+            if not chunk or client_gone:
+                return
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                client_gone = True
+                cancel_ev.set()
+
+        try:
+            jobs_mgr.stream_service_request(
+                notebook_id=notebook_id,
+                model=model,
+                method=method,
+                path=subpath,
+                headers=req_headers or {},
+                body=raw_body,
+                on_head=_on_head,
+                on_chunk=_on_chunk,
+                cancel_event=cancel_ev,
+            )
+        except Exception as exc:
+            if type(exc).__name__ == "Cancelled" or client_gone:
+                return
+            if headers_sent:
+                logger.debug("Streaming service proxy ended after headers sent: %s", redact_secrets(exc))
+                return
+            raise
 
     def _cookie_session(self):
         raw = self.headers.get("Cookie")
@@ -960,6 +1041,28 @@ class Handler(BaseHTTPRequestHandler):
                 {"notebook": nb, "imported": True, "drive_sync": sync_res, "preflight": preflight},
             )
 
+        svc_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})/service(/.*)?", path)
+        if svc_match:
+            nb_id = svc_match.group(1)
+            store.get(nb_id)
+            subpath = svc_match.group(2) or "/"
+            if parsed.query:
+                subpath = f"{subpath}?{parsed.query}"
+            req_h = {}
+            for hk in ("Content-Type", "Accept", "X-Request-Id"):
+                hv = self.headers.get(hk)
+                if hv:
+                    req_h[hk] = hv
+            raw_b = self._raw_body(MAX_INFER_BODY) if method in ("POST", "PUT", "PATCH", "DELETE") else b""
+            return self._proxy_service_stream(
+                s.jobs,
+                notebook_id=nb_id,
+                method=method,
+                subpath=subpath,
+                raw_body=raw_b,
+                req_headers=req_h,
+            )
+
         nb_match = re.fullmatch(
             r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})(?:/(start|run|chat|chat/reset|sync-drive|verify))?",
             path,
@@ -1347,9 +1450,29 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/models" and method == "GET":
             return self.send(200, s.jobs.openai_models())
         if path == "/v1/chat/completions" and method == "POST":
+            body = self.body(MAX_INFER_BODY)
+            svc_rt = s.jobs.resolve_openai_service_runtime(body.get("model"))
+            if svc_rt is not None and not body.get("colab"):
+                fwd_body = dict(body)
+                svc_model = svc_rt.get("service_model")
+                if svc_model and (
+                    not fwd_body.get("model")
+                    or str(fwd_body.get("model")).strip().lower() == str(svc_rt.get("loaded_model") or "").strip().lower()
+                ):
+                    fwd_body["model"] = svc_model
+                req_h = {"Content-Type": "application/json", "Accept": self.headers.get("Accept") or "*/*"}
+                return self._proxy_service_stream(
+                    s.jobs,
+                    notebook_id=svc_rt.get("notebook_id"),
+                    model=fwd_body.get("model"),
+                    method="POST",
+                    subpath="/v1/chat/completions",
+                    raw_body=json.dumps(fwd_body, ensure_ascii=False).encode("utf-8"),
+                    req_headers=req_h,
+                )
             return self.send(
                 200,
-                s.jobs.openai_chat_completions(self.body(MAX_INFER_BODY), source="api" if primary else "panel"),
+                s.jobs.openai_chat_completions(body, source="api" if primary else "panel"),
             )
 
         raise Problem(404, "地址不存在。")
@@ -1380,6 +1503,7 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = do_GET
     do_PUT = do_GET
     do_DELETE = do_GET
+    do_PATCH = do_GET
 
 
 def main():

@@ -1436,6 +1436,114 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(st_bad, 400)
         self.assertEqual(json.loads(raw_bad)["code"], "invalid_import_file")
 
+    def test_notebook_service_proxy_streaming_openai_and_hide_default_inputs(self):
+        import drive_state, notebooks, pi_agent
+
+        nb_dir = Path(self.tmp.name) / "notebooks_svc"
+        pi_dir = Path(self.tmp.name) / "pi_svc"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        self.server.drive_state.sync_best_effort = lambda backend, fn: {"ok": True, "skipped": True}
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+        # Create a Notebook with hide_default_inputs: true and custom preview_html
+        st_c, _, raw_c = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "vLLM Chat",
+                "kind": "custom",
+                "runner": "custom",
+                "model": "Qwen/Qwen4-35B-A3B-FP8",
+                "load_code": "STATE['service_url'] = 'http://127.0.0.1:57807'",
+                "run_code": "RESULT = {'ok': True}",
+                "ui_schema": {
+                    "inputs": [],
+                    "hud": [],
+                    "output_type": "text",
+                    "preview_html": "<div>Chat UI</div>",
+                    "hide_default_output": True,
+                    "hide_default_inputs": True,
+                },
+            },
+        )
+        self.assertEqual(st_c, 201, raw_c.decode())
+        nb = json.loads(raw_c)["notebook"]
+        nb_id = nb["id"]
+        self.assertTrue(nb["ui_schema"]["hide_default_inputs"])
+
+        # 1. Cold Notebook service proxy refuses with 409 service_not_started
+        st_cold, _, raw_cold = self._req(
+            f"/api/notebooks/{nb_id}/service/v1/chat/completions",
+            method="POST",
+            headers=auth,
+            body={"model": "qwen4-35b-a3b-fp8", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(st_cold, 409)
+        self.assertEqual(json.loads(raw_cold)["code"], "service_not_started")
+
+        # 2. Seed a warm loaded runtime with service_port & fake stream_http_service executor
+        seen_calls = []
+
+        def fake_stream(conn, *, port, method, path, headers, body, on_head, on_chunk, cancel_event=None, timeout=300.0):
+            seen_calls.append({"port": port, "method": method, "path": path, "body": json.loads(body.decode("utf-8")) if body else None})
+            on_head(200, {"Content-Type": "text/event-stream; charset=utf-8"})
+            on_chunk(b'data: {"choices":[{"delta":{"content":"Hi!"}}]}\n\n')
+            on_chunk(b"data: [DONE]\n\n")
+            return {"status": 200, "headers": {"Content-Type": "text/event-stream; charset=utf-8"}, "ended": True}
+
+        self.fake_executor.stream_http_service = fake_stream
+        with self.server.jobs.changed:
+            self.server.jobs.warm_runtimes["gpu-g4-svc"] = {
+                "endpoint": "gpu-g4-svc",
+                "url": "https://8080-gpu-g4-svc.prod.r.colab.dev",
+                "token": "tok-123",
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "spec": dict(self.spec),
+                "owner": "user-1",
+                "notebook_id": nb_id,
+                "kernel_id": "k-1",
+                "loaded_runner": "custom",
+                "loaded_model": "Qwen/Qwen4-35B-A3B-FP8",
+                "loaded_at": "2026-12-17T12:00:00+00:00",
+                "gpu": "G4",
+                "state": "idle",
+                "keep_alive_seconds": -1,
+                "service_port": 57807,
+                "service_url": "http://127.0.0.1:57807",
+                "service_model": "qwen4-35b-a3b-fp8",
+            }
+        try:
+            # 2a. Scoped notebook service proxy streams SSE chunks directly
+            st_svc, hdr_svc, raw_svc = self._req(
+                f"/api/notebooks/{nb_id}/service/v1/chat/completions",
+                method="POST",
+                headers=auth,
+                body={"model": "qwen4-35b-a3b-fp8", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st_svc, 200, raw_svc.decode())
+            self.assertIn("text/event-stream", hdr_svc.get("Content-Type", ""))
+            self.assertIn(b'data: {"choices":[{"delta":{"content":"Hi!"}}]}', raw_svc)
+            self.assertEqual(seen_calls[0]["port"], 57807)
+            self.assertEqual(seen_calls[0]["path"], "/v1/chat/completions")
+
+            # 2b. Top-level /v1/chat/completions with stream=True ALSO streams via the live service proxy!
+            st_oai, hdr_oai, raw_oai = self._req(
+                "/v1/chat/completions",
+                method="POST",
+                headers=auth,
+                body={"model": "Qwen/Qwen4-35B-A3B-FP8", "stream": True, "messages": [{"role": "user", "content": "hello"}]},
+            )
+            self.assertEqual(st_oai, 200, raw_oai.decode())
+            self.assertIn("text/event-stream", hdr_oai.get("Content-Type", ""))
+            self.assertIn(b"data: [DONE]", raw_oai)
+            self.assertEqual(seen_calls[1]["body"]["model"], "qwen4-35b-a3b-fp8")
+        finally:
+            delattr(self.fake_executor, "stream_http_service")
+            with self.server.jobs.changed:
+                self.server.jobs.warm_runtimes.pop("gpu-g4-svc", None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -550,6 +550,12 @@ def normalize_ui_schema(raw: dict | None) -> dict:
     if not isinstance(hide_default_output, bool):
         raise Problem(400, "ui_schema.hide_default_output 须为布尔值。", code="invalid_ui_schema")
 
+    hide_default_inputs = raw.get("hide_default_inputs", False)
+    if hide_default_inputs is None:
+        hide_default_inputs = False
+    if not isinstance(hide_default_inputs, bool):
+        raise Problem(400, "ui_schema.hide_default_inputs 须为布尔值。", code="invalid_ui_schema")
+
     result = {
         "inputs": norm_inputs,
         "hud": norm_hud,
@@ -560,6 +566,8 @@ def normalize_ui_schema(raw: dict | None) -> dict:
         result["preview_html"] = preview_html
     if hide_default_output:
         result["hide_default_output"] = True
+    if hide_default_inputs:
+        result["hide_default_inputs"] = True
     return result
 
 

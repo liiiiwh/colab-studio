@@ -2714,3 +2714,403 @@ def probe_kernel(
             "error": None,
             "traceback": None,
         }
+
+
+_PROXY_HEAD_PREFIX = "COLAB_PROXY_HEAD "
+_PROXY_CHUNK_PREFIX = "COLAB_PROXY_CHUNK "
+_PROXY_END_PREFIX = "COLAB_PROXY_END"
+_PROXY_ERR_PREFIX = "COLAB_PROXY_ERR "
+_PROXY_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+_PROXY_SAFE_REQ_HEADERS = frozenset({"content-type", "accept", "x-request-id"})
+_PROXY_SAFE_RESP_HEADERS = frozenset(
+    {"content-type", "cache-control", "x-request-id", "openai-model", "openai-processing-ms"}
+)
+
+
+def _validate_proxy_target(port: int, method: str, path: str) -> tuple[int, str, str]:
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        raise colab_backend.Problem(400, "无效的本地服务端口。", code="invalid_service_port") from None
+    if not (1024 <= p <= 65535):
+        raise colab_backend.Problem(400, "本地服务端口必须在 1024~65535 之间。", code="invalid_service_port")
+    m = str(method or "GET").strip().upper()
+    if m not in _PROXY_ALLOWED_METHODS:
+        raise colab_backend.Problem(405, f"不支持的代理方法：{m}。", code="method_not_allowed")
+    raw_path = str(path or "/").strip()
+    if not raw_path.startswith("/"):
+        raw_path = "/" + raw_path
+    if len(raw_path) > 4096 or "\r" in raw_path or "\n" in raw_path or "\x00" in raw_path:
+        raise colab_backend.Problem(400, "无效的服务请求路径。", code="invalid_service_path")
+    return p, m, raw_path
+
+
+def _build_http_relay_script(
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    body: bytes,
+    timeout: float,
+) -> str:
+    safe_headers = {}
+    for k, v in (headers or {}).items():
+        lk = str(k or "").strip().lower()
+        if lk in _PROXY_SAFE_REQ_HEADERS:
+            sv = str(v or "").replace("\r", "").replace("\n", "").strip()
+            if sv:
+                safe_headers[str(k).strip()] = sv[:512]
+    body_b64 = base64.b64encode(body or b"").decode("ascii")
+    eff_timeout = max(5.0, min(float(timeout or 300.0), 1800.0))
+    return (
+        "def _colab_http_relay():\n"
+        "    import base64, http.client, json, sys\n"
+        f"    _port = {int(port)}\n"
+        f"    _method = {method!r}\n"
+        f"    _path = {path!r}\n"
+        f"    _headers = {safe_headers!r}\n"
+        f"    _body = base64.b64decode({body_b64!r})\n"
+        f"    _safe_resp = {sorted(_PROXY_SAFE_RESP_HEADERS)!r}\n"
+        "    _conn = None\n"
+        "    try:\n"
+        f"        _conn = http.client.HTTPConnection('127.0.0.1', _port, timeout={eff_timeout!r})\n"
+        "        _req_h = dict(_headers)\n"
+        "        if _body:\n"
+        "            _req_h['Content-Length'] = str(len(_body))\n"
+        "        _conn.request(_method, _path, body=(_body if _body else None), headers=_req_h)\n"
+        "        _resp = _conn.getresponse()\n"
+        "        _out_h = {}\n"
+        "        for _hk, _hv in _resp.getheaders():\n"
+        "            if _hk.lower() in _safe_resp:\n"
+        "                _out_h[_hk] = _hv\n"
+        "        sys.stdout.write('COLAB_PROXY_HEAD ' + json.dumps({'status': _resp.status, 'headers': _out_h}, ensure_ascii=False) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        _read_fn = getattr(_resp, 'read1', None) or _resp.read\n"
+        "        while True:\n"
+        "            _chunk = _read_fn(4096)\n"
+        "            if not _chunk:\n"
+        "                break\n"
+        "            sys.stdout.write('COLAB_PROXY_CHUNK ' + base64.b64encode(_chunk).decode('ascii') + '\\n')\n"
+        "            sys.stdout.flush()\n"
+        "        sys.stdout.write('COLAB_PROXY_END\\n')\n"
+        "        sys.stdout.flush()\n"
+        "    except KeyboardInterrupt:\n"
+        "        pass\n"
+        "    except Exception as _exc:\n"
+        "        sys.stdout.write('COLAB_PROXY_ERR ' + json.dumps({'type': type(_exc).__name__, 'message': str(_exc)}, ensure_ascii=False) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "    finally:\n"
+        "        if _conn is not None:\n"
+        "            try:\n"
+        "                _conn.close()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "_colab_http_relay()\n"
+        "del _colab_http_relay\n"
+    )
+
+
+class _ServiceRelaySlot:
+    def __init__(self, endpoint: str, url: str, token: str, rt, kernel_id: str | None):
+        self.endpoint = endpoint
+        self.url = url
+        self.token = token
+        self.rt = rt
+        self.kernel_id = kernel_id
+        self.last_used = time.monotonic()
+
+    def is_ws_alive(self) -> bool:
+        kc = getattr(self.rt, "_kernel_client", None)
+        ws = getattr(kc, "_ws_client", None) or getattr(kc, "ws_client", None)
+        if ws is None:
+            return kc is not None
+        if getattr(ws, "shutting_down", False):
+            return False
+        ready = getattr(ws, "connection_ready", None)
+        if ready is not None and callable(getattr(ready, "is_set", None)) and not ready.is_set():
+            return False
+        return True
+
+    def close(self, *, delete_kernel: bool = False):
+        kid = self.kernel_id or getattr(self.rt, "kernel_id", None)
+        try:
+            self.rt.stop()
+        except Exception:
+            pass
+        if delete_kernel and kid and self.url and self.token:
+            try:
+                requests.delete(
+                    f"{self.url.rstrip('/')}/api/kernels/{kid}",
+                    headers={
+                        "X-Colab-Runtime-Proxy-Token": self.token,
+                        "Authorization": f"Bearer {self.token}",
+                        "X-Colab-Client-Agent": "colab-cli",
+                    },
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+
+
+class _ServiceRelayPool:
+    """Thread-safe pool of lightweight 0-VRAM Jupyter relay kernels for concurrent HTTP/SSE proxying."""
+
+    def __init__(self, *, max_idle_per_ep: int = 4, idle_ttl: float = 600.0):
+        self._lock = threading.Lock()
+        self._idle: dict[str, deque[_ServiceRelaySlot]] = {}
+        self._max_idle = max(1, int(max_idle_per_ep))
+        self._idle_ttl = float(idle_ttl)
+
+    def acquire(self, connection: dict, *, runtime_factory=ColabRuntime) -> _ServiceRelaySlot:
+        endpoint = str(connection.get("endpoint") or connection.get("url") or "default")
+        url = str(connection.get("url") or "").strip()
+        token = str(connection.get("token") or "").strip()
+        now = time.monotonic()
+        reuse_kid = None
+        stale_to_close: list[_ServiceRelaySlot] = []
+
+        with self._lock:
+            q = self._idle.get(endpoint)
+            if q:
+                while q:
+                    slot = q.popleft()
+                    if (now - slot.last_used) > self._idle_ttl:
+                        stale_to_close.append(slot)
+                        continue
+                    if slot.url == url and slot.token == token and slot.is_ws_alive():
+                        for s in stale_to_close:
+                            s.close(delete_kernel=True)
+                        return slot
+                    if slot.url == url and slot.kernel_id and reuse_kid is None:
+                        reuse_kid = slot.kernel_id
+                        stale_to_close.append(slot)
+                    else:
+                        stale_to_close.append(slot)
+
+        for s in stale_to_close:
+            s.close(delete_kernel=(s.kernel_id != reuse_kid))
+
+        rt = runtime_factory(url, token, kernel_id=reuse_kid)
+        try:
+            rt.connect()
+        except Exception:
+            if reuse_kid is not None:
+                try:
+                    rt.stop()
+                except Exception:
+                    pass
+                rt = runtime_factory(url, token, kernel_id=None)
+                rt.connect()
+            else:
+                raise
+        return _ServiceRelaySlot(endpoint, url, token, rt, getattr(rt, "kernel_id", None) or reuse_kid)
+
+    def release(self, slot: _ServiceRelaySlot, *, healthy: bool = True):
+        if not healthy or not slot.is_ws_alive():
+            slot.close(delete_kernel=True)
+            return
+        slot.last_used = time.monotonic()
+        overflow = None
+        with self._lock:
+            q = self._idle.setdefault(slot.endpoint, deque())
+            q.append(slot)
+            if len(q) > self._max_idle:
+                overflow = q.popleft()
+        if overflow is not None:
+            overflow.close(delete_kernel=True)
+
+    def close_endpoint(self, endpoint: str | None = None):
+        to_close: list[_ServiceRelaySlot] = []
+        with self._lock:
+            if endpoint is None:
+                for q in self._idle.values():
+                    to_close.extend(q)
+                self._idle.clear()
+            else:
+                q = self._idle.pop(str(endpoint), None)
+                if q:
+                    to_close.extend(q)
+        for slot in to_close:
+            slot.close(delete_kernel=True)
+
+
+_SERVICE_RELAY_POOL = _ServiceRelayPool()
+
+
+def close_service_relays(endpoint: str | None = None) -> None:
+    """Close pooled HTTP/SSE relay kernels for one endpoint (or all endpoints on shutdown)."""
+    _SERVICE_RELAY_POOL.close_endpoint(endpoint)
+
+
+def stream_http_service(
+    connection: dict,
+    *,
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    body: bytes = b"",
+    on_head,
+    on_chunk,
+    cancel_event: threading.Event | None = None,
+    timeout: float = 300.0,
+    runtime_factory=None,
+) -> dict:
+    """Stream an HTTP/SSE request to 127.0.0.1:<port> inside a warm Colab VM over a pooled relay kernel."""
+    p, m, clean_path = _validate_proxy_target(port, method, path)
+    eff_factory = ColabRuntime if runtime_factory is None else runtime_factory
+    use_pool = runtime_factory is None
+    extra_secrets = tuple(s for s in (connection.get("token"),) if isinstance(s, str) and len(s) >= 8)
+    script = _build_http_relay_script(p, m, clean_path, headers or {}, body or b"", timeout)
+    cancel_ev = cancel_event if cancel_event is not None else threading.Event()
+    max_attempts = 2 if use_pool else 1
+
+    for attempt in range(max_attempts):
+        if cancel_ev.is_set():
+            raise Cancelled()
+        head_sent = False
+        ended = False
+        proxy_err: dict | None = None
+        resp_status = 200
+        resp_headers: dict[str, str] = {}
+        stdout_buf = ""
+        slot: _ServiceRelaySlot | None = None
+        rt = None
+        healthy = False
+        watch_stop = threading.Event()
+        watch_thread = None
+
+        try:
+            if use_pool:
+                slot = _SERVICE_RELAY_POOL.acquire(connection, runtime_factory=eff_factory)
+                rt = slot.rt
+            else:
+                rt = eff_factory(connection["url"], connection["token"], kernel_id=None)
+                rt.connect()
+
+            def _watch_cancel(active_rt=rt, active_slot=slot):
+                while not watch_stop.is_set():
+                    if cancel_ev.is_set():
+                        interrupt_kernel(
+                            connection,
+                            getattr(active_rt, "kernel_id", None) or (active_slot.kernel_id if active_slot else None),
+                            rt=active_rt,
+                            allow_http=(eff_factory is ColabRuntime),
+                            timeout=5.0,
+                            extra_secrets=extra_secrets,
+                        )
+                        return
+                    watch_stop.wait(0.1)
+
+            watch_thread = threading.Thread(target=_watch_cancel, daemon=True)
+            watch_thread.start()
+
+            def _process_line(line: str):
+                nonlocal head_sent, ended, proxy_err, resp_status, resp_headers
+                if line.startswith(_PROXY_HEAD_PREFIX):
+                    try:
+                        meta = json.loads(line[len(_PROXY_HEAD_PREFIX) :])
+                    except ValueError:
+                        return
+                    resp_status = int(meta.get("status") or 200)
+                    raw_h = meta.get("headers")
+                    resp_headers = dict(raw_h) if isinstance(raw_h, dict) else {}
+                    if not head_sent:
+                        head_sent = True
+                        on_head(resp_status, resp_headers)
+                elif line.startswith(_PROXY_CHUNK_PREFIX):
+                    raw_b64 = line[len(_PROXY_CHUNK_PREFIX) :].strip()
+                    if not raw_b64:
+                        return
+                    try:
+                        chunk_bytes = base64.b64decode(raw_b64)
+                    except (ValueError, binascii.Error):
+                        return
+                    if chunk_bytes:
+                        if not head_sent:
+                            head_sent = True
+                            on_head(resp_status, resp_headers)
+                        on_chunk(chunk_bytes)
+                elif line.strip() == _PROXY_END_PREFIX:
+                    ended = True
+                elif line.startswith(_PROXY_ERR_PREFIX):
+                    try:
+                        proxy_err = json.loads(line[len(_PROXY_ERR_PREFIX) :])
+                    except ValueError:
+                        proxy_err = {"type": "ProxyError", "message": line[len(_PROXY_ERR_PREFIX) :]}
+
+            def _on_output(item):
+                nonlocal stdout_buf
+                if not isinstance(item, dict) or item.get("output_type") not in (None, "stream"):
+                    return
+                if item.get("name") != "stdout":
+                    return
+                txt = item.get("text")
+                if not isinstance(txt, str) or not txt:
+                    return
+                stdout_buf += txt.replace("\r\n", "\n")
+                while "\n" in stdout_buf:
+                    line, stdout_buf = stdout_buf.split("\n", 1)
+                    _process_line(line)
+
+            outputs = rt.execute_code(script, output_hook=_on_output, timeout=float(timeout or 300.0))
+            if stdout_buf.strip():
+                _process_line(stdout_buf.strip())
+                stdout_buf = ""
+
+            if cancel_ev.is_set():
+                raise Cancelled()
+
+            for item in outputs or []:
+                if isinstance(item, dict) and item.get("output_type") == "error":
+                    raise _extract_error_problem(item, "service_proxy", code="service_proxy_error", extra_secrets=extra_secrets)
+
+            if proxy_err is not None:
+                err_type = str(proxy_err.get("type") or "ProxyError")
+                err_msg = _redact(proxy_err.get("message") or "", extra_secrets)
+                healthy = True
+                raise colab_backend.Problem(
+                    502,
+                    f"无法连接 Colab 内部服务（127.0.0.1:{p}）：{err_type}: {err_msg}",
+                    code="service_unreachable",
+                    detail=f"{err_type}: {err_msg}",
+                )
+
+            if not head_sent and not ended:
+                raise colab_backend.Problem(
+                    502,
+                    f"Colab 内部服务（127.0.0.1:{p}）未返回响应。",
+                    code="service_empty_response",
+                )
+
+            healthy = not cancel_ev.is_set()
+            return {"status": resp_status, "headers": resp_headers, "ended": ended}
+        except Cancelled:
+            healthy = False
+            raise
+        except colab_backend.Problem:
+            raise
+        except Exception as exc:
+            healthy = False
+            if cancel_ev.is_set():
+                raise Cancelled() from exc
+            if not head_sent and attempt + 1 < max_attempts:
+                continue
+            raise colab_backend.Problem(
+                502,
+                f"Colab 服务流式代理通信失败：{type(exc).__name__}",
+                code="service_proxy_transport_error",
+                detail=_redact(str(exc), extra_secrets),
+            ) from exc
+        finally:
+            watch_stop.set()
+            if watch_thread is not None:
+                watch_thread.join(timeout=0.5)
+            if use_pool and slot is not None:
+                _SERVICE_RELAY_POOL.release(slot, healthy=healthy)
+            elif rt is not None:
+                try:
+                    rt.stop()
+                except Exception:
+                    pass
+    raise colab_backend.Problem(502, "Colab 服务流式代理重试失败。", code="service_proxy_transport_error")

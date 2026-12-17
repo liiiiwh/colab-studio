@@ -450,6 +450,12 @@
         })
         .filter(Boolean);
     }
+    const hasPreviewHtml =
+      typeof notebook?.ui_schema?.preview_html === "string" &&
+      Boolean(notebook.ui_schema.preview_html.trim());
+    if (hasPreviewHtml && notebook?.ui_schema?.hide_default_inputs === true) {
+      return [];
+    }
     return [
       { key: "prompt", name: "prompt", label: L("Input", "输入"), type: "textarea", placeholder: L("Enter prompt or parameters", "输入提示词或参数") },
       { key: "files", name: "files", label: L("Files", "文件"), type: "file", multiple: true },
@@ -1388,6 +1394,7 @@
     let logsPreEl = null;
     const startingNotebookIds = new Set();
     const dirtyLoadParamNotebookIds = new Set();
+    const previewServiceAborts = new Map();
     let driveAuthRefreshInFlight = false;
     let pageReturnInFlight = false;
     let lastPageReturnAt = 0;
@@ -1572,17 +1579,191 @@
         const nbJob = jobsList.find(
           (j) => j.notebook_id === nbId && ["queued", "running", "cancelling"].includes(j.status)
         );
+        const rtReady = Boolean(
+          nbRt &&
+            !nbRt.needs_kernel_restart &&
+            (nbRt.loaded_at || nbRt.model || (nbRt.loaded_at === undefined && nbRt.model === undefined))
+        );
         sendPreviewApiResult(targetWin, frameId, reqId, {
           ok: true,
           status: 200,
           data: {
             notebook_id: nbId,
-            service_ready: Boolean(nbRt),
+            service_ready: rtReady,
+            service_proxy: Boolean(nbRt && (nbRt.service_proxy || nbRt.service_port)),
+            service_model: nbRt?.service_model || null,
             gpu: nbRt ? formatGpuShortLabel(nbRt.gpu, nbRt.spec) : null,
             active_job_id: nbJob?.id || null,
             active_job_status: nbJob?.status || null,
           },
         });
+        return;
+      }
+
+      if (msg.type === "colab-preview:api-service") {
+        const requestedNbId = String(msg.requestedNotebookId || "").trim();
+        if (requestedNbId && requestedNbId !== nbId) {
+          try {
+            targetWin.postMessage(
+              {
+                type: "colab-preview:service-error",
+                frameId,
+                reqId,
+                status: 403,
+                code: "preview_scope_denied",
+                error: "Preview may only access its own Notebook service.",
+              },
+              "*"
+            );
+          } catch {}
+          return;
+        }
+        const matchedWarm = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
+        const warmReady = Boolean(
+          matchedWarm &&
+            !matchedWarm.needs_kernel_restart &&
+            (matchedWarm.loaded_at ||
+              matchedWarm.model ||
+              (matchedWarm.loaded_at === undefined && matchedWarm.model === undefined))
+        );
+        if (!warmReady) {
+          try {
+            targetWin.postMessage(
+              {
+                type: "colab-preview:service-error",
+                frameId,
+                reqId,
+                status: 409,
+                code: "service_not_started",
+                error: L(
+                  "Service is not started yet. Click Start Service first — interactive previews never auto-start GPUs.",
+                  "服务尚未启动就绪，请先点击「启动服务」启动 GPU；交互预览不会自动启动服务。"
+                ),
+              },
+              "*"
+            );
+          } catch {}
+          return;
+        }
+        const method = String(msg.method || "GET").trim().toUpperCase();
+        let subpath = String(msg.path || "/").trim();
+        if (!subpath.startsWith("/")) subpath = "/" + subpath;
+        const url = `/api/notebooks/${encodeURIComponent(nbId)}/service${subpath}`;
+        const rawHdrs = msg.headers && typeof msg.headers === "object" ? msg.headers : {};
+        const reqHdrs = {};
+        for (const [hk, hv] of Object.entries(rawHdrs)) {
+          const lk = String(hk || "").trim().toLowerCase();
+          if (lk === "content-type" || lk === "accept" || lk === "x-request-id") {
+            reqHdrs[hk] = String(hv ?? "");
+          }
+        }
+        const abortKey = `${frameId}:${reqId}`;
+        const AbortCtor = window.AbortController || globalThis.AbortController;
+        const ctrl = typeof AbortCtor === "function" ? new AbortCtor() : null;
+        if (ctrl) previewServiceAborts.set(abortKey, ctrl);
+        const doFetch = async () => {
+          const hdrs = { ...reqHdrs };
+          if (token) hdrs.Authorization = "Bearer " + token;
+          const init = { method, headers: hdrs };
+          if (ctrl) init.signal = ctrl.signal;
+          if (method !== "GET" && method !== "HEAD" && typeof msg.body === "string" && msg.body.length > 0) {
+            init.body = msg.body;
+            if (!hdrs["Content-Type"] && !hdrs["content-type"]) {
+              hdrs["Content-Type"] = "application/json";
+            }
+          }
+          return await fetch(url, init);
+        };
+        try {
+          let resp = await doFetch();
+          if (resp.status === 401 && !$("controls").hidden) {
+            await recoverUiSessionOnce();
+            if (token) {
+              resp = await doFetch();
+            }
+          }
+          const respHdrs = {};
+          if (resp.headers && typeof resp.headers.forEach === "function") {
+            resp.headers.forEach((v, k) => {
+              const lk = String(k || "").toLowerCase();
+              if (lk === "content-type" || lk === "cache-control" || lk === "x-request-id") {
+                respHdrs[k] = v;
+              }
+            });
+          } else if (resp.headers && typeof resp.headers === "object") {
+            for (const [k, v] of Object.entries(resp.headers)) {
+              const lk = String(k || "").toLowerCase();
+              if (lk === "content-type" || lk === "cache-control" || lk === "x-request-id") {
+                respHdrs[k] = String(v);
+              }
+            }
+          }
+          try {
+            targetWin.postMessage(
+              { type: "colab-preview:service-head", frameId, reqId, status: resp.status, headers: respHdrs },
+              "*"
+            );
+          } catch {}
+          if (resp.body && typeof resp.body.getReader === "function") {
+            const reader = resp.body.getReader();
+            try {
+              while (!destroyed) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  try {
+                    targetWin.postMessage({ type: "colab-preview:service-chunk", frameId, reqId, chunk: value }, "*");
+                  } catch {
+                    if (ctrl) ctrl.abort();
+                    break;
+                  }
+                }
+              }
+            } finally {
+              try {
+                reader.releaseLock();
+              } catch {}
+            }
+          } else if (typeof resp.arrayBuffer === "function") {
+            const ab = await resp.arrayBuffer();
+            const u8 = new Uint8Array(ab);
+            if (u8.byteLength > 0) {
+              try {
+                targetWin.postMessage({ type: "colab-preview:service-chunk", frameId, reqId, chunk: u8 }, "*");
+              } catch {}
+            }
+          } else if (typeof resp.text === "function") {
+            const txt = await resp.text();
+            if (txt) {
+              const EncCtor = window.TextEncoder || globalThis.TextEncoder;
+              const u8 = typeof EncCtor === "function" ? new EncCtor().encode(txt) : Uint8Array.from(txt, (c) => c.charCodeAt(0) & 0xff);
+              try {
+                targetWin.postMessage({ type: "colab-preview:service-chunk", frameId, reqId, chunk: u8 }, "*");
+              } catch {}
+            }
+          }
+          try {
+            targetWin.postMessage({ type: "colab-preview:service-end", frameId, reqId }, "*");
+          } catch {}
+        } catch (err) {
+          if (err?.name !== "AbortError") {
+            try {
+              targetWin.postMessage(
+                {
+                  type: "colab-preview:service-error",
+                  frameId,
+                  reqId,
+                  status: err?.status || 502,
+                  code: err?.code || "service_proxy_error",
+                  error: formatError(err),
+                },
+                "*"
+              );
+            } catch {}
+          }
+        } finally {
+          previewServiceAborts.delete(abortKey);
+        }
         return;
       }
 
@@ -1967,12 +2148,22 @@
           const clamped = Math.max(minH, Math.min(720, Math.ceil(h + 12)));
           entry.iframe.style.height = `${clamped}px`;
         }
+      } else if (msg.type === "colab-preview:api-service-abort") {
+        const abortKey = `${msg.frameId}:${msg.reqId || ""}`;
+        const ctrl = previewServiceAborts.get(abortKey);
+        if (ctrl) {
+          previewServiceAborts.delete(abortKey);
+          try {
+            ctrl.abort();
+          } catch {}
+        }
       } else if (
         msg.type === "colab-preview:api-run" ||
         msg.type === "colab-preview:api-interact" ||
         msg.type === "colab-preview:api-cancel" ||
         msg.type === "colab-preview:api-job" ||
-        msg.type === "colab-preview:api-status"
+        msg.type === "colab-preview:api-status" ||
+        msg.type === "colab-preview:api-service"
       ) {
         void handlePreviewApiMessage(entry, msg.frameId, targetWin, msg);
       }
@@ -4476,6 +4667,7 @@
       }
 
       container.replaceChildren(...nodes);
+      container.hidden = nodes.length === 0;
       updateApiDrawer();
     }
 
@@ -8640,6 +8832,12 @@
         window.removeEventListener("focus", onWindowFocus);
         window.removeEventListener("message", onPreviewMessage);
       }
+      for (const ctrl of previewServiceAborts.values()) {
+        try {
+          ctrl.abort();
+        } catch {}
+      }
+      previewServiceAborts.clear();
       previewFrames.clear();
       stopJobPoll();
       stopNetPoll();

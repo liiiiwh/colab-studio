@@ -930,8 +930,9 @@ function createStudioHarness({
     if (!handler) {
       throw new Error(`Unexpected fetch in test: ${exactKey}`);
     }
-    const result = typeof handler === "function" ? await handler({ url, method, headers, body: parsedBody }) : handler;
+    const result = typeof handler === "function" ? await handler({ url, method, headers, body: parsedBody, signal: options.signal }) : handler;
     if (result instanceof Error) throw result;
+    if (result && result.rawResponse) return result.rawResponse;
     return jsonResponse(result.status ?? 200, result.data ?? result);
   };
 
@@ -6219,6 +6220,160 @@ test("Slice 49: Failed load shows GPU Preserved + enabled Reload Service, Cancel
   await h.$("btn-start-service").click();
   assert.equal(startBodies.length, 2);
   assert.deepEqual(startBodies[1].values, { max_running_requests: "1" });
+
+  h.app.destroy();
+});
+
+test("Slice 50: ui_schema.hide_default_inputs hides fallback form fields when preview_html is set, and preview service proxy streams SSE chunks with AbortController cancellation and strict scoping", async () => {
+  const g4Spec = { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" };
+  const nb = {
+    id: "nb-vllm-sse",
+    title: "Qwen4 SSE Chat",
+    kind: "custom",
+    runner: "custom",
+    model: "Qwen/Qwen4-35B-A3B-FP8",
+    recommended_gpu: "G4",
+    ui_schema: {
+      inputs: [],
+      hud: [],
+      output_type: "text",
+      preview_html: "<div>SSE Chat App</div>",
+      hide_default_output: true,
+      hide_default_inputs: true,
+    },
+  };
+  let warmRt = {
+    endpoint: "gpu-g4-sse",
+    spec: g4Spec,
+    gpu: "G4",
+    notebook_id: "nb-vllm-sse",
+    model: nb.model,
+    loaded_at: "2026-12-17T12:00:00.000Z",
+    state: "idle",
+    always_on: true,
+    keep_alive_seconds: -1,
+    service_port: 57807,
+    service_proxy: true,
+    service_model: "qwen4-35b-a3b-fp8",
+  };
+  let serviceCalls = 0;
+  let aborted = false;
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "GET /api/notebooks/nb-vllm-sse": { status: 200, data: { notebook: nb } },
+      "GET /api/runtime": () => ({ status: 200, data: { warm: warmRt, runtimes: warmRt ? [warmRt] : [] } }),
+      "GET /api/jobs": { status: 200, data: { jobs: [], active_id: null, warm_runtimes: [warmRt] } },
+      "POST /api/notebooks/nb-vllm-sse/service/v1/chat/completions": ({ signal }) => {
+        serviceCalls += 1;
+        if (signal) {
+          signal.addEventListener("abort", () => {
+            aborted = true;
+          });
+        }
+        const enc = new TextEncoder();
+        const chunks = [
+          enc.encode('data: {"choices":[{"delta":{"content":"你好"}}]}\n\n'),
+          enc.encode('data: {"choices":[{"delta":{"content":"，世界"}}]}\n\n'),
+          enc.encode("data: [DONE]\n\n"),
+        ];
+        let idx = 0;
+        return {
+          rawResponse: {
+            ok: true,
+            status: 200,
+            headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    if (idx >= chunks.length) return { done: true, value: undefined };
+                    return { done: false, value: chunks[idx++] };
+                  },
+                  releaseLock() {},
+                };
+              },
+            },
+          },
+        };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  // 1. hide_default_inputs: true hides #dynamic-inputs when preview_html is set and inputs is empty
+  assert.equal(h.$("dynamic-inputs").hidden, true, "Fallback Prompt/Files inputs must be hidden when hide_default_inputs=true");
+  assert.equal(h.$("dynamic-inputs").children.length, 0);
+
+  // 2. Mount preview iframe and check api-status includes service_proxy + service_model
+  const iframe = h.$("job-output-slot").querySelector("iframe.preview-frame");
+  assert.ok(iframe);
+  const frameId = iframe.src.split("#")[1];
+  const posted = [];
+  iframe.contentWindow = { postMessage(m) { posted.push(m); } };
+  await h.env.window.dispatchEvent({ type: "message", source: iframe.contentWindow, data: { type: "colab-preview:ready", frameId } });
+
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: { type: "colab-preview:api-status", frameId, reqId: "st-1" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const stRep = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "st-1");
+  assert.ok(stRep && stRep.ok);
+  assert.equal(stRep.data.service_ready, true);
+  assert.equal(stRep.data.service_proxy, true);
+  assert.equal(stRep.data.service_model, "qwen4-35b-a3b-fp8");
+
+  // 3. Cross-notebook service call is strictly denied with 403 preview_scope_denied
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: {
+      type: "colab-preview:api-service",
+      frameId,
+      reqId: "svc-bad",
+      method: "POST",
+      path: "/v1/chat/completions",
+      requestedNotebookId: "nb-other",
+      body: "{}",
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const badRep = posted.find((m) => m.type === "colab-preview:service-error" && m.reqId === "svc-bad");
+  assert.ok(badRep && badRep.status === 403 && badRep.code === "preview_scope_denied");
+  assert.equal(serviceCalls, 0);
+
+  // 4. Scoped SSE stream delivers head, all 3 chunks, and end in order
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: {
+      type: "colab-preview:api-service",
+      frameId,
+      reqId: "svc-ok",
+      method: "POST",
+      path: "/v1/chat/completions",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "qwen4-35b-a3b-fp8", stream: true, messages: [{ role: "user", content: "你好" }] }),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(serviceCalls, 1);
+  const headMsg = posted.find((m) => m.type === "colab-preview:service-head" && m.reqId === "svc-ok");
+  const chunkMsgs = posted.filter((m) => m.type === "colab-preview:service-chunk" && m.reqId === "svc-ok");
+  const endMsg = posted.find((m) => m.type === "colab-preview:service-end" && m.reqId === "svc-ok");
+  assert.ok(headMsg && headMsg.status === 200);
+  assert.equal(chunkMsgs.length, 3);
+  assert.ok(endMsg);
+  const decoded = new TextDecoder().decode(
+    Uint8Array.from(chunkMsgs.flatMap((m) => Array.from(m.chunk)))
+  );
+  assert.ok(decoded.includes("你好"));
+  assert.ok(decoded.includes("，世界"));
+  assert.ok(decoded.includes("[DONE]"));
 
   h.app.destroy();
 });

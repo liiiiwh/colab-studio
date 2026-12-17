@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -1988,6 +1989,121 @@ class ErrorVisibilityTests(unittest.TestCase):
         finally:
             for d in created_dirs:
                 shutil.rmtree(d, ignore_errors=True)
+
+    def test_stream_http_service_relays_real_sse_chunks_and_errors_cleanly(self):
+        import io
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        received_bodies = []
+
+        class _SseHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                received_bodies.append((self.path, json.loads(body.decode("utf-8"))))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                for tok in ("Hello", " world", "!"):
+                    frame = f'data: {json.dumps({"choices": [{"delta": {"content": tok}}]})}\n\n'.encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SseHandler)
+        port = srv.server_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        class _ExecRelayRuntime:
+            def __init__(self, url, token, kernel_id=None):
+                self.kernel_id = kernel_id or "relay-k1"
+                self.stopped = False
+
+            def connect(self):
+                return self
+
+            def stop(self):
+                self.stopped = True
+
+            def execute_code(self, code, output_hook=None, timeout=30.0):
+                class _HookWriter(io.TextIOBase):
+                    def write(self, s):
+                        if s and output_hook:
+                            output_hook({"output_type": "stream", "name": "stdout", "text": s})
+                        return len(s)
+
+                    def flush(self):
+                        pass
+
+                import sys as _sys
+
+                old_stdout = _sys.stdout
+                _sys.stdout = _HookWriter()
+                try:
+                    exec(compile(code, "<relay>", "exec"), {})
+                finally:
+                    _sys.stdout = old_stdout
+                return []
+
+        heads = []
+        chunks = []
+        try:
+            res = kernel_step.stream_http_service(
+                _conn(),
+                port=port,
+                method="POST",
+                path="/v1/chat/completions",
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                body=json.dumps({"model": "qwen4", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                on_head=lambda st, h: heads.append((st, h)),
+                on_chunk=lambda c: chunks.append(c),
+                runtime_factory=_ExecRelayRuntime,
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(res["status"], 200)
+        self.assertTrue(res["ended"])
+        self.assertEqual(len(heads), 1)
+        self.assertEqual(heads[0][0], 200)
+        self.assertIn("text/event-stream", heads[0][1].get("Content-Type", ""))
+        full_sse = b"".join(chunks).decode("utf-8")
+        self.assertIn('"Hello"', full_sse)
+        self.assertIn('" world"', full_sse)
+        self.assertIn("data: [DONE]", full_sse)
+        self.assertEqual(received_bodies[0][0], "/v1/chat/completions")
+
+        # Port validation & closed port surface clear structured Problem
+        with self.assertRaises(colab_backend.Problem) as bad_port:
+            kernel_step.stream_http_service(
+                _conn(),
+                port=80,
+                method="GET",
+                path="/health",
+                on_head=lambda *a: None,
+                on_chunk=lambda *a: None,
+                runtime_factory=_ExecRelayRuntime,
+            )
+        self.assertEqual(bad_port.exception.code, "invalid_service_port")
+
+        with self.assertRaises(colab_backend.Problem) as dead_ctx:
+            kernel_step.stream_http_service(
+                _conn(),
+                port=port,
+                method="GET",
+                path="/health",
+                on_head=lambda *a: None,
+                on_chunk=lambda *a: None,
+                runtime_factory=_ExecRelayRuntime,
+            )
+        self.assertEqual(dead_ctx.exception.code, "service_unreachable")
 
 
 if __name__ == "__main__":

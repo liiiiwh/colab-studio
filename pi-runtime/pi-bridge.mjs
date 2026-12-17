@@ -865,7 +865,15 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
       },
       async execute(_id, params) {
         return run("get_job_logs", async () => {
-          const res = await callStudioApi(studioApi, "GET", `/api/jobs/${encodeURIComponent(params.job_id)}`);
+          const jid = String(params?.job_id || "").trim();
+          if (!/^[0-9a-f]{32}$/.test(jid)) {
+            return {
+              ok: false,
+              code: "invalid_job_id",
+              error: `Invalid job_id "${jid}". Use a 32-character hex job ID returned by list_jobs (ephemeral interact-* IDs are not job logs).`,
+            };
+          }
+          const res = await callStudioApi(studioApi, "GET", `/api/jobs/${encodeURIComponent(jid)}`);
           if (!res.ok) return res;
           const j = res.data;
           const rawArts = (j.result && Array.isArray(j.result.artifacts) ? j.result.artifacts : null) || (Array.isArray(j.artifacts) ? j.artifacts : []);

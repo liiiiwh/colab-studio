@@ -2371,21 +2371,75 @@ def _panel_run_load():
             if _drive_client.hit_any:
                 cache_source = "drive"
 
+        def _detect_local_service(_ps):
+            _port = None
+            _model = None
+            if not isinstance(_ps, dict):
+                return None, None
+            _inner = _ps.get("state") if isinstance(_ps.get("state"), dict) else {{}}
+            _eng = _inner.get("engine") if isinstance(_inner.get("engine"), dict) else {{}}
+            for _cand_url in (
+                _inner.get("service_url"),
+                _inner.get("service_root"),
+                _eng.get("root"),
+                _eng.get("base_url"),
+                _eng.get("url"),
+                _inner.get("base_url"),
+                _inner.get("url"),
+                _ps.get("url"),
+            ):
+                if isinstance(_cand_url, str) and _cand_url.strip():
+                    try:
+                        from urllib.parse import urlsplit as _us
+                        _sp = _us(_cand_url.strip())
+                        if _sp.scheme in ("http", "https") and (_sp.hostname in ("127.0.0.1", "localhost")) and _sp.port and 1024 <= int(_sp.port) <= 65535:
+                            _port = int(_sp.port)
+                            break
+                    except Exception:
+                        pass
+            if _port is None:
+                for _cand_port in (_inner.get("service_port"), _eng.get("port"), _inner.get("port")):
+                    try:
+                        _p = int(_cand_port)
+                        if 1024 <= _p <= 65535:
+                            _port = _p
+                            break
+                    except Exception:
+                        pass
+            for _cand_m in (
+                _inner.get("service_model"),
+                _eng.get("served_name"),
+                _eng.get("model"),
+                _inner.get("served_name"),
+                _ps.get("model_name"),
+            ):
+                if isinstance(_cand_m, str) and _cand_m.strip():
+                    _model = _cand_m.strip()
+                    break
+            return _port, _model
+
         new_state["cache_dirs"] = dict(cache_dirs) if cache_dirs else None
         new_state["drive_mode"] = "drive_api" if _drive_api_mode else ("fuse" if cache_dirs else None)
         new_state["drive_display_root"] = drive_display_root if cache_dirs else None
         new_state["drive_meta"] = dict(_drive_client._meta) if _drive_client is not None else None
+        _svc_port, _svc_model = _detect_local_service(new_state)
         globals()["_PANEL_STATE"] = new_state
+        _load_out = {{
+            "gpu": new_state.get("gpu") or _detect_gpu_name(),
+            "task": new_state.get("task"),
+            "runner": runner,
+            "cache_source": cache_source,
+            "installed_packages": installed_packages,
+        }}
+        if _svc_port is not None:
+            _load_out["service_port"] = _svc_port
+            _load_out["service_url"] = f"http://127.0.0.1:{{_svc_port}}"
+            if _svc_model:
+                _load_out["service_model"] = _svc_model
         print(
             "COLAB_RESULT "
             + json.dumps(
-                {{
-                    "gpu": new_state.get("gpu") or _detect_gpu_name(),
-                    "task": new_state.get("task"),
-                    "runner": runner,
-                    "cache_source": cache_source,
-                    "installed_packages": installed_packages,
-                }},
+                _load_out,
                 ensure_ascii=False,
             )
         )
@@ -3392,6 +3446,37 @@ def _panel_run_return():
             globals().pop("_drive_api_auth_json", None)
         if _out_dir:
             payload_result["drive_output_dir"] = _out_dir
+        try:
+            _ret_ps = globals().get("_PANEL_STATE")
+            if isinstance(_ret_ps, dict):
+                _ret_in = _ret_ps.get("state") if isinstance(_ret_ps.get("state"), dict) else {{}}
+                _ret_eng = _ret_in.get("engine") if isinstance(_ret_in.get("engine"), dict) else {{}}
+                _ret_port = None
+                for _cu in (_ret_in.get("service_url"), _ret_in.get("service_root"), _ret_eng.get("root"), _ret_eng.get("base_url"), _ret_eng.get("url"), _ret_in.get("base_url"), _ret_in.get("url"), _ret_ps.get("url")):
+                    if isinstance(_cu, str) and _cu.strip():
+                        from urllib.parse import urlsplit as _rus
+                        _rsp = _rus(_cu.strip())
+                        if _rsp.scheme in ("http", "https") and _rsp.hostname in ("127.0.0.1", "localhost") and _rsp.port and 1024 <= int(_rsp.port) <= 65535:
+                            _ret_port = int(_rsp.port)
+                            break
+                if _ret_port is None:
+                    for _cp in (_ret_in.get("service_port"), _ret_eng.get("port"), _ret_in.get("port")):
+                        try:
+                            _pi = int(_cp)
+                            if 1024 <= _pi <= 65535:
+                                _ret_port = _pi
+                                break
+                        except Exception:
+                            pass
+                if _ret_port is not None:
+                    payload_result["service_port"] = _ret_port
+                    payload_result["service_url"] = f"http://127.0.0.1:{{_ret_port}}"
+                    for _cm in (_ret_in.get("service_model"), _ret_eng.get("served_name"), _ret_eng.get("model"), _ret_in.get("served_name"), _ret_ps.get("model_name")):
+                        if isinstance(_cm, str) and _cm.strip():
+                            payload_result["service_model"] = _cm.strip()
+                            break
+        except Exception:
+            pass
         _raw_json = json.dumps(payload_result, ensure_ascii=False, allow_nan=False)
         if len(_raw_json) <= chunk_bytes:
             print("COLAB_RESULT " + _raw_json, flush=True)

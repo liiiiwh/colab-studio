@@ -2082,6 +2082,56 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(len(restart_calls), 2)
         self.assertEqual([p[0] for p in self.executor.phases], ["infer", "return"])
 
+    def test_fast_interact_skips_redundant_hub_and_account_calls_and_maps_active_id(self):
+        first = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-fast",
+                    model="Qwen/Qwen3-8B",
+                    spec=self.spec,
+                    keep_alive_seconds=-1,
+                )
+            )
+        )
+        self.assertEqual(first["status"], "succeeded")
+        target_jid = first["id"]
+
+        # Count resolve_model_target & account calls during interact() on a warm loaded Notebook
+        resolve_calls = []
+        orig_resolve = self.hub.resolve_model_target
+        self.hub.resolve_model_target = lambda *a, **kw: (resolve_calls.append(a), orig_resolve(*a, **kw))[1]
+
+        account_calls = []
+        orig_account = self.backend.account
+        self.backend.account = lambda sess: (account_calls.append(1), orig_account(sess))[1]
+
+        try:
+            res = self.queue.interact(
+                target_jid,
+                self._body(notebook_id="nb-fast", model="Qwen/Qwen3-8B", spec=self.spec, prompt="step 2"),
+                mutate_job=False,
+            )
+        finally:
+            self.hub.resolve_model_target = orig_resolve
+            self.backend.account = orig_account
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(resolve_calls, [], "interact() on matching model must reuse cached selection without HF lookup")
+        self.assertEqual(account_calls, [], "interact() on warm loaded runtime must skip redundant Colab account check")
+
+        # list() must map ephemeral interact-* active_id to the real 32-hex target job ID
+        with self.queue.changed:
+            self.queue.active_ids["interact-deadbeef12345678"] = "nb:nb-fast"
+            self.queue._active_interact_by_job[target_jid] = "interact-deadbeef12345678"
+        try:
+            listed = self.queue.list()
+            self.assertEqual(listed["active_id"], target_jid)
+            self.assertEqual(listed["active_ids"], [target_jid])
+        finally:
+            with self.queue.changed:
+                self.queue.active_ids.pop("interact-deadbeef12345678", None)
+                self.queue._active_interact_by_job.pop(target_jid, None)
+
 
 if __name__ == "__main__":
     unittest.main()

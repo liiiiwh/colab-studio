@@ -725,6 +725,10 @@ class Jobs:
             "adopted": bool(w.get("adopted")),
             "recovered": bool(w.get("recovered")),
             "needs_kernel_restart": bool(w.get("needs_kernel_restart")),
+            "service_port": w.get("service_port"),
+            "service_url": w.get("service_url"),
+            "service_model": w.get("service_model"),
+            "service_proxy": bool(w.get("service_port")),
         }
 
     def _runtimes_public_list(self):
@@ -748,11 +752,17 @@ class Jobs:
             )
             if len(self.warm_runtimes) > active_res:
                 active_res = len(self.warm_runtimes)
+            interact_step_to_target = {sid: tid for tid, sid in self._active_interact_by_job.items()}
+            public_active_ids = []
+            for aid in self.active_ids.keys():
+                mapped = interact_step_to_target.get(aid, aid)
+                if mapped not in public_active_ids:
+                    public_active_ids.append(mapped)
             return {
                 "mock": False,
-                "active_id": self.active,
-                "active_ids": list(self.active_ids.keys()),
-                "waiting_ids": [it[0]["id"] for it in self.waiting],
+                "active_id": public_active_ids[0] if public_active_ids else None,
+                "active_ids": public_active_ids,
+                "waiting_ids": [interact_step_to_target.get(it[0]["id"], it[0]["id"]) for it in self.waiting],
                 "active_resources": active_res,
                 "recovery_error": self.recovery_error,
                 "warm_runtime": self._warm_public_view(),
@@ -1067,6 +1077,22 @@ class Jobs:
                     code="interact_busy",
                 )
             target_nb_id = target_row.get("notebook_id")
+            cached_selection = copy.deepcopy(target_row.get("selection")) if isinstance(target_row.get("selection"), dict) else None
+            cached_model = target_row.get("model")
+            cached_runner = target_row.get("runner")
+            cached_owner = target_row.get("owner")
+            has_warm_owner = bool(
+                cached_owner
+                and any(
+                    rt.get("owner") in (None, cached_owner)
+                    and rt.get("state") in ("idle", "busy")
+                    and (
+                        (target_nb_id and rt.get("notebook_id") == target_nb_id)
+                        or (not target_nb_id and rt.get("loaded_model") == (cached_selection or {}).get("repo"))
+                    )
+                    for rt in self.warm_runtimes.values()
+                )
+            )
 
         req_body = copy.deepcopy(body) if isinstance(body, dict) else {}
         if artifact_refs is not None:
@@ -1090,24 +1116,34 @@ class Jobs:
 
         parsed = parse_input(req_body, require_confirm_cu=False)
         has_custom = bool(parsed["custom_load_code"].strip() or parsed["custom_infer_code"].strip())
-        try:
-            selection = self.hub.resolve_model_target(parsed["model"], runner=parsed["runner"], revision=parsed.get("revision"))
-            self.hub.validate_selection(selection, parsed)
-        except hub.HubError as exc:
-            if (parsed["runner"] == "custom" or has_custom) and exc.status == 503:
-                clean_repo = str(parsed["model"]).strip()
-                selection = {
-                    "repo": clean_repo,
-                    "revision": parsed.get("revision"),
-                    "kind": "custom",
-                    "architecture": "",
-                    "restricted": False,
-                    "suggested_runner": "custom",
-                    "source": "custom_offline_fallback",
-                    "pt_files": [],
-                }
-            else:
-                raise
+        req_rev = parsed.get("revision")
+        reuse_cached_sel = bool(
+            cached_selection
+            and parsed["model"] in (cached_model, cached_selection.get("repo"))
+            and (req_rev is None or req_rev == cached_selection.get("revision"))
+            and (parsed["runner"] in ("auto", cached_runner))
+        )
+        if reuse_cached_sel:
+            selection = cached_selection
+        else:
+            try:
+                selection = self.hub.resolve_model_target(parsed["model"], runner=parsed["runner"], revision=parsed.get("revision"))
+                self.hub.validate_selection(selection, parsed)
+            except hub.HubError as exc:
+                if (parsed["runner"] == "custom" or has_custom) and exc.status == 503:
+                    clean_repo = str(parsed["model"]).strip()
+                    selection = {
+                        "repo": clean_repo,
+                        "revision": parsed.get("revision"),
+                        "kind": "custom",
+                        "architecture": "",
+                        "restricted": False,
+                        "suggested_runner": "custom",
+                        "source": "custom_offline_fallback",
+                        "pt_files": [],
+                    }
+                else:
+                    raise
         try:
             effective_runner = runners.resolve_runner(parsed["runner"], selection, has_custom_code=has_custom)
         except ValueError as exc:
@@ -1115,12 +1151,15 @@ class Jobs:
         if effective_runner == "custom" and not parsed["custom_infer_code"].strip():
             raise Problem(400, "使用 custom 引擎时须提供 custom_infer_code。")
 
-        session = self.backend.credentials()
-        try:
-            info = self.backend.account(session)
-            approved(info, parsed["spec"], parsed.get("confirmed_positive_balance"))
-        finally:
-            session.close()
+        if has_warm_owner and cached_owner:
+            info = {"owner": cached_owner, "usage": None}
+        else:
+            session = self.backend.credentials()
+            try:
+                info = self.backend.account(session)
+                approved(info, parsed["spec"], parsed.get("confirmed_positive_balance"))
+            finally:
+                session.close()
 
         step_id = "interact-" + uuid4().hex[:16]
         done_ev = Event()
@@ -1551,10 +1590,16 @@ class Jobs:
                             w_cur["loaded_revision"] = None
                             w_cur["loaded_fingerprint"] = None
                             w_cur["loaded_at"] = None
+                            w_cur["service_port"] = None
+                            w_cur["service_url"] = None
+                            w_cur["service_model"] = None
                             w_cur["needs_kernel_restart"] = False
                             w_cur["recovered"] = False
                             w_cur["adopted"] = False
                             self._persist_runtime_state()
+                    close_relays = getattr(executor, "close_service_relays", None)
+                    if callable(close_relays):
+                        close_relays(endpoint)
                 self.update(row, endpoint=endpoint, runtime=f"runtimes/{endpoint}", resource_state="allocated")
                 return {
                     "endpoint": endpoint,
@@ -1922,7 +1967,18 @@ class Jobs:
                 raise Problem(409, "已有运行时释放待核实，本任务未申请资源。", code="cleanup_pending")
 
             session = self.backend.credentials()
-            approved(self.backend.account(session), row["spec"], body.get("confirmed_positive_balance"))
+            skip_account_check = False
+            if row.get("_ephemeral") and row.get("owner"):
+                with self.changed:
+                    ep_nb = row.get("notebook_id")
+                    skip_account_check = any(
+                        rt.get("owner") in (None, row["owner"])
+                        and rt.get("state") == "idle"
+                        and (not ep_nb or rt.get("notebook_id") == ep_nb)
+                        for rt in self.warm_runtimes.values()
+                    )
+            if not skip_account_check:
+                approved(self.backend.account(session), row["spec"], body.get("confirmed_positive_balance"))
             if event.is_set():
                 raise executor.Cancelled()
 
@@ -2159,6 +2215,9 @@ class Jobs:
                             w_rt["loaded_at"] = utc()
                             w_rt["notebook_id"] = row.get("notebook_id")
                             w_rt["gpu"] = val.get("gpu")
+                            w_rt["service_port"] = val.get("service_port")
+                            w_rt["service_url"] = val.get("service_url")
+                            w_rt["service_model"] = val.get("service_model")
                             self._persist_runtime_state()
                     self.update(
                         row,
@@ -2198,6 +2257,15 @@ class Jobs:
                         saved_artifacts = []
                     else:
                         saved_artifacts = self._save_artifacts(artifact_owner_id, val.get("artifacts") or [])
+                    if val.get("service_port"):
+                        with self.changed:
+                            w_rt = self.warm_runtimes.get(endpoint)
+                            if w_rt is not None:
+                                w_rt["service_port"] = val.get("service_port")
+                                w_rt["service_url"] = val.get("service_url")
+                                if val.get("service_model"):
+                                    w_rt["service_model"] = val.get("service_model")
+                                self._persist_runtime_state()
                     drive_output_dir = val.get("drive_output_dir")
                     output = {
                         "kind": row.get("task") or row["selection"].get("kind") or row["runner"],
@@ -2386,6 +2454,9 @@ class Jobs:
                             w_rt["loaded_revision"] = None
                             w_rt["loaded_fingerprint"] = None
                             w_rt["loaded_at"] = None
+                            w_rt["service_port"] = None
+                            w_rt["service_url"] = None
+                            w_rt["service_model"] = None
                         self._persist_runtime_state()
                     row["stages"]["release"] = {
                         "started_at": utc(),
@@ -3121,6 +3192,197 @@ class Jobs:
                     self._persist_runtime_state()
                 self.changed.notify_all()
 
+    def _close_service_relays_best_effort(self, endpoint: str | None = None):
+        try:
+            executor = self._get_executor()
+            fn = getattr(executor, "close_service_relays", None)
+            if callable(fn):
+                fn(endpoint)
+        except Exception:
+            pass
+
+    def _discover_service_port_via_probe(self, notebook_id: str | None, endpoint: str) -> tuple[int | None, str | None]:
+        snippet = (
+            "import json\n"
+            "from urllib.parse import urlsplit\n"
+            "_eng = STATE.get('engine') if isinstance(STATE.get('engine'), dict) else {}\n"
+            "_port = None\n"
+            "for _u in (STATE.get('service_url'), STATE.get('service_root'), _eng.get('root'), _eng.get('base_url'), _eng.get('url'), STATE.get('base_url'), STATE.get('url')):\n"
+            "    if isinstance(_u, str) and _u.strip():\n"
+            "        _sp = urlsplit(_u.strip())\n"
+            "        if _sp.scheme in ('http', 'https') and _sp.hostname in ('127.0.0.1', 'localhost') and _sp.port:\n"
+            "            _port = int(_sp.port)\n"
+            "            break\n"
+            "if _port is None:\n"
+            "    for _p in (STATE.get('service_port'), _eng.get('port'), STATE.get('port')):\n"
+            "        try:\n"
+            "            _pi = int(_p)\n"
+            "            if 1024 <= _pi <= 65535:\n"
+            "                _port = _pi\n"
+            "                break\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "_m = STATE.get('service_model') or _eng.get('served_name') or _eng.get('model') or STATE.get('served_name')\n"
+            "print(json.dumps({'port': _port, 'model': _m}))\n"
+        )
+        try:
+            res = self.probe_warm_runtime(snippet, notebook_id=notebook_id, endpoint=endpoint, timeout=15.0)
+            if not res.get("ok"):
+                return None, None
+            raw = (res.get("stdout") or "").strip().splitlines()
+            if not raw:
+                return None, None
+            parsed = json.loads(raw[-1])
+            port = parsed.get("port")
+            model = parsed.get("model")
+            if isinstance(port, int) and 1024 <= port <= 65535:
+                return port, (str(model).strip() if isinstance(model, str) and model.strip() else None)
+        except Exception:
+            pass
+        return None, None
+
+    def resolve_openai_service_runtime(self, model: str | None = None) -> dict | None:
+        want = str(model or "").strip().lower()
+        with self.changed:
+            candidates = [
+                rt for rt in self.warm_runtimes.values()
+                if rt.get("state") in ("idle", "busy")
+                and not rt.get("needs_kernel_restart")
+                and (rt.get("loaded_at") or rt.get("loaded_model"))
+            ]
+            if want:
+                for rt in candidates:
+                    svc_m = str(rt.get("service_model") or "").strip().lower()
+                    load_m = str(rt.get("loaded_model") or "").strip().lower()
+                    if want in (svc_m, load_m) or (load_m and load_m.split("/")[-1] == want):
+                        if rt.get("service_port") or rt.get("loaded_runner") in ("custom", "sglang"):
+                            return dict(rt)
+            svc_rts = [rt for rt in candidates if rt.get("service_port")]
+            if len(svc_rts) == 1:
+                return dict(svc_rts[0])
+            if not want and len(candidates) == 1 and candidates[0].get("loaded_runner") in ("custom", "sglang"):
+                return dict(candidates[0])
+        return None
+
+    def stream_service_request(
+        self,
+        *,
+        notebook_id: str | None = None,
+        model: str | None = None,
+        method: str = "GET",
+        path: str = "/health",
+        headers: dict | None = None,
+        body: bytes = b"",
+        on_head,
+        on_chunk,
+        cancel_event: Event | None = None,
+        timeout: float = 300.0,
+    ) -> dict:
+        """Stream an HTTP/SSE request to a Notebook's live local HTTP server inside its warm Colab VM."""
+        loc = self._job_locale()
+        target_ep = None
+        rt_snapshot = None
+        with self.changed:
+            if notebook_id:
+                rt_match = next(
+                    (r for r in self.warm_runtimes.values() if r.get("notebook_id") == notebook_id),
+                    None,
+                )
+            else:
+                rt_match = None
+            if rt_match is not None:
+                target_ep = rt_match["endpoint"]
+                rt_snapshot = dict(rt_match)
+        if rt_snapshot is None and not notebook_id:
+            rt_snapshot = self.resolve_openai_service_runtime(model)
+            if rt_snapshot is not None:
+                target_ep = rt_snapshot["endpoint"]
+
+        if rt_snapshot is None or rt_snapshot.get("needs_kernel_restart") or not (rt_snapshot.get("loaded_at") or rt_snapshot.get("loaded_model")):
+            raise Problem(
+                409,
+                _loc(
+                    loc,
+                    "Service is not started yet. Click Start Service first.",
+                    "服务尚未启动就绪，请先点击「启动服务」。",
+                ),
+                code="service_not_started",
+            )
+
+        svc_port = rt_snapshot.get("service_port")
+        if not svc_port:
+            disc_port, disc_model = self._discover_service_port_via_probe(
+                rt_snapshot.get("notebook_id"),
+                target_ep,
+            )
+            if disc_port:
+                svc_port = disc_port
+                with self.changed:
+                    w_cur = self.warm_runtimes.get(target_ep)
+                    if w_cur is not None:
+                        w_cur["service_port"] = disc_port
+                        w_cur["service_url"] = f"http://127.0.0.1:{disc_port}"
+                        if disc_model:
+                            w_cur["service_model"] = disc_model
+                        self._persist_runtime_state()
+        if not svc_port:
+            raise Problem(
+                404,
+                _loc(
+                    loc,
+                    "This Notebook has not exposed a local HTTP service port (set STATE['service_url'] in load_code).",
+                    "当前 Notebook 未暴露内部 HTTP 服务端口（可在 load_code 中设置 STATE['service_url']）。",
+                ),
+                code="service_port_not_configured",
+            )
+
+        with self.changed:
+            w_live = self.warm_runtimes.get(target_ep)
+            if w_live is None:
+                raise Problem(409, "GPU 运行时已释放，请重新启动服务。", code="service_not_started")
+            conn = {
+                "endpoint": target_ep,
+                "url": w_live.get("url"),
+                "token": w_live.get("token"),
+                "expires_at": w_live.get("expires_at"),
+            }
+            need_refresh = not conn.get("token") or not conn.get("url") or self._is_token_expiring(conn.get("expires_at"))
+
+        if need_refresh:
+            session = self.backend.credentials()
+            try:
+                refreshed = self.backend.refresh_runtime_connection(session, target_ep)
+            finally:
+                session.close()
+            conn["url"] = refreshed["url"]
+            conn["token"] = refreshed["token"]
+            conn["expires_at"] = refreshed["expires_at"]
+            with self.changed:
+                w_cur = self.warm_runtimes.get(target_ep)
+                if w_cur is not None:
+                    w_cur["url"] = refreshed["url"]
+                    w_cur["token"] = refreshed["token"]
+                    w_cur["expires_at"] = refreshed["expires_at"]
+                    self._persist_runtime_state()
+
+        executor = self._get_executor()
+        stream_fn = getattr(executor, "stream_http_service", None)
+        if not callable(stream_fn):
+            raise Problem(501, "当前执行器不支持流式服务代理。", code="service_proxy_unsupported")
+
+        return stream_fn(
+            conn,
+            port=int(svc_port),
+            method=method,
+            path=path,
+            headers=headers or {},
+            body=body or b"",
+            on_head=on_head,
+            on_chunk=on_chunk,
+            cancel_event=cancel_event,
+            timeout=timeout,
+        )
+
     def release_active_runtime(self, endpoint=None, *, notebook_id=None, all_runtimes=False):
         targets = []
         skipped_busy = []
@@ -3198,6 +3460,8 @@ class Jobs:
                         self.save(row)
             self._persist_runtime_state()
             self.recovery_error = None
+        for target in released_eps:
+            self._close_service_relays_best_effort(target)
         return {
             "released": bool(released_eps),
             "endpoint": released_eps[0] if released_eps else None,
@@ -3495,6 +3759,7 @@ class Jobs:
                 self.release_active_runtime(idle_ep)
             except Exception as exc:
                 logger.warning("Failed to release warm runtime %s on shutdown: %s", idle_ep, redact_secrets(exc))
+        self._close_service_relays_best_effort(None)
 
     def _run_job_thread(self, row, body, start):
         try:
