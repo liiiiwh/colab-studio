@@ -3033,6 +3033,53 @@
       const hfRow = renderConnectivityEntry("Hugging Face", source.huggingface || source.hf || source.hugging_face);
       if (colabRow) lines.push(colabRow);
       if (hfRow) lines.push(hfRow);
+
+      const egress = data?.egress && typeof data.egress === "object" ? data.egress : null;
+      if (egress) {
+        const greg = egress.google_region && typeof egress.google_region === "object" ? egress.google_region : null;
+        if (greg && (greg.ok || greg.ip || greg.country_code || greg.country_name)) {
+          const gParts = [L("Google / Colab Egress", "Google / Colab 出口")];
+          if (greg.ip) gParts.push(greg.ip);
+          const regionText =
+            greg.country_name && greg.country_code
+              ? `${greg.country_name} (${greg.country_code})`
+              : greg.country_name || greg.country_code || "";
+          if (regionText) gParts.push(regionText);
+          if (greg.colab_restricted) {
+            gParts.push(
+              L(
+                "Colab may block this location (HTTP 503) — switch proxy exit to US/EU/JP/TW",
+                "Colab 可能限制该地区分配 GPU（HTTP 503），建议将 Google/Colab 分流切至美/欧/日/台节点"
+              )
+            );
+          }
+          lines.push(makeEl("p", gParts.join(" · "), greg.colab_restricted ? "status-err" : "status-ok"));
+        }
+
+        const v4 = egress.ipv4 && typeof egress.ipv4 === "object" ? egress.ipv4 : null;
+        if (v4 && v4.ip) {
+          const v4Parts = [L("General Egress (IPv4)", "常规出口（IPv4）"), v4.ip];
+          const loc = [v4.location, v4.country_code, v4.colo ? `edge ${v4.colo}` : ""].filter(Boolean).join(" / ");
+          if (loc) v4Parts.push(loc);
+          lines.push(makeEl("p", v4Parts.join(" · "), "muted"));
+        }
+
+        const v6 = egress.ipv6 && typeof egress.ipv6 === "object" ? egress.ipv6 : null;
+        if (v6 && v6.ip) {
+          const v6Parts = [L("IPv6 Egress", "IPv6 出口"), v6.ip];
+          if (v6.country_code) v6Parts.push(v6.country_code);
+          if (v6.leak_warning) {
+            v6Parts.push(
+              L(
+                "Direct IPv6 bypasses IPv4-only TUN and may cause HF/Google resets",
+                "检测到直连 IPv6 绕过代理，可能导致 Hugging Face / Google 连接重置"
+              )
+            );
+          }
+          lines.push(makeEl("p", v6Parts.join(" · "), v6.leak_warning ? "status-warn" : "muted"));
+        }
+      }
+
       if (lines.length === 0) {
         lines.push(makeEl("p", formatErrorDetail(data) || L("Check complete", "检测完成")));
       }

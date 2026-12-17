@@ -90,6 +90,69 @@ class ConnectivityAndAccountTests(unittest.TestCase):
         self.assertIn("DNS fail", result["huggingface"]["error"])
         self.assertNotIn("hf_secret123456", result["huggingface"]["error"])
 
+    def test_check_connectivity_detects_google_region_restricted_and_cloudflare_egress(self):
+        class _FakeResp:
+            def __init__(self, status_code=200, text="", json_data=None):
+                self.status_code = status_code
+                self.text = text
+                self._json = json_data
+
+            def json(self):
+                if self._json is None:
+                    raise ValueError("no json")
+                return self._json
+
+            def close(self):
+                pass
+
+        class _DispatchSession:
+            def __init__(self):
+                self.trust_env = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def get(self, url, **kw):
+                if "colab.research.google.com" in url:
+                    return _FakeResp(200)
+                if "huggingface.co" in url:
+                    return _FakeResp(200)
+                if "www.google.com" in url:
+                    return _FakeResp(
+                        200,
+                        text=(
+                            '<html lang="en-HK"><body><div class="O3yKUb">Hong Kong</div>'
+                            '<div><a href="https://about.google/?utm_source=google-HK">About</a></div></body></html>'
+                        ),
+                    )
+                if "cloudflare.com/cdn-cgi/trace" in url:
+                    return _FakeResp(200, text="ip=23.236.118.85\nloc=SG\ncolo=SIN\n")
+                if "ipinfo.io" in url:
+                    return _FakeResp(
+                        200,
+                        json_data={"ip": "23.236.118.85", "country": "SG", "city": "Singapore", "region": "Central"},
+                    )
+                raise backend.requests.ConnectionError(f"unexpected url {url}")
+
+        res = backend.check_connectivity(
+            session_factory=_DispatchSession,
+            include_egress=True,
+            stun_probe=lambda: "129.227.142.130",
+        )
+        self.assertTrue(res["ok"])
+        egress = res["egress"]
+        self.assertTrue(egress["google_region"]["ok"])
+        self.assertEqual(egress["google_region"]["ip"], "129.227.142.130")
+        self.assertEqual(egress["google_region"]["country_code"], "HK")
+        self.assertEqual(egress["google_region"]["country_name"], "Hong Kong")
+        self.assertTrue(egress["google_region"]["colab_restricted"])
+        self.assertEqual(egress["ipv4"]["ip"], "23.236.118.85")
+        self.assertEqual(egress["ipv4"]["country_code"], "SG")
+        self.assertEqual(egress["ipv4"]["colo"], "SIN")
+
     def test_account_succeeds_via_tunnel_api_without_calling_disabled_v1beta(self):
         session = MagicMock()
         session.credentials.granted_scopes = list(backend.auth.PUBLIC_SCOPES)

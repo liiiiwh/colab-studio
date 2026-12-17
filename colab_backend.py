@@ -4,8 +4,11 @@ import json
 import logging
 import os
 import re
+import socket
+import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
@@ -14,6 +17,7 @@ from uuid import uuid4
 
 import keyring
 import requests
+from requests.adapters import HTTPAdapter
 from colab_cli import auth
 from colab_cli.client import (
     Accelerator,
@@ -460,25 +464,306 @@ def _assignment_summary(item):
     }
 
 
-def check_connectivity(session_factory=None):
+_COLAB_RESTRICTED_COUNTRIES = frozenset({"CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY"})
+_GOOGLE_UTM_COUNTRY_RE = re.compile(r"utm_source=google-([A-Z]{2})\b")
+_GOOGLE_HTML_LANG_COUNTRY_RE = re.compile(r'<html\b[^>]*\blang="[a-z]{2,3}-([A-Z]{2})"', re.IGNORECASE)
+_GOOGLE_FOOTER_COUNTRY_RE = re.compile(
+    r"<div[^>]*>([^<]{2,48})</div>\s*<div[^>]*>(?:<div[^>]*>)?<a[^>]+(?:about\.google|intl/en/ads|policies/privacy)",
+    re.IGNORECASE,
+)
+
+
+class _SourceAddrAdapter(HTTPAdapter):
+    def __init__(self, source_address, **kwargs):
+        self._source_address = source_address
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["source_address"] = self._source_address
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def _has_explicit_proxy_env() -> bool:
+    for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        if str(os.environ.get(key) or "").strip():
+            return True
+    return False
+
+
+def _make_probe_session(session_factory=None, *, source_address=None):
+    if session_factory is not None:
+        return session_factory()
+    sess = requests.Session()
+    sess.trust_env = True
+    if source_address is not None and not _has_explicit_proxy_env():
+        adapter = _SourceAddrAdapter(source_address)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+    return sess
+
+
+def _probe_google_stun_ip(timeout: float = 2.5) -> str | None:
+    """Discover the IPv4 egress address seen by *.google.com via Google's public STUN server (TUN/direct only)."""
+    if _has_explicit_proxy_env():
+        return None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        txid = os.urandom(12)
+        req = struct.pack("!HHI12s", 0x0001, 0, 0x2112A442, txid)
+        sock.sendto(req, ("stun.l.google.com", 19302))
+        data, _ = sock.recvfrom(1024)
+        if len(data) < 20 or data[8:20] != txid:
+            return None
+        pos = 20
+        while pos + 4 <= len(data):
+            atype, alen = struct.unpack("!HH", data[pos : pos + 4])
+            aval = data[pos + 4 : pos + 4 + alen]
+            pos += 4 + ((alen + 3) & ~3)
+            if atype == 0x0020 and alen >= 8 and aval[1] == 1:
+                ip_int = struct.unpack("!I", aval[4:8])[0] ^ 0x2112A442
+                return socket.inet_ntoa(struct.pack("!I", ip_int))
+            if atype == 0x0001 and alen >= 8 and aval[1] == 1:
+                return socket.inet_ntoa(aval[4:8])
+        return None
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _parse_google_region_html(html: str) -> tuple[str | None, str | None]:
+    text = str(html or "")
+    code = None
+    name = None
+    m_utm = _GOOGLE_UTM_COUNTRY_RE.search(text)
+    if m_utm:
+        code = m_utm.group(1).upper()
+    if not code:
+        m_lang = _GOOGLE_HTML_LANG_COUNTRY_RE.search(text[:4096])
+        if m_lang:
+            code = m_lang.group(1).upper()
+    m_footer = _GOOGLE_FOOTER_COUNTRY_RE.search(text)
+    if m_footer:
+        cand = m_footer.group(1).strip()
+        if cand and "<" not in cand and ">" not in cand:
+            name = cand
+    return code, name
+
+
+def _probe_google_region(session_factory=None, *, stun_probe=None) -> dict:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    country_code = None
+    country_name = None
+    ipv4_fallback = False
+    err_msg = None
+
+    attempts = [None]
+    if session_factory is None and not _has_explicit_proxy_env():
+        attempts.append(("0.0.0.0", 0))
+
+    for idx, src_addr in enumerate(attempts):
+        try:
+            with _make_probe_session(session_factory, source_address=src_addr) as sess:
+                resp = sess.get(
+                    "https://www.google.com/?hl=en",
+                    headers=headers,
+                    timeout=(4, 6),
+                    allow_redirects=True,
+                )
+                code, name = _parse_google_region_html(resp.text)
+                if code or name:
+                    country_code = code
+                    country_name = name
+                    ipv4_fallback = idx > 0
+                    err_msg = None
+                    break
+                if resp.status_code < 400:
+                    err_msg = None
+                    break
+                err_msg = f"HTTP {resp.status_code}"
+        except requests.RequestException as exc:
+            err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")
+            continue
+
+    google_ip = None
+    try:
+        fn = stun_probe if callable(stun_probe) else _probe_google_stun_ip
+        google_ip = fn()
+    except Exception:
+        google_ip = None
+
+    restricted = bool(country_code and country_code in _COLAB_RESTRICTED_COUNTRIES)
+    ok = bool(country_code or country_name or google_ip)
+    return {
+        "ok": ok,
+        "ip": google_ip,
+        "country_code": country_code,
+        "country_name": country_name,
+        "colab_restricted": restricted,
+        "ipv4_fallback": ipv4_fallback,
+        "source": "google.com",
+        "error": None if ok else err_msg,
+    }
+
+
+def _probe_cloudflare_trace(session_factory=None, *, source_address=None) -> dict | None:
+    try:
+        with _make_probe_session(session_factory, source_address=source_address) as sess:
+            resp = sess.get(
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                timeout=(3.5, 5),
+                allow_redirects=False,
+            )
+            if resp.status_code != 200:
+                return None
+            fields = {}
+            for line in resp.text.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    fields[k.strip()] = v.strip()
+            ip = fields.get("ip") or None
+            loc = (fields.get("loc") or "").upper() or None
+            colo = (fields.get("colo") or "").upper() or None
+            if not ip:
+                return None
+            return {
+                "ip": ip,
+                "country_code": loc,
+                "colo": colo,
+                "is_ipv6": ":" in ip,
+                "source": "cloudflare",
+            }
+    except requests.RequestException:
+        return None
+
+
+def _probe_geo_enrich(session_factory=None, *, source_address=None) -> dict | None:
+    for url in ("https://ipinfo.io/json", "https://ipwho.is/"):
+        try:
+            with _make_probe_session(session_factory, source_address=source_address) as sess:
+                resp = sess.get(url, timeout=(2.5, 3.5))
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                if not isinstance(data, dict) or data.get("success") is False:
+                    continue
+                ip = str(data.get("ip") or "").strip() or None
+                cc = str(data.get("country_code") or data.get("country") or "").strip().upper()
+                if len(cc) != 2:
+                    cc = None
+                city = str(data.get("city") or "").strip()
+                region = str(data.get("region") or "").strip()
+                country_name = str(data.get("country") or "").strip() if len(str(data.get("country") or "")) > 2 else ""
+                loc_parts = [p for p in (city, region, country_name) if p and p != cc]
+                if ip:
+                    return {
+                        "ip": ip,
+                        "country_code": cc,
+                        "location": ", ".join(loc_parts) or None,
+                        "org": str(data.get("org") or (data.get("connection") or {}).get("isp") or "").strip() or None,
+                        "is_ipv6": ":" in ip,
+                        "source": "ipinfo" if "ipinfo" in url else "ipwho",
+                    }
+        except Exception:
+            continue
+    return None
+
+
+def check_connectivity(session_factory=None, *, include_egress=None, stun_probe=None):
     def _probe(url):
+        t0 = time.monotonic()
         try:
             with (session_factory() if session_factory else requests.Session()) as sess:
                 sess.trust_env = True
                 resp = sess.get(url, timeout=(6, 10), allow_redirects=False, stream=True)
                 status = resp.status_code
                 resp.close()
-                return {"ok": 200 <= status < 400, "status": status, "error": None}
+                return {
+                    "ok": 200 <= status < 400,
+                    "status": status,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "error": None,
+                }
         except requests.RequestException as exc:
             return {
                 "ok": False,
                 "status": None,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
             }
 
-    google = _probe("https://colab.research.google.com/")
-    hf = _probe("https://huggingface.co/api/models?limit=1")
-    return {"ok": google["ok"] and hf["ok"], "google": google, "huggingface": hf}
+    want_egress = (session_factory is None) if include_egress is None else bool(include_egress)
+    if not want_egress:
+        google = _probe("https://colab.research.google.com/")
+        hf = _probe("https://huggingface.co/api/models?limit=1")
+        return {"ok": google["ok"] and hf["ok"], "google": google, "huggingface": hf}
+
+    use_split_family = session_factory is None and not _has_explicit_proxy_env()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fut_google = pool.submit(_probe, "https://colab.research.google.com/")
+        fut_hf = pool.submit(_probe, "https://huggingface.co/api/models?limit=1")
+        fut_greg = pool.submit(_probe_google_region, session_factory, stun_probe=stun_probe)
+        fut_cf_v4 = pool.submit(
+            _probe_cloudflare_trace,
+            session_factory,
+            source_address=("0.0.0.0", 0) if use_split_family else None,
+        )
+        fut_cf_v6 = (
+            pool.submit(_probe_cloudflare_trace, session_factory, source_address=("::", 0))
+            if use_split_family
+            else None
+        )
+        fut_geo = pool.submit(
+            _probe_geo_enrich,
+            session_factory,
+            source_address=("0.0.0.0", 0) if use_split_family else None,
+        )
+
+        google = fut_google.result()
+        hf = fut_hf.result()
+        google_region = fut_greg.result()
+        cf_v4 = fut_cf_v4.result()
+        cf_v6 = fut_cf_v6.result() if fut_cf_v6 is not None else None
+        geo_v4 = fut_geo.result()
+
+    ipv4_info = None
+    if geo_v4 and not geo_v4.get("is_ipv6"):
+        ipv4_info = dict(geo_v4)
+        if cf_v4 and cf_v4.get("colo") and not ipv4_info.get("colo"):
+            ipv4_info["colo"] = cf_v4["colo"]
+    elif cf_v4 and not cf_v4.get("is_ipv6"):
+        ipv4_info = dict(cf_v4)
+
+    ipv6_info = None
+    if cf_v6 and cf_v6.get("is_ipv6"):
+        ipv6_info = dict(cf_v6)
+        v4_cc = (ipv4_info or {}).get("country_code")
+        v6_cc = ipv6_info.get("country_code")
+        ipv6_info["leak_warning"] = bool(
+            v6_cc in _COLAB_RESTRICTED_COUNTRIES and (not v4_cc or v4_cc != v6_cc or not hf.get("ok"))
+        )
+    elif cf_v4 and cf_v4.get("is_ipv6"):
+        ipv6_info = dict(cf_v4)
+        ipv6_info["leak_warning"] = bool(ipv6_info.get("country_code") in _COLAB_RESTRICTED_COUNTRIES)
+
+    egress = {
+        "google_region": google_region,
+        "ipv4": ipv4_info,
+        "ipv6": ipv6_info,
+    }
+    return {
+        "ok": google["ok"] and hf["ok"],
+        "google": google,
+        "huggingface": hf,
+        "egress": egress,
+    }
 
 
 def _is_transient_colab_error(exc):

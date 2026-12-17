@@ -5998,6 +5998,56 @@ test("Slice 47: interactive preview interact() and run() strictly refuse with 40
   h.app.destroy();
 });
 
+test("Slice 48: Network check displays Google/Colab egress IP, restricted region warning, and IPv6 leak alert", async () => {
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "POST /api/network/test": {
+        status: 200,
+        data: {
+          ok: false,
+          google: { ok: true, status: 200, latency_ms: 180 },
+          huggingface: { ok: false, status: null, error: "ConnectionResetError(54)" },
+          egress: {
+            google_region: {
+              ok: true,
+              ip: "129.227.142.130",
+              country_code: "HK",
+              country_name: "Hong Kong",
+              colab_restricted: true,
+            },
+            ipv4: {
+              ip: "23.236.118.85",
+              country_code: "SG",
+              location: "Singapore",
+              colo: "SIN",
+            },
+            ipv6: {
+              ip: "240e:47f:32e0::1",
+              country_code: "CN",
+              leak_warning: true,
+            },
+          },
+        },
+      },
+    }),
+  });
+  await h.app.boot();
+
+  await h.$("net-test").click();
+  await new Promise((r) => setTimeout(r, 20));
+  const netBox = h.$("net-status");
+  assert.equal(netBox.hidden, false);
+  const txt = netBox.textContent;
+  assert.ok(txt.includes("129.227.142.130"), `Must show Google egress IP: ${txt}`);
+  assert.ok(txt.includes("Hong Kong (HK)"), `Must show Google perceived region: ${txt}`);
+  assert.ok(txt.includes("HTTP 503"), `Must warn about Colab location block: ${txt}`);
+  assert.ok(txt.includes("23.236.118.85"), `Must show IPv4 general egress: ${txt}`);
+  assert.ok(txt.includes("240e:47f:32e0::1"), `Must show IPv6 egress when leaking: ${txt}`);
+  assert.ok(netBox.querySelector(".status-warn"), "IPv6 leak row should use status-warn styling");
+
+  h.app.destroy();
+});
+
 
 
 

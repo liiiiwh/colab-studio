@@ -1771,6 +1771,15 @@ class Jobs:
                                     )
                                 },
                             )
+                        if attempt == 5 or (attempt > 5 and (attempt - 5) % 20 == 0):
+                            self.append_log(
+                                row,
+                                _loc(
+                                    job_loc,
+                                    "Tip: persistent HTTP 503 can be GPU pool congestion or a location-restricted proxy exit (e.g. HK/CN). Click Network in the top bar to check your Google/Colab exit region.",
+                                    "提示：若持续出现 HTTP 503，除了算力池繁忙外，也可能是当前代理访问 Google/Colab 的出口地区受限（如香港/内地直连）；可点击顶部「网络」查看 Google/Colab 出口 IP 与地区。",
+                                ),
+                            )
                     wait_until = time.monotonic() + delay
                     while time.monotonic() < wait_until:
                         if cancel_event is not None and cancel_event.is_set():

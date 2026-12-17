@@ -1719,6 +1719,10 @@ button.small,
   color: var(--err-text);
 }
 
+.status-warn {
+  color: var(--warn-text);
+}
+
 .muted {
   color: var(--text-muted);
 }
