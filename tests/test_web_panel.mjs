@@ -5647,6 +5647,78 @@ test("Slice 43: interacting state hides delete button and shows stop, queued job
   h.app.destroy();
 });
 
+test("Slice 44: clicking Notebook header title enables inline rename with Enter/blur save, IME guard, and Escape cancel", async () => {
+  const nb = {
+    id: "nb-rename",
+    title: "Original Title",
+    kind: "inference",
+    model: "org/demo",
+    runner: "custom",
+    recommended_gpu: "T4",
+    load_code: "pass",
+    run_code: "RESULT = {}",
+    ui_schema: { inputs: [], hud: [], output_type: "text" },
+    chat_history: [],
+  };
+  const putPayloads = [];
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "PUT /api/notebooks/nb-rename": ({ body }) => {
+        putPayloads.push(body);
+        nb.title = body.title;
+        return { status: 200, data: { notebook: { ...nb }, drive_sync: { ok: true, synced_at: "2026-12-17T03:25:00Z" } } };
+      },
+    }),
+  });
+  await h.app.boot();
+
+  const titleEl = h.$("nb-title");
+  const inputEl = h.$("nb-title-input");
+  assert.equal(titleEl.textContent, "Original Title");
+  assert.equal(titleEl.hidden, false);
+  assert.equal(inputEl.hidden, true);
+
+  // 1. Click title -> opens inline input, Escape cancels without API call
+  await titleEl.click();
+  assert.equal(titleEl.hidden, true);
+  assert.equal(inputEl.hidden, false);
+  assert.equal(inputEl.value, "Original Title");
+  inputEl.value = "Discarded Title";
+  await inputEl.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(putPayloads.length, 0);
+  assert.equal(titleEl.hidden, false);
+  assert.equal(inputEl.hidden, true);
+  assert.equal(titleEl.textContent, "Original Title");
+
+  // 2. Click title, IME Enter (isComposing=true) must NOT prematurely save; real Enter saves and updates header/sidebar/editor
+  await titleEl.click();
+  inputEl.value = "新任务标题";
+  await inputEl.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true, preventDefault() {} });
+  assert.equal(putPayloads.length, 0, "IME composition Enter must not submit");
+  assert.equal(inputEl.hidden, false);
+
+  await inputEl.dispatchEvent({ type: "keydown", key: "Enter", isComposing: false, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(putPayloads.length, 1);
+  assert.deepEqual(putPayloads[0], { title: "新任务标题" });
+  assert.equal(titleEl.hidden, false);
+  assert.equal(inputEl.hidden, true);
+  assert.equal(titleEl.textContent, "新任务标题");
+  assert.equal(h.$("edit-title").value, "新任务标题");
+  assert.ok(h.$("nb-list").textContent.includes("新任务标题"));
+
+  // 3. Click title, change value, and blur -> saves cleanly
+  await titleEl.click();
+  inputEl.value = "Blur Saved Title";
+  await inputEl.dispatchEvent({ type: "blur" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(putPayloads.length, 2);
+  assert.equal(titleEl.textContent, "Blur Saved Title");
+
+  h.app.destroy();
+});
+
 
 
 

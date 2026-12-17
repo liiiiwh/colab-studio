@@ -170,7 +170,10 @@
         <div id="workbench-active" class="workbench-active" hidden>
           <div class="nb-header">
             <div class="nb-heading">
-              <h1 id="nb-title"></h1>
+              <div class="nb-title-row">
+                <h1 id="nb-title" class="nb-title-editable" tabindex="0" role="button"></h1>
+                <input id="nb-title-input" class="nb-title-input" type="text" maxlength="200" hidden>
+              </div>
               <p id="nb-desc" class="nb-desc" hidden></p>
               <div id="nb-badges" class="badge-row"></div>
             </div>

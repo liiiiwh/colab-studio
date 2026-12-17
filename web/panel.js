@@ -3579,15 +3579,105 @@
       }
     }
 
+    let nbTitleEditingId = null;
+    let nbTitleSaving = false;
+
+    function exitInlineTitleEdit() {
+      nbTitleEditingId = null;
+      const titleEl = $("nb-title");
+      const inputEl = $("nb-title-input");
+      if (inputEl) {
+        inputEl.hidden = true;
+        inputEl.disabled = false;
+      }
+      if (titleEl) {
+        titleEl.hidden = false;
+      }
+    }
+
+    function beginInlineTitleEdit() {
+      if (!activeNotebook?.id || nbTitleSaving) return;
+      const titleEl = $("nb-title");
+      const inputEl = $("nb-title-input");
+      if (!titleEl || !inputEl) return;
+      nbTitleEditingId = activeNotebook.id;
+      inputEl.value = activeNotebook.title || "";
+      inputEl.placeholder = L("Notebook title", "输入任务标题");
+      inputEl.setAttribute("aria-label", L("Edit Notebook title", "编辑任务标题"));
+      titleEl.hidden = true;
+      inputEl.hidden = false;
+      if (typeof inputEl.focus === "function") inputEl.focus();
+      if (typeof inputEl.select === "function") inputEl.select();
+    }
+
+    async function commitInlineTitleEdit() {
+      const targetId = nbTitleEditingId;
+      const inputEl = $("nb-title-input");
+      if (!targetId || nbTitleSaving || !inputEl || inputEl.hidden) return;
+      const currentNb =
+        (activeNotebook?.id === targetId ? activeNotebook : notebooks.find((n) => n.id === targetId)) || null;
+      const prevTitle = String(currentNb?.title || "").trim();
+      const nextTitle = String(inputEl.value || "").trim();
+      if (!currentNb || !nextTitle || nextTitle === prevTitle) {
+        exitInlineTitleEdit();
+        return;
+      }
+      if (nextTitle.length > 200) {
+        notice(L("Title must be 1 to 200 characters", "标题须为 1 到 200 字符的非空文本"), true);
+        if (typeof inputEl.focus === "function") inputEl.focus();
+        return;
+      }
+      nbTitleSaving = true;
+      inputEl.disabled = true;
+      try {
+        const res = await api(`notebooks/${encodeURIComponent(targetId)}`, "PUT", { title: nextTitle });
+        const updated = res?.notebook || { ...currentNb, title: nextTitle };
+        upsertNotebook(updated);
+        if (activeNotebook?.id === targetId) {
+          activeNotebook = updated;
+          if ($("edit-title")) $("edit-title").value = updated.title || "";
+        }
+        if (res?.drive_sync) {
+          renderDriveSyncStatus(res.drive_sync);
+        }
+        exitInlineTitleEdit();
+        renderActiveNotebookHeader();
+        renderNotebookList();
+        notice(L("Title updated", "标题已更新"));
+      } catch (err) {
+        exitInlineTitleEdit();
+        renderActiveNotebookHeader();
+        notice(L(`Failed to update title: ${formatError(err)}`, `修改标题失败：${formatError(err)}`), true);
+      } finally {
+        nbTitleSaving = false;
+      }
+    }
+
     function renderActiveNotebookHeader() {
       if (!activeNotebook) {
+        exitInlineTitleEdit();
         $("workbench-empty").hidden = false;
         $("workbench-active").hidden = true;
         return;
       }
       $("workbench-empty").hidden = true;
       $("workbench-active").hidden = false;
-      $("nb-title").textContent = activeNotebook.title || L("Untitled Notebook", "未命名 Notebook");
+      if (nbTitleEditingId && nbTitleEditingId !== activeNotebook.id) {
+        exitInlineTitleEdit();
+      }
+      const titleEl = $("nb-title");
+      const titleText = activeNotebook.title || L("Untitled Notebook", "未命名 Notebook");
+      titleEl.textContent = titleText;
+      const editHint = L("Click to rename", "点击直接编辑标题");
+      titleEl.title = editHint;
+      titleEl.setAttribute("aria-label", `${titleText} (${editHint})`);
+      if (nbTitleEditingId === activeNotebook.id && $("nb-title-input")) {
+        titleEl.hidden = true;
+        $("nb-title-input").hidden = false;
+      } else {
+        titleEl.hidden = false;
+        if ($("nb-title-input")) $("nb-title-input").hidden = true;
+      }
 
       const descEl = $("nb-desc");
       if (activeNotebook.description) {
@@ -7635,6 +7725,36 @@
         $("btn-cancel").disabled = false;
       }
     });
+
+    if ($("nb-title")) {
+      $("nb-title").addEventListener("click", () => {
+        beginInlineTitleEdit();
+      });
+      $("nb-title").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " " || e.key === "F2") {
+          e.preventDefault();
+          beginInlineTitleEdit();
+        }
+      });
+    }
+
+    if ($("nb-title-input")) {
+      $("nb-title-input").addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void commitInlineTitleEdit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          exitInlineTitleEdit();
+        }
+      });
+      $("nb-title-input").addEventListener("blur", () => {
+        if (nbTitleEditingId && !nbTitleSaving) {
+          void commitInlineTitleEdit();
+        }
+      });
+    }
 
     $("script-form").addEventListener("submit", async (e) => {
       e.preventDefault();
