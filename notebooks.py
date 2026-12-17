@@ -663,7 +663,7 @@ def _source_lines(text: str) -> list[str]:
     return text.splitlines(keepends=True)
 
 
-def export_ipynb(nb: dict) -> dict:
+def export_ipynb(nb: dict, *, app_version: str = "") -> dict:
     title = str(nb.get("title") or "未命名 Notebook")
     description = str(nb.get("description") or "").strip()
     model = str(nb.get("model") or "").strip()
@@ -755,9 +755,173 @@ def export_ipynb(nb: dict) -> dict:
                 "name": "python3",
             },
             "language_info": {"name": "python"},
+            "colab_studio": export_task_bundle(nb, app_version=app_version),
         },
         "cells": cells,
     }
+
+
+TASK_BUNDLE_FORMAT = "colab-studio-task"
+TASK_BUNDLE_SCHEMA_VERSION = 1
+_UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+_PIP_LINE_RE = re.compile(r"^\s*(?:%pip|!pip|!python\s+-m\s+pip)\s+install\b(.*)$", re.IGNORECASE)
+
+
+def export_task_bundle(nb: dict, *, app_version: str = "") -> dict:
+    """Export a clean, portable Colab Studio task bundle stripped of private/account metadata."""
+    if not isinstance(nb, dict):
+        raise Problem(400, "无效的 Notebook 对象。", code="invalid_notebook")
+    portable: dict = {}
+    for key in sorted(_PATCHABLE_FIELDS):
+        if key in nb:
+            portable[key] = copy.deepcopy(nb[key])
+    bundle = {
+        "format": TASK_BUNDLE_FORMAT,
+        "schema_version": TASK_BUNDLE_SCHEMA_VERSION,
+        "exported_at": _utc_now(),
+        "notebook": portable,
+    }
+    if app_version:
+        bundle["app_version"] = str(app_version)
+    return bundle
+
+
+def export_task_filename(nb: dict, *, ext: str = ".colab-studio.json") -> tuple[str, str]:
+    """Return (ascii_fallback_filename, utf8_filename) for Content-Disposition downloads."""
+    nb_id = str(nb.get("id") or "task").strip() or "task"
+    raw_title = str(nb.get("title") or "").strip()
+    cleaned = _UNSAFE_FILENAME_RE.sub("-", raw_title)
+    cleaned = re.sub(r"\s+", "-", cleaned).strip(" .-")[:80]
+    utf8_base = cleaned or nb_id
+    ascii_clean = re.sub(r"[^A-Za-z0-9._-]+", "-", utf8_base).strip(" .-")[:64]
+    ascii_base = ascii_clean or re.sub(r"[^A-Za-z0-9._-]+", "-", nb_id).strip(" .-") or "task"
+    return f"{ascii_base}{ext}", f"{utf8_base}{ext}"
+
+
+def _extract_ipynb_fallback(doc: dict) -> dict:
+    """Convert a generic Jupyter .ipynb document into a portable Colab Studio Notebook patch."""
+    cells = doc.get("cells")
+    if not isinstance(cells, list) or not cells:
+        raise Problem(400, "无效的 .ipynb 文件：缺少 cells 内容。", code="invalid_import_file")
+    title = ""
+    desc_parts: list[str] = []
+    extra_packages: list[str] = []
+    code_blocks: list[str] = []
+
+    for cell in cells:
+        if not isinstance(cell, dict):
+            continue
+        ctype = cell.get("cell_type")
+        raw_src = cell.get("source")
+        if isinstance(raw_src, list):
+            src = "".join(str(x) for x in raw_src)
+        elif isinstance(raw_src, str):
+            src = raw_src
+        else:
+            src = ""
+        if ctype == "markdown":
+            for line in src.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if not title and stripped.startswith("#"):
+                    title = stripped.lstrip("#").strip()[:200]
+                elif len(desc_parts) < 3 and not stripped.startswith("- "):
+                    desc_parts.append(stripped)
+        elif ctype == "code":
+            kept_lines: list[str] = []
+            for line in src.splitlines():
+                m = _PIP_LINE_RE.match(line)
+                if m:
+                    try:
+                        tokens = shlex.split(m.group(1))
+                    except ValueError:
+                        tokens = m.group(1).split()
+                    skip_next = False
+                    for tok in tokens:
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        if tok in ("-r", "--requirement", "-c", "--constraint", "-i", "--index-url", "--extra-index-url", "-f", "--find-links"):
+                            skip_next = True
+                            continue
+                        if tok.startswith("-"):
+                            continue
+                        if tok not in extra_packages and len(extra_packages) < 24:
+                            extra_packages.append(tok)
+                    continue
+                kept_lines.append(line)
+            block = "\n".join(kept_lines).strip()
+            if block:
+                code_blocks.append(block)
+
+    if not code_blocks and not title:
+        raise Problem(400, "无法从该 .ipynb 文件中解析出任务内容。", code="invalid_import_file")
+
+    load_code = code_blocks[0] if len(code_blocks) >= 2 else ""
+    run_code = "\n\n".join(code_blocks[1:]) if len(code_blocks) >= 2 else (code_blocks[0] if code_blocks else "")
+    return {
+        "title": title or "导入的任务",
+        "description": " ".join(desc_parts)[:2000],
+        "kind": "custom",
+        "runner": "custom",
+        "recommended_gpu": "AUTO",
+        "extra_packages": extra_packages,
+        "load_code": load_code,
+        "run_code": run_code,
+    }
+
+
+def parse_imported_task(payload: dict, *, title_override: str | None = None) -> dict:
+    """Parse a Colab Studio task bundle, raw Notebook JSON, or .ipynb into a validated create() patch."""
+    if not isinstance(payload, dict):
+        raise Problem(400, "导入文件必须是有效的 JSON 对象。", code="invalid_import_file")
+
+    # Unwrap optional API wrapper { "bundle": ... } or { "data": ... }
+    doc = payload
+    if isinstance(doc.get("bundle"), dict):
+        doc = doc["bundle"]
+    elif isinstance(doc.get("data"), dict) and "notebook" not in doc and "cells" not in doc:
+        doc = doc["data"]
+
+    raw_nb = None
+    # 1. Standard Colab Studio task bundle
+    if doc.get("format") == TASK_BUNDLE_FORMAT or (
+        isinstance(doc.get("notebook"), dict) and "cells" not in doc
+    ):
+        cand = doc.get("notebook")
+        if not isinstance(cand, dict):
+            raise Problem(400, "任务包格式无效：缺少 notebook 字段。", code="invalid_import_file")
+        raw_nb = cand
+    # 2. Jupyter .ipynb (prefer embedded lossless colab_studio metadata if present)
+    elif isinstance(doc.get("cells"), list) and ("nbformat" in doc or "metadata" in doc):
+        meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+        embedded = meta.get("colab_studio") if isinstance(meta.get("colab_studio"), dict) else None
+        if isinstance(embedded, dict) and isinstance(embedded.get("notebook"), dict):
+            raw_nb = embedded["notebook"]
+        else:
+            raw_nb = _extract_ipynb_fallback(doc)
+    # 3. Raw Notebook JSON object (strip private/instance metadata cleanly)
+    elif any(k in doc for k in ("title", "load_code", "run_code", "model", "ui_schema")):
+        raw_nb = doc
+    else:
+        raise Problem(
+            400,
+            "无法识别的任务文件格式，请导入 Colab Studio 导出的 .colab-studio.json 或 .ipynb 文件。",
+            code="invalid_import_file",
+        )
+
+    cleaned: dict = {}
+    for key in _PATCHABLE_FIELDS:
+        if key in raw_nb:
+            cleaned[key] = copy.deepcopy(raw_nb[key])
+
+    if isinstance(title_override, str) and title_override.strip():
+        cleaned["title"] = title_override.strip()[:200]
+    elif not isinstance(cleaned.get("title"), str) or not cleaned["title"].strip():
+        cleaned["title"] = _default_title_from_model(str(cleaned.get("model") or ""))
+
+    return cleaned
 
 
 def _coerce_field_value(field: dict, raw_val):

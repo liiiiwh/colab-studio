@@ -382,6 +382,77 @@ class TestNotebookStoreCRUD(unittest.TestCase):
         self.assertEqual(cleared["chat_history"], [])
         self.assertEqual(self.store.get(nb["id"])["chat_history"], [])
 
+    def test_export_and_import_task_roundtrip_strips_private_data_and_supports_external_ipynb(self):
+        orig = self.store.create({
+            "title": "H3 无审查短片台",
+            "description": "完整工作流分享测试",
+            "model": "org/h3-turbo",
+            "runner": "custom",
+            "recommended_gpu": "AUTO",
+            "min_vram_gb": 80,
+            "extra_packages": ["diffusers>=0.32.0"],
+            "load_code": "STATE['ready'] = True\n",
+            "run_code": "RESULT = {'ok': True}\n",
+            "ui_schema": {
+                "inputs": [{"name": "prompt", "label": "提示词", "type": "textarea", "target": "prompt"}],
+                "hud": [{"key": "stage", "label": "阶段"}],
+                "output_type": "video",
+                "notes": "需 80GB 显存",
+                "preview_html": "<!doctype html><html><body><div>Custom Preview</div></body></html>",
+                "hide_default_output": True,
+            },
+        })
+        self.store.append_chat(orig["id"], "user", "我的私密对话不能导出")
+        self.store.mark_synced(orig["id"], drive_file_id="drv-secret-123", drive_ipynb_file_id="drv-ipynb-456")
+        loaded_orig = self.store.get(orig["id"])
+
+        # 1. Export .ipynb carries lossless metadata.colab_studio with ZERO private fields
+        ipynb = notebooks.export_ipynb(loaded_orig, app_version="0.1.14")
+        meta_bundle = ipynb["metadata"]["colab_studio"]
+        self.assertEqual(meta_bundle["format"], "colab-studio-task")
+        self.assertEqual(meta_bundle["app_version"], "0.1.14")
+        self.assertNotIn("id", meta_bundle["notebook"])
+        self.assertNotIn("chat_history", meta_bundle["notebook"])
+        self.assertNotIn("drive_file_id", meta_bundle["notebook"])
+        self.assertNotIn("私密对话", json.dumps(ipynb, ensure_ascii=False))
+
+        # 2. Import exported .ipynb -> brand-new ID, 100% lossless UI/preview/scripts/GPU config
+        parsed = notebooks.parse_imported_task(ipynb)
+        reimported = self.store.create(parsed)
+        self.assertNotEqual(reimported["id"], orig["id"])
+        self.assertEqual(reimported["title"], "H3 无审查短片台")
+        self.assertEqual(reimported["min_vram_gb"], 80)
+        self.assertEqual(reimported["recommended_gpu"], "AUTO")
+        self.assertEqual(reimported["load_code"], "STATE['ready'] = True\n")
+        self.assertEqual(reimported["run_code"], "RESULT = {'ok': True}\n")
+        self.assertTrue(reimported["ui_schema"]["hide_default_output"])
+        self.assertIn("Custom Preview", reimported["ui_schema"]["preview_html"])
+        self.assertEqual(reimported["chat_history"], [])
+        self.assertIsNone(reimported["drive_file_id"])
+
+        # 3. External generic Jupyter .ipynb (no colab_studio metadata) imports cleanly via fallback
+        external_ipynb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {"cell_type": "markdown", "source": ["# External Demo\n", "A shared notebook.\n"]},
+                {"cell_type": "code", "source": ["%pip install -q accelerate transformers\n", "STATE['m'] = 1\n"]},
+                {"cell_type": "code", "source": ["RESULT = STATE['m'] + 1\n"]},
+            ],
+        }
+        ext_nb = self.store.create(notebooks.parse_imported_task(external_ipynb))
+        self.assertEqual(ext_nb["title"], "External Demo")
+        self.assertEqual(ext_nb["extra_packages"], ["accelerate", "transformers"])
+        self.assertIn("STATE['m'] = 1", ext_nb["load_code"])
+        self.assertIn("RESULT = STATE['m'] + 1", ext_nb["run_code"])
+
+        # 4. Unrecognized JSON rejected cleanly
+        with self.assertRaises(Problem) as ctx:
+            notebooks.parse_imported_task({"hello": "world"})
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "invalid_import_file")
+
 
 class _FakeResponse:
     def __init__(self, status_code: int, payload=None, text: str = ""):

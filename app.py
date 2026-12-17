@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import colab_backend
 import drive_state
@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.13"
+VERSION = "0.1.14"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -432,12 +432,32 @@ class Handler(BaseHTTPRequestHandler):
             if not (primary or role == "ui" or cookie_role == "ui"):
                 raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
             nb = self._notebooks().get(ipynb_match.group(1))
-            raw_ipynb = json.dumps(notebooks.export_ipynb(nb), ensure_ascii=False, indent=2).encode("utf-8")
+            raw_ipynb = json.dumps(
+                notebooks.export_ipynb(nb, app_version=VERSION), ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            ascii_name, utf8_name = notebooks.export_task_filename(nb, ext=".ipynb")
+            disp = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}"
             return self.send(
                 200,
                 raw_ipynb,
                 "application/x-ipynb+json",
-                extra_headers=[("Content-Disposition", f'attachment; filename="{nb["id"]}.ipynb"')],
+                extra_headers=[("Content-Disposition", disp)],
+            )
+
+        task_export_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})/export\.json", path)
+        if task_export_match and method == "GET":
+            if not (primary or role == "ui" or cookie_role == "ui"):
+                raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
+            nb = self._notebooks().get(task_export_match.group(1))
+            bundle = notebooks.export_task_bundle(nb, app_version=VERSION)
+            ascii_name, utf8_name = notebooks.export_task_filename(nb)
+            raw_bundle = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+            disp = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}"
+            return self.send(
+                200,
+                raw_bundle,
+                "application/json; charset=utf-8",
+                extra_headers=[("Content-Disposition", disp)],
             )
 
         if not primary and role != "ui":
@@ -921,6 +941,18 @@ class Handler(BaseHTTPRequestHandler):
                     201,
                     {"notebook": nb, "cached": False, "drive_sync": sync_res, "preflight": preflight},
                 )
+
+        if path == "/api/notebooks/import" and method == "POST":
+            raw_body = self.body(MAX_INFER_BODY)
+            title_override = raw_body.get("title_override") if isinstance(raw_body, dict) else None
+            parsed = notebooks.parse_imported_task(raw_body, title_override=title_override)
+            nb = store.create(parsed)
+            nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, nb)
+            preflight = notebooks.static_preflight_check(nb)
+            return self.send(
+                201,
+                {"notebook": nb, "imported": True, "drive_sync": sync_res, "preflight": preflight},
+            )
 
         nb_match = re.fullmatch(
             r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})(?:/(start|run|chat|chat/reset|sync-drive|verify))?",

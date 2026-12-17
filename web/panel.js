@@ -355,6 +355,11 @@
     "search.aria": ["Search Notebooks", "搜索 Notebook"],
     "empty.selectOrCreate": ["Select or create a Notebook", "选择或新建 Notebook"],
     "btn.exportIpynb": ["Export .ipynb", "导出 .ipynb"],
+    "btn.importIpynb": ["Import .ipynb", "导入 .ipynb"],
+    "btn.importIpynbTitle": [
+      "Import a shared .ipynb (or .json) task into Colab Studio",
+      "导入他人分享的 .ipynb（或 .json）任务到 Colab Studio",
+    ],
     "btn.delete": ["Delete", "删除"],
     "service.stopped": ["Stopped", "未启动"],
     "btn.startService": ["Start Service", "启动服务"],
@@ -1315,6 +1320,10 @@
         for (const el of document.querySelectorAll("[data-i18n-aria-label]")) {
           const entry = STATIC_I18N[el.getAttribute("data-i18n-aria-label")];
           if (entry) el.setAttribute("aria-label", entry[idx]);
+        }
+        for (const el of document.querySelectorAll("[data-i18n-title]")) {
+          const entry = STATIC_I18N[el.getAttribute("data-i18n-title")];
+          if (entry) el.title = entry[idx];
         }
       }
       if (typeof syncPiAutoGpuTestTooltip === "function") {
@@ -3718,7 +3727,17 @@
       const exportEl = $("btn-export-ipynb");
       if (SAFE_SLUG_RE.test(String(activeNotebook.id || ""))) {
         exportEl.href = `/api/notebooks/${encodeURIComponent(activeNotebook.id)}/export.ipynb`;
-        exportEl.download = `${activeNotebook.id}.ipynb`;
+        const safeFileBase = String(activeNotebook.title || "")
+          .trim()
+          .replace(/[\\/:*?"<>|\x00-\x1f]+/g, "-")
+          .replace(/\s+/g, "-")
+          .replace(/^[.\s-]+|[.\s-]+$/g, "")
+          .slice(0, 80);
+        exportEl.download = `${safeFileBase || activeNotebook.id}.ipynb`;
+        exportEl.title = L(
+          "Export shareable .ipynb (includes full Colab Studio UI, preview, scripts & GPU config — no private chat or keys)",
+          "导出可分享的 .ipynb（内置完整 Colab Studio 界面、交互预览、脚本与 GPU 配置，不含个人密钥与对话记录）"
+        );
       } else {
         exportEl.removeAttribute("href");
       }
@@ -7090,6 +7109,79 @@
       } catch (err) {
         notice(formatError(err), true);
       }
+    }
+
+    if ($("btn-import-ipynb") && $("import-ipynb-input")) {
+      $("btn-import-ipynb").title = L(
+        "Import a shared .ipynb (or .json) task into Colab Studio",
+        "导入他人分享的 .ipynb（或 .json）任务到 Colab Studio"
+      );
+      $("btn-import-ipynb").addEventListener("click", () => $("import-ipynb-input").click());
+      $("import-ipynb-input").addEventListener("change", async (e) => {
+        const files = Array.from(e.target?.files || []);
+        if (files.length === 0) return;
+        const btn = $("btn-import-ipynb");
+        btn.disabled = true;
+        const imported = [];
+        const errors = [];
+        let lastDriveSync = null;
+        try {
+          for (const file of files) {
+            try {
+              if (Number(file.size || 0) > 4 * 1024 * 1024) {
+                throw new Error(L("File exceeds 4 MiB limit", "文件超过 4 MiB 限制"));
+              }
+              const rawText = typeof file.text === "function"
+                ? await file.text()
+                : String(file._text ?? "");
+              let parsedJson;
+              try {
+                parsedJson = JSON.parse(rawText);
+              } catch {
+                throw new Error(L("Invalid JSON / .ipynb syntax", "文件内容不是有效的 JSON / .ipynb 格式"));
+              }
+              const res = await api("notebooks/import", "POST", parsedJson);
+              const created = res?.notebook || null;
+              if (created?.id) {
+                upsertNotebook(created);
+                imported.push(created);
+              }
+              if (res?.drive_sync) {
+                lastDriveSync = res.drive_sync;
+              }
+            } catch (fileErr) {
+              errors.push(`${file.name || "file"}: ${formatError(fileErr)}`);
+            }
+          }
+          if (lastDriveSync) {
+            renderDriveSyncStatus(lastDriveSync);
+          }
+          if (imported.length > 0) {
+            const latest = imported[imported.length - 1];
+            renderNotebookList();
+            await selectNotebook(latest.id);
+          }
+          if (imported.length > 0 && errors.length === 0) {
+            const msg = imported.length === 1
+              ? L(`Imported "${imported[0].title}"`, `已导入任务「${imported[0].title}」`)
+              : L(`Imported ${imported.length} tasks`, `已导入 ${imported.length} 个任务`);
+            notice(msg);
+          } else if (imported.length > 0 && errors.length > 0) {
+            notice(
+              L(
+                `Imported ${imported.length} task(s), ${errors.length} failed: ${errors.join("; ")}`,
+                `已导入 ${imported.length} 个任务，${errors.length} 个失败：${errors.join("；")}`
+              ),
+              true
+            );
+          } else if (errors.length > 0) {
+            notice(L(`Import failed: ${errors.join("; ")}`, `导入任务失败：${errors.join("；")}`), true);
+          }
+        } finally {
+          btn.disabled = false;
+          $("import-ipynb-input").value = "";
+        }
+      });
     }
 
     if ($("btn-quick-attach") && $("quick-attach-input")) {

@@ -1362,6 +1362,80 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(len(non_load), 1)
         self.assertEqual(non_load[0]["id"], job_id)
 
+    def test_notebook_export_ipynb_json_and_import_http_roundtrip(self):
+        import drive_state, notebooks, pi_agent
+
+        nb_dir = Path(self.tmp.name) / "notebooks_imp"
+        pi_dir = Path(self.tmp.name) / "pi_imp"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        self.server.drive_state.sync_best_effort = lambda backend, fn: {"ok": True, "skipped": True}
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+        st, _, raw_create = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "分享任务 Demo",
+                "description": "可导入导出",
+                "model": "org/shared-model",
+                "runner": "custom",
+                "recommended_gpu": "L4",
+                "min_vram_gb": 24,
+                "load_code": "STATE['v'] = 42\n",
+                "run_code": "RESULT = STATE['v']\n",
+                "ui_schema": {
+                    "inputs": [{"name": "prompt", "label": "Prompt", "type": "text", "target": "prompt"}],
+                    "hud": [],
+                    "output_type": "text",
+                    "preview_html": "<div>Shared Preview</div>",
+                },
+            },
+        )
+        self.assertEqual(st, 201, raw_create.decode())
+        orig_id = json.loads(raw_create)["notebook"]["id"]
+
+        # 1. Export .ipynb embeds full Colab Studio metadata and returns clean Content-Disposition
+        st_ip, hdrs_ip, raw_ip = self._req(f"/api/notebooks/{orig_id}/export.ipynb", headers=auth)
+        self.assertEqual(st_ip, 200)
+        self.assertIn(".ipynb", hdrs_ip.get("Content-Disposition", ""))
+        ipynb_doc = json.loads(raw_ip)
+        self.assertEqual(ipynb_doc["metadata"]["colab_studio"]["format"], "colab-studio-task")
+
+        # 2. Export .json also works and strips private fields
+        st_js, hdrs_js, raw_js = self._req(f"/api/notebooks/{orig_id}/export.json", headers=auth)
+        self.assertEqual(st_js, 200)
+        self.assertIn(".colab-studio.json", hdrs_js.get("Content-Disposition", ""))
+        bundle_doc = json.loads(raw_js)
+        self.assertNotIn("id", bundle_doc["notebook"])
+
+        # 3. POST /api/notebooks/import accepts the exported .ipynb losslessly under a brand-new ID
+        st_imp, _, raw_imp = self._req(
+            "/api/notebooks/import",
+            method="POST",
+            headers=auth,
+            body=ipynb_doc,
+        )
+        self.assertEqual(st_imp, 201, raw_imp.decode())
+        imp_res = json.loads(raw_imp)
+        self.assertTrue(imp_res["imported"])
+        imp_nb = imp_res["notebook"]
+        self.assertNotEqual(imp_nb["id"], orig_id)
+        self.assertEqual(imp_nb["title"], "分享任务 Demo")
+        self.assertEqual(imp_nb["min_vram_gb"], 24)
+        self.assertIn("Shared Preview", imp_nb["ui_schema"]["preview_html"])
+
+        # 4. Invalid import payload returns 400 invalid_import_file
+        st_bad, _, raw_bad = self._req(
+            "/api/notebooks/import",
+            method="POST",
+            headers=auth,
+            body={"not": "a notebook"},
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(json.loads(raw_bad)["code"], "invalid_import_file")
+
 
 if __name__ == "__main__":
     unittest.main()

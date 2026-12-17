@@ -5807,6 +5807,94 @@ test("Slice 45: Auto Fix skips Colab 503 assign_failed and allocate-phase failur
   h.app.destroy();
 });
 
+test("Slice 46: sidebar Import .ipynb button imports shared tasks, selects them, and surfaces invalid file errors", async () => {
+  const existing = {
+    id: "nb-existing",
+    title: "H3 短片台",
+    kind: "inference",
+    model: "org/h3",
+    runner: "custom",
+    recommended_gpu: "AUTO",
+    load_code: "pass",
+    run_code: "RESULT = {}",
+    ui_schema: { inputs: [], hud: [], output_type: "text" },
+    chat_history: [],
+  };
+  const importedPayloads = [];
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [existing] } },
+      "POST /api/notebooks/import": ({ body }) => {
+        importedPayloads.push(body);
+        return {
+          status: 201,
+          data: {
+            imported: true,
+            notebook: {
+              id: "nb-imported-01",
+              title: body?.metadata?.colab_studio?.notebook?.title || "Imported Task",
+              description: "Shared workflow",
+              kind: "inference",
+              model: "org/shared",
+              runner: "custom",
+              recommended_gpu: "L4",
+              load_code: "STATE['ok'] = True",
+              run_code: "RESULT = 'ok'",
+              ui_schema: { inputs: [], hud: [], output_type: "text" },
+              chat_history: [],
+            },
+            drive_sync: { ok: true, synced_at: "2026-12-17T05:55:00Z" },
+          },
+        };
+      },
+    }),
+  });
+  await h.app.boot();
+
+  // 1. Export link uses clean title-based .ipynb filename
+  assert.equal(h.$("btn-export-ipynb").href, "/api/notebooks/nb-existing/export.ipynb");
+  assert.equal(h.$("btn-export-ipynb").download, "H3-短片台.ipynb");
+
+  // 2. Import a shared .ipynb via #import-ipynb-input -> creates & selects new Notebook
+  const sharedIpynb = {
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: {
+      colab_studio: {
+        format: "colab-studio-task",
+        schema_version: 1,
+        notebook: { title: "朋友分享的任务", model: "org/shared", runner: "custom" },
+      },
+    },
+    cells: [],
+  };
+  const input = h.$("import-ipynb-input");
+  await input.dispatchEvent({
+    type: "change",
+    target: {
+      files: [{ name: "shared.ipynb", size: 256, text: async () => JSON.stringify(sharedIpynb) }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(importedPayloads.length, 1);
+  assert.equal(importedPayloads[0].metadata.colab_studio.notebook.title, "朋友分享的任务");
+  assert.equal(h.$("nb-title").textContent, "朋友分享的任务");
+  assert.ok(h.$("nb-list").textContent.includes("朋友分享的任务"));
+
+  // 3. Invalid JSON file surfaces error without crashing
+  await input.dispatchEvent({
+    type: "change",
+    target: {
+      files: [{ name: "broken.ipynb", size: 12, text: async () => "{bad json" }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(importedPayloads.length, 1, "Malformed file must not call backend");
+  assert.ok(h.$("notice").textContent.includes("broken.ipynb"));
+
+  h.app.destroy();
+});
+
 
 
 
