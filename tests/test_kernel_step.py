@@ -2021,17 +2021,32 @@ class ErrorVisibilityTests(unittest.TestCase):
         t.start()
 
         class _ExecRelayRuntime:
+            """Mirrors real colab_cli.runtime.ColabRuntime: connects lazily via `kernel_client` (no `.connect()`)."""
             def __init__(self, url, token, kernel_id=None):
-                self.kernel_id = kernel_id or "relay-k1"
+                self.url = url
+                self.token = token
+                self.kernel_id = kernel_id
                 self.stopped = False
+                self._kernel_client = None
 
-            def connect(self):
-                return self
+            @property
+            def kernel_client(self):
+                if self._kernel_client is None:
+                    self.kernel_id = self.kernel_id or "relay-k1"
+                    ready = threading.Event()
+                    ready.set()
+                    ws = type("_WS", (), {"connection_ready": ready, "shutting_down": False})()
+                    mgr = type("_Mgr", (), {"client": ws})()
+                    self._kernel_client = type("_KC", (), {"_manager": mgr, "id": self.kernel_id})()
+                return self._kernel_client
 
             def stop(self):
                 self.stopped = True
+                if self._kernel_client is not None:
+                    self._kernel_client._manager.client.connection_ready.clear()
 
             def execute_code(self, code, output_hook=None, timeout=30.0):
+                _ = self.kernel_client
                 class _HookWriter(io.TextIOBase):
                     def write(self, s):
                         if s and output_hook:
@@ -2050,6 +2065,21 @@ class ErrorVisibilityTests(unittest.TestCase):
                 finally:
                     _sys.stdout = old_stdout
                 return []
+
+        # Verify _ServiceRelayPool acquires & reuses ColabRuntime-style slots without .connect(),
+        # even after heartbeat refreshes the runtime proxy token while the WS stays alive.
+        pool = kernel_step._ServiceRelayPool(max_idle_per_ep=2)
+        s1 = pool.acquire(_conn(), runtime_factory=_ExecRelayRuntime)
+        self.assertEqual(s1.kernel_id, "relay-k1")
+        self.assertTrue(s1.is_ws_alive())
+        pool.release(s1, healthy=True)
+        refreshed_conn = dict(_conn(), token="refreshed-proxy-token-999")
+        s2 = pool.acquire(refreshed_conn, runtime_factory=_ExecRelayRuntime)
+        self.assertIs(s2, s1)
+        self.assertEqual(s2.token, "refreshed-proxy-token-999")
+        pool.close_endpoint()
+        s2.close(delete_kernel=False)
+        self.assertFalse(s2.is_ws_alive())
 
         heads = []
         chunks = []

@@ -2810,6 +2810,16 @@ def _build_http_relay_script(
     )
 
 
+def _ensure_runtime_connected(rt) -> None:
+    """Connect a ColabRuntime (via lazy `kernel_client` property) or fake runtime (via `.connect()`)."""
+    connect = getattr(rt, "connect", None)
+    if callable(connect):
+        connect()
+        return
+    if hasattr(type(rt), "kernel_client") or hasattr(rt, "kernel_client"):
+        _ = rt.kernel_client
+
+
 class _ServiceRelaySlot:
     def __init__(self, endpoint: str, url: str, token: str, rt, kernel_id: str | None):
         self.endpoint = endpoint
@@ -2821,7 +2831,11 @@ class _ServiceRelaySlot:
 
     def is_ws_alive(self) -> bool:
         kc = getattr(self.rt, "_kernel_client", None)
-        ws = getattr(kc, "_ws_client", None) or getattr(kc, "ws_client", None)
+        ws = (
+            getattr(getattr(kc, "_manager", None), "client", None)
+            or getattr(kc, "_ws_client", None)
+            or getattr(kc, "ws_client", None)
+        )
         if ws is None:
             return kc is not None
         if getattr(ws, "shutting_down", False):
@@ -2829,10 +2843,27 @@ class _ServiceRelaySlot:
         ready = getattr(ws, "connection_ready", None)
         if ready is not None and callable(getattr(ready, "is_set", None)) and not ready.is_set():
             return False
+        ks = getattr(ws, "kernel_socket", None)
+        if ks is not None:
+            sock = getattr(ks, "sock", None)
+            if sock is None or getattr(sock, "connected", True) is False:
+                return False
         return True
 
     def close(self, *, delete_kernel: bool = False):
         kid = self.kernel_id or getattr(self.rt, "kernel_id", None)
+        kc = getattr(self.rt, "_kernel_client", None)
+        ws = getattr(getattr(kc, "_manager", None), "client", None)
+        if ws is not None:
+            try:
+                ready = getattr(ws, "connection_ready", None)
+                if ready is not None and hasattr(ready, "clear"):
+                    ready.clear()
+                ks = getattr(ws, "kernel_socket", None)
+                if ks is not None:
+                    ks.close()
+            except Exception:
+                pass
         try:
             self.rt.stop()
         except Exception:
@@ -2877,7 +2908,8 @@ class _ServiceRelayPool:
                     if (now - slot.last_used) > self._idle_ttl:
                         stale_to_close.append(slot)
                         continue
-                    if slot.url == url and slot.token == token and slot.is_ws_alive():
+                    if slot.url == url and slot.is_ws_alive():
+                        slot.token = token or slot.token
                         for s in stale_to_close:
                             s.close(delete_kernel=True)
                         return slot
@@ -2892,7 +2924,7 @@ class _ServiceRelayPool:
 
         rt = runtime_factory(url, token, kernel_id=reuse_kid)
         try:
-            rt.connect()
+            _ensure_runtime_connected(rt)
         except Exception:
             if reuse_kid is not None:
                 try:
@@ -2900,7 +2932,7 @@ class _ServiceRelayPool:
                 except Exception:
                     pass
                 rt = runtime_factory(url, token, kernel_id=None)
-                rt.connect()
+                _ensure_runtime_connected(rt)
             else:
                 raise
         return _ServiceRelaySlot(endpoint, url, token, rt, getattr(rt, "kernel_id", None) or reuse_kid)
@@ -2986,7 +3018,7 @@ def stream_http_service(
                 rt = slot.rt
             else:
                 rt = eff_factory(connection["url"], connection["token"], kernel_id=None)
-                rt.connect()
+                _ensure_runtime_connected(rt)
 
             def _watch_cancel(active_rt=rt, active_slot=slot):
                 while not watch_stop.is_set():
