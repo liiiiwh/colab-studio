@@ -1437,6 +1437,21 @@ class Jobs:
             if any(rt.get("spec") == cand for cand in candidates):
                 return rt, None
 
+        # Colab console GPUs (e.g. A100 allocated with SHAPE_STANDARD in Colab Web UI) share the same
+        # accelerator quota and often have the same 80GB GPU as SHAPE_HIGHMEM: auto-claim an idle
+        # unassigned adopted GPU when (variant, accelerator) matches a requested candidate.
+        for _prio, rt in scope_idles:
+            if rt.get("notebook_id") is not None or rt.get("loaded_model") or not rt.get("adopted"):
+                continue
+            rt_spec = rt.get("spec") or {}
+            rt_var = rt_spec.get("variant")
+            rt_acc = rt_spec.get("accelerator")
+            if rt_acc and any(
+                cand.get("variant") == rt_var and cand.get("accelerator") == rt_acc
+                for cand in candidates
+            ):
+                return rt, None
+
         # Only release a different-spec runtime if it belongs strictly to THIS Notebook (or adhoc scope)
         for _prio, rt in scope_idles:
             rt_nb = rt.get("notebook_id")

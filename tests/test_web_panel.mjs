@@ -6378,6 +6378,98 @@ test("Slice 50: ui_schema.hide_default_inputs hides fallback form fields when pr
   h.app.destroy();
 });
 
+test("Slice 51: unassigned Colab console A100 (SHAPE_STANDARD) and lower-VRAM unassigned GPUs stay visible under Use Existing GPU for 80GB Notebook", async () => {
+  const nb80 = {
+    id: "nb-qwen4-80",
+    title: "Qwen4 35B-A3B",
+    kind: "inference",
+    runner: "custom",
+    model: "Qwen/Qwen4-35B-A3B-FP8",
+    recommended_gpu: "A100",
+    recommended_shape: "SHAPE_HIGHMEM",
+    min_vram_gb: 80,
+    load_code: "STATE['ok'] = True",
+    run_code: "RESULT = {'ok': True}",
+    ui_schema: { inputs: [{ name: "prompt", label: "Prompt", type: "textarea", target: "prompt" }], hud: [], output_type: "text" },
+    chat_history: [],
+  };
+  const warmRuntimes = [
+    {
+      endpoint: "gpu-a100-console",
+      notebook_id: null,
+      gpu: "A100",
+      spec: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_STANDARD" },
+      state: "idle",
+      keep_alive_seconds: -1,
+      always_on: true,
+      adopted: true,
+      model: null,
+    },
+    {
+      endpoint: "gpu-l4-console",
+      notebook_id: null,
+      gpu: "L4",
+      spec: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" },
+      state: "idle",
+      keep_alive_seconds: -1,
+      always_on: true,
+      adopted: true,
+      model: null,
+    },
+  ];
+  const startBodies = [];
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/account": {
+        status: 200,
+        data: {
+          connected: true,
+          email: "friend@example.com",
+          tier: "PRO",
+          specs: [
+            { key: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" }, eligible: true, vram_gb: 16 },
+            { key: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" }, eligible: true, vram_gb: 24 },
+            { key: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_STANDARD" }, eligible: true, vram_gb: 40 },
+            { key: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" }, eligible: true, vram_gb: 80 },
+          ],
+        },
+      },
+      "GET /api/runtime": { status: 200, data: { warm: warmRuntimes[0], runtimes: warmRuntimes } },
+      "GET /api/jobs": { status: 200, data: { jobs: [], warm_runtimes: warmRuntimes, active_id: null } },
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb80] } },
+      "POST /api/notebooks/nb-qwen4-80/start": (req) => {
+        startBodies.push(req.body);
+        return { status: 202, data: { id: "job-claim-a100", notebook_id: "nb-qwen4-80", status: "queued", load_only: true } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  const specSel = h.$("spec");
+  const opts = Array.from(specSel.options);
+  const a100Opt = opts.find((o) => o.value === "REUSE:gpu-a100-console");
+  const l4Opt = opts.find((o) => o.value === "REUSE:gpu-l4-console");
+  assert.ok(a100Opt, `unassigned A100 SHAPE_STANDARD must appear in GPU dropdown: ${JSON.stringify(opts.map((o) => o.value))}`);
+  assert.match(a100Opt.textContent, /40\/80GB/);
+  assert.ok(!a100Opt.textContent.includes("below 80GB"), "unprobed A100 must not be labeled below 80GB");
+  assert.ok(l4Opt, "unassigned L4 should still remain selectable with low-VRAM hint");
+  assert.match(l4Opt.textContent, /below 80GB/);
+  assert.ok(h.$("spec-label").textContent.includes("2 reusable"));
+
+  specSel.value = "REUSE:gpu-a100-console";
+  await specSel.dispatchEvent({ type: "change" });
+  assert.equal(h.$("btn-start-service").textContent, "Use Existing GPU");
+
+  await h.$("btn-start-service").click();
+  assert.equal(startBodies.length, 1);
+  assert.equal(startBodies[0].reuse_endpoint, "gpu-a100-console");
+  assert.equal(startBodies[0].spec.accelerator, "A100");
+  assert.equal(startBodies[0].spec.shape, "SHAPE_STANDARD");
+
+  h.app.destroy();
+});
+
 
 
 

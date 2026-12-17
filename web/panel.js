@@ -2760,12 +2760,23 @@
 
     function getRuntimeVramGb(rt) {
       if (!rt || typeof rt !== "object") return null;
-      const fromSpec = getSpecVramGb(rt.spec);
-      if (fromSpec != null) return fromSpec;
+      if (typeof rt.vram_gb === "number" && rt.vram_gb > 0) return rt.vram_gb;
       const gpuName = String(rt.gpu || "");
       const m = gpuName.match(/(\d{2,3})\s*GB/i);
       if (m) return Number(m[1]);
+      const fromSpec = getSpecVramGb(rt.spec);
+      if (fromSpec != null) return fromSpec;
       return null;
+    }
+
+    function isUnprobedA100Standard(rt) {
+      if (!rt || typeof rt !== "object") return false;
+      const acc = String(rt.spec?.accelerator || rt.gpu || "").trim().toUpperCase();
+      const shape = String(rt.spec?.shape || "SHAPE_STANDARD").trim().toUpperCase();
+      if (acc !== "A100" || shape === "SHAPE_HIGHMEM") return false;
+      if (typeof rt.vram_gb === "number" && rt.vram_gb > 0) return false;
+      if (/(\d{2,3})\s*GB/i.test(String(rt.gpu || ""))) return false;
+      return true;
     }
 
     function getReusableWarmRuntimesForNotebook(state, nb, minVramGb = 0) {
@@ -2775,10 +2786,15 @@
       for (const rt of runtimes) {
         if (!rt || !rt.endpoint) continue;
         if (nb && doesWarmMatchNotebook(rt, nb)) continue;
-        const vram = getRuntimeVramGb(rt);
-        if (minVramGb > 0 && vram != null && vram < minVramGb) continue;
-        const ownerNb = rt.notebook_id ? notebooks.find((n) => n.id === rt.notebook_id) : null;
         const isUnassigned = !rt.notebook_id;
+        const vram = getRuntimeVramGb(rt);
+        const unprobedA100 = isUnprobedA100Standard(rt);
+        // Colab console A100 runtimes report SHAPE_STANDARD even when backed by 80GB SXM4 VRAM
+        const maxPossibleVram = unprobedA100 ? Math.max(vram || 0, 80) : vram;
+        const belowMinVram = Boolean(minVramGb > 0 && maxPossibleVram != null && maxPossibleVram < minVramGb);
+        // Keep filtering under-VRAM GPUs bound to OTHER Notebooks, but NEVER hide an unassigned live Colab GPU
+        if (!isUnassigned && belowMinVram) continue;
+        const ownerNb = rt.notebook_id ? notebooks.find((n) => n.id === rt.notebook_id) : null;
         const ownerTitle =
           ownerNb?.title ||
           (rt.model ? String(rt.model).split("/").pop() : "") ||
@@ -2789,22 +2805,26 @@
               ? L("Recovered GPU", "已恢复 GPU")
               : L("Unassigned GPU", "未绑定 GPU"));
         const gpuLabel = formatGpuLabel(rt.gpu, rt.spec);
-        const vramTag = vram != null ? `${vram}GB` : "";
+        const vramTag = unprobedA100 ? "40/80GB" : (vram != null ? `${vram}GB` : "");
         const isIdle = rt.state === "idle";
         out.push({
           rt,
           endpoint: rt.endpoint,
           gpuLabel,
-          vram,
+          vram: maxPossibleVram,
           vramTag,
+          belowMinVram,
+          minVramGb,
           ownerTitle,
           isUnassigned,
           isIdle,
         });
       }
-      // Idle runtimes first, then higher VRAM
+      // Idle runtimes first, then qualifying before below-min, then unassigned before bound, then higher VRAM
       out.sort((a, b) => {
         if (a.isIdle !== b.isIdle) return a.isIdle ? -1 : 1;
+        if (a.belowMinVram !== b.belowMinVram) return a.belowMinVram ? 1 : -1;
+        if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? -1 : 1;
         return (b.vram || 0) - (a.vram || 0);
       });
       return out;
@@ -2900,22 +2920,29 @@
 
       let queueContainer = select;
       if (hasReusable) {
+        const hasBoundReusable = reusable.some((item) => !item.isUnassigned);
         const reuseGroup = document.createElement("optgroup");
-        reuseGroup.label = L(
-          "Use Existing GPU (stops previous Notebook)",
-          "复用现有 GPU（切换并停用原 Notebook）"
-        );
+        reuseGroup.label = hasBoundReusable
+          ? L(
+              "Use Existing GPU (stops previous Notebook)",
+              "复用现有 GPU（切换并停用原 Notebook）"
+            )
+          : L("Use Existing GPU", "复用现有 GPU");
         for (const item of reusable) {
           const vramPart = item.vramTag && !item.gpuLabel.includes(item.vramTag) ? ` · ${item.vramTag}` : "";
+          const lowVramNote =
+            item.belowMinVram && item.minVramGb > 0
+              ? L(` (below ${item.minVramGb}GB)`, `（低于推荐 ${item.minVramGb}GB）`)
+              : "";
           const label = item.isIdle
             ? item.isUnassigned
               ? L(
-                  `Use ${item.gpuLabel}${vramPart} · ${item.ownerTitle}`,
-                  `复用 ${item.gpuLabel}${vramPart} · ${item.ownerTitle}`
+                  `Use ${item.gpuLabel}${vramPart} · ${item.ownerTitle}${lowVramNote}`,
+                  `复用 ${item.gpuLabel}${vramPart} · ${item.ownerTitle}${lowVramNote}`
                 )
               : L(
-                  `Use ${item.gpuLabel}${vramPart} · from ${item.ownerTitle}`,
-                  `复用 ${item.gpuLabel}${vramPart} · 接管 ${item.ownerTitle}`
+                  `Use ${item.gpuLabel}${vramPart} · from ${item.ownerTitle}${lowVramNote}`,
+                  `复用 ${item.gpuLabel}${vramPart} · 接管 ${item.ownerTitle}${lowVramNote}`
                 )
             : L(
                 `${item.gpuLabel}${vramPart} · ${item.ownerTitle} (Busy)`,

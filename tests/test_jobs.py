@@ -2132,6 +2132,45 @@ class JobLifecycleSliceTests(unittest.TestCase):
                 self.queue.active_ids.pop("interact-deadbeef12345678", None)
                 self.queue._active_interact_by_job.pop(target_jid, None)
 
+    def test_auto_claims_unassigned_adopted_a100_standard_for_a100_highmem_request(self):
+        a100_std = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+        a100_hm = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"}
+        self.backend.spec = a100_hm
+        self.queue.reconcile_live_assignments(
+            [
+                {
+                    "endpoint": "gpu-a100-console",
+                    "url": "https://8080-gpu-a100-console.prod.r.colab.dev",
+                    "token": "tok-a100",
+                    "expires_at": "2099-01-01T00:00:00+00:00",
+                    "variant": "VARIANT_GPU",
+                    "accelerator": "A100",
+                    "shape": "SHAPE_STANDARD",
+                }
+            ],
+            owner="user-1",
+            adopt_unmanaged=True,
+            prune_missing=False,
+        )
+        self.assertEqual(self.queue.warm_runtimes["gpu-a100-console"]["spec"], a100_std)
+        self.assertIsNone(self.queue.warm_runtimes["gpu-a100-console"]["notebook_id"])
+
+        row = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-qwen4",
+                    model="Qwen/Qwen4-35B-A3B-FP8",
+                    spec=a100_hm,
+                    keep_alive_seconds=-1,
+                    load_only=True,
+                )
+            )
+        )
+        self.assertEqual(row["status"], "succeeded", row.get("error"))
+        self.assertEqual(row["endpoint"], "gpu-a100-console")
+        self.assertEqual(self.backend.assign_calls, [], "must claim unassigned adopted A100 without allocating a second A100")
+        self.assertEqual(self.queue.warm_runtimes["gpu-a100-console"]["notebook_id"], "nb-qwen4")
+
 
 if __name__ == "__main__":
     unittest.main()

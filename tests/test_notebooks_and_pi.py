@@ -1226,6 +1226,14 @@ class TestPiParsingAndAssistant(unittest.TestCase):
             self.assertEqual(exc.exception.status, 400)
             self.assertEqual(exc.exception.code, "insufficient_vram")
 
+        # Explicit reuse_endpoint bypasses static spec VRAM guess (e.g. Colab console A100 SHAPE_STANDARD with 80GB VRAM)
+        a100_std = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+        reuse_start = self.store.build_start_payload(nb, {"spec": a100_std, "reuse_endpoint": "gpu-a100-console"})
+        self.assertEqual(reuse_start["reuse_endpoint"], "gpu-a100-console")
+        self.assertEqual(reuse_start["spec"], a100_std)
+        reuse_run = self.store.build_run_payload(nb, {"spec": a100_std, "reuse_endpoint": "gpu-a100-console", "prompt": "hi"})
+        self.assertEqual(reuse_run["reuse_endpoint"], "gpu-a100-console")
+
         # A100 Highmem (80GB), H100 (80GB), G4 (96GB) pass pre-check
         for ok_spec in (
             {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},

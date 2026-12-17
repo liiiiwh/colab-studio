@@ -155,11 +155,39 @@ def qualifying_gpu_specs(nb: dict, preferred_spec: dict | None = None) -> list[d
     return catalog
 
 
-def _check_spec_vram(nb: dict, spec: dict) -> None:
+_GPU_VRAM_NAME_RE = re.compile(r"(\d{2,3})\s*GB", re.IGNORECASE)
+
+
+def _check_spec_vram(nb: dict, spec: dict, *, reuse_endpoint: str | None = None, reuse_runtime: dict | None = None) -> None:
     min_vram = estimate_min_vram_gb(nb)
     if min_vram <= 0 or not isinstance(spec, dict):
         return
-    chosen_vram = spec_vram_gb(spec)
+    if reuse_endpoint:
+        # Unassigned live Colab console GPUs explicitly chosen by the user should never be blocked
+        if isinstance(reuse_runtime, dict) and reuse_runtime.get("adopted") and not reuse_runtime.get("notebook_id"):
+            return
+        # Prefer actual probed hardware VRAM (e.g. "NVIDIA A100-SXM4-80GB") over static shape table
+        rt_vram = None
+        if isinstance(reuse_runtime, dict):
+            raw_v = reuse_runtime.get("vram_gb")
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and raw_v > 0:
+                rt_vram = int(raw_v)
+            else:
+                m_gpu = _GPU_VRAM_NAME_RE.search(str(reuse_runtime.get("gpu") or ""))
+                if m_gpu:
+                    rt_vram = int(m_gpu.group(1))
+        if rt_vram is not None:
+            chosen_vram = rt_vram
+        else:
+            acc_u = str(spec.get("accelerator") or "").strip().upper()
+            shp_u = str(spec.get("shape") or "SHAPE_STANDARD").strip().upper()
+            # Colab console A100 runtimes report SHAPE_STANDARD even when backed by 80GB SXM4 VRAM
+            if acc_u == "A100" and shp_u != "SHAPE_HIGHMEM":
+                chosen_vram = 80
+            else:
+                chosen_vram = spec_vram_gb(spec)
+    else:
+        chosen_vram = spec_vram_gb(spec)
     if chosen_vram is not None and chosen_vram < min_vram:
         acc = spec.get("accelerator") or "GPU"
         shape = " Highmem" if spec.get("shape") == "SHAPE_HIGHMEM" else ""
@@ -1005,6 +1033,7 @@ _RUN_RESERVED_KEYS = frozenset({
     "auto_gpu",
     "candidate_specs",
     "reuse_endpoint",
+    "_reuse_runtime",
     "keep_alive_seconds",
     "use_drive_cache",
     "drive_cache_dir",
@@ -1645,6 +1674,13 @@ class NotebookStore:
         elif prompt_val is None and values is not None and isinstance(values.get("prompt"), str):
             prompt_val = str(values["prompt"])
 
+        reuse_ep: str | None = None
+        if req.get("reuse_endpoint") is not None:
+            reuse_ep = str(req["reuse_endpoint"]).strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", reuse_ep):
+                raise Problem(400, "reuse_endpoint 格式无效。", code="invalid_reuse_endpoint")
+
+        reuse_rt = req.get("_reuse_runtime") if isinstance(req.get("_reuse_runtime"), dict) else None
         raw_spec = req.get("spec")
         raw_candidates = req.get("candidate_specs")
         auto_gpu = bool(req.get("auto_gpu")) or raw_spec == "auto" or (
@@ -1653,7 +1689,7 @@ class NotebookStore:
         candidate_specs: list[dict] = []
         if isinstance(raw_candidates, list) and raw_candidates:
             for item in raw_candidates:
-                _check_spec_vram(nb, item)
+                _check_spec_vram(nb, item, reuse_endpoint=reuse_ep, reuse_runtime=reuse_rt)
                 candidate_specs.append(dict(item))
             spec = dict(candidate_specs[0])
         elif auto_gpu or (raw_spec is None and str(nb.get("recommended_gpu") or "").upper() == "AUTO"):
@@ -1669,7 +1705,7 @@ class NotebookStore:
                     "accelerator": acc,
                     "shape": shape,
                 }
-            _check_spec_vram(nb, spec)
+            _check_spec_vram(nb, spec, reuse_endpoint=reuse_ep, reuse_runtime=reuse_rt)
 
         payload: dict = {
             "notebook_id": nb["id"],
@@ -1703,10 +1739,7 @@ class NotebookStore:
             payload["timeout_seconds"] = req["timeout_seconds"]
         if req.get("request_id") is not None:
             payload["request_id"] = req["request_id"]
-        if req.get("reuse_endpoint") is not None:
-            reuse_ep = str(req["reuse_endpoint"]).strip()
-            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", reuse_ep):
-                raise Problem(400, "reuse_endpoint 格式无效。", code="invalid_reuse_endpoint")
+        if reuse_ep:
             payload["reuse_endpoint"] = reuse_ep
         for flag_key in ("confirm_cu", "confirmed_positive_balance", "allow_hf_runtime"):
             if flag_key in req:
@@ -1749,6 +1782,13 @@ class NotebookStore:
         if "load_parameters" in req and req["load_parameters"] is not None:
             load_parameters.update(_validate_param_dict(req["load_parameters"], "load_parameters"))
 
+        reuse_ep: str | None = None
+        if req.get("reuse_endpoint") is not None:
+            reuse_ep = str(req["reuse_endpoint"]).strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", reuse_ep):
+                raise Problem(400, "reuse_endpoint 格式无效。", code="invalid_reuse_endpoint")
+
+        reuse_rt = req.get("_reuse_runtime") if isinstance(req.get("_reuse_runtime"), dict) else None
         raw_spec = req.get("spec")
         raw_candidates = req.get("candidate_specs")
         auto_gpu = bool(req.get("auto_gpu")) or raw_spec == "auto" or (
@@ -1757,7 +1797,7 @@ class NotebookStore:
         candidate_specs: list[dict] = []
         if isinstance(raw_candidates, list) and raw_candidates:
             for item in raw_candidates:
-                _check_spec_vram(nb, item)
+                _check_spec_vram(nb, item, reuse_endpoint=reuse_ep, reuse_runtime=reuse_rt)
                 candidate_specs.append(dict(item))
             spec = dict(candidate_specs[0])
         elif auto_gpu or (raw_spec is None and str(nb.get("recommended_gpu") or "").upper() == "AUTO"):
@@ -1773,7 +1813,7 @@ class NotebookStore:
                     "accelerator": acc,
                     "shape": shape,
                 }
-            _check_spec_vram(nb, spec)
+            _check_spec_vram(nb, spec, reuse_endpoint=reuse_ep, reuse_runtime=reuse_rt)
         ka = req.get("keep_alive_seconds", -1)
         if ka == 0:
             ka = -1
@@ -1801,10 +1841,7 @@ class NotebookStore:
             payload["timeout_seconds"] = req["timeout_seconds"]
         if req.get("request_id") is not None:
             payload["request_id"] = req["request_id"]
-        if req.get("reuse_endpoint") is not None:
-            reuse_ep = str(req["reuse_endpoint"]).strip()
-            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", reuse_ep):
-                raise Problem(400, "reuse_endpoint 格式无效。", code="invalid_reuse_endpoint")
+        if reuse_ep:
             payload["reuse_endpoint"] = reuse_ep
         return payload
 

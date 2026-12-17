@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.20"
+VERSION = "0.1.21"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -1142,6 +1142,7 @@ class Handler(BaseHTTPRequestHandler):
                             code="reuse_runtime_busy",
                         )
                     merged_req["reuse_endpoint"] = reuse_ep
+                    merged_req["_reuse_runtime"] = dict(target_rt)
                     if isinstance(target_rt.get("spec"), dict):
                         merged_req["spec"] = dict(target_rt["spec"])
                     merged_req.pop("auto_gpu", None)
@@ -1199,6 +1200,7 @@ class Handler(BaseHTTPRequestHandler):
                             code="reuse_runtime_busy",
                         )
                     merged_req["reuse_endpoint"] = reuse_ep
+                    merged_req["_reuse_runtime"] = dict(target_rt)
                     if isinstance(target_rt.get("spec"), dict):
                         merged_req["spec"] = dict(target_rt["spec"])
                     merged_req.pop("auto_gpu", None)
