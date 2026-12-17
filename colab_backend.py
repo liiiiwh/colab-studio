@@ -472,6 +472,25 @@ _GOOGLE_FOOTER_COUNTRY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Rate-limit-safe caches for 1-minute live top-bar polling (multi-tab deduplicated)
+_CONNECTIVITY_CACHE_TTL = 55.0
+_CONNECTIVITY_FORCE_MIN_INTERVAL = 5.0
+_GOOGLE_REGION_CACHE_TTL = 300.0
+_GEO_IP_CACHE_TTL = 21600.0
+_NET_CACHE_LOCK = threading.Lock()
+_NET_PROBE_INFLIGHT_LOCK = threading.Lock()
+_CONNECTIVITY_CACHE: tuple[float, dict] | None = None
+_GOOGLE_REGION_CACHE: tuple[float, str, dict] | None = None
+_GEO_IP_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def clear_connectivity_cache():
+    global _CONNECTIVITY_CACHE, _GOOGLE_REGION_CACHE
+    with _NET_CACHE_LOCK:
+        _CONNECTIVITY_CACHE = None
+        _GOOGLE_REGION_CACHE = None
+        _GEO_IP_CACHE.clear()
+
 
 class _SourceAddrAdapter(HTTPAdapter):
     def __init__(self, source_address, **kwargs):
@@ -551,7 +570,32 @@ def _parse_google_region_html(html: str) -> tuple[str | None, str | None]:
     return code, name
 
 
-def _probe_google_region(session_factory=None, *, stun_probe=None) -> dict:
+def _probe_google_region(
+    session_factory=None,
+    *,
+    stun_probe=None,
+    force_html: bool = False,
+    known_ip_key: str = "",
+) -> dict:
+    global _GOOGLE_REGION_CACHE
+    google_ip = None
+    try:
+        fn = stun_probe if callable(stun_probe) else _probe_google_stun_ip
+        google_ip = fn()
+    except Exception:
+        google_ip = None
+
+    cache_key = f"{google_ip or ''}|{known_ip_key or ''}"
+    now = time.monotonic()
+    if not force_html and session_factory is None:
+        with _NET_CACHE_LOCK:
+            cached = _GOOGLE_REGION_CACHE
+        if cached and cached[1] == cache_key and (now - cached[0]) < _GOOGLE_REGION_CACHE_TTL:
+            out = dict(cached[2])
+            if google_ip:
+                out["ip"] = google_ip
+            return out
+
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -592,16 +636,9 @@ def _probe_google_region(session_factory=None, *, stun_probe=None) -> dict:
             err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")
             continue
 
-    google_ip = None
-    try:
-        fn = stun_probe if callable(stun_probe) else _probe_google_stun_ip
-        google_ip = fn()
-    except Exception:
-        google_ip = None
-
     restricted = bool(country_code and country_code in _COLAB_RESTRICTED_COUNTRIES)
     ok = bool(country_code or country_name or google_ip)
-    return {
+    result = {
         "ok": ok,
         "ip": google_ip,
         "country_code": country_code,
@@ -611,6 +648,10 @@ def _probe_google_region(session_factory=None, *, stun_probe=None) -> dict:
         "source": "google.com",
         "error": None if ok else err_msg,
     }
+    if session_factory is None and (country_code or country_name):
+        with _NET_CACHE_LOCK:
+            _GOOGLE_REGION_CACHE = (time.monotonic(), cache_key, dict(result))
+    return result
 
 
 def _probe_cloudflare_trace(session_factory=None, *, source_address=None) -> dict | None:
@@ -644,7 +685,14 @@ def _probe_cloudflare_trace(session_factory=None, *, source_address=None) -> dic
         return None
 
 
-def _probe_geo_enrich(session_factory=None, *, source_address=None) -> dict | None:
+def _probe_geo_enrich(session_factory=None, *, source_address=None, known_ip: str | None = None) -> dict | None:
+    if session_factory is None and known_ip:
+        now = time.monotonic()
+        with _NET_CACHE_LOCK:
+            hit = _GEO_IP_CACHE.get(known_ip)
+        if hit and (now - hit[0]) < _GEO_IP_CACHE_TTL:
+            return dict(hit[1])
+
     for url in ("https://ipinfo.io/json", "https://ipwho.is/"):
         try:
             with _make_probe_session(session_factory, source_address=source_address) as sess:
@@ -663,7 +711,7 @@ def _probe_geo_enrich(session_factory=None, *, source_address=None) -> dict | No
                 country_name = str(data.get("country") or "").strip() if len(str(data.get("country") or "")) > 2 else ""
                 loc_parts = [p for p in (city, region, country_name) if p and p != cc]
                 if ip:
-                    return {
+                    res = {
                         "ip": ip,
                         "country_code": cc,
                         "location": ", ".join(loc_parts) or None,
@@ -671,18 +719,26 @@ def _probe_geo_enrich(session_factory=None, *, source_address=None) -> dict | No
                         "is_ipv6": ":" in ip,
                         "source": "ipinfo" if "ipinfo" in url else "ipwho",
                     }
+                    if session_factory is None:
+                        with _NET_CACHE_LOCK:
+                            if len(_GEO_IP_CACHE) >= 128:
+                                _GEO_IP_CACHE.clear()
+                            _GEO_IP_CACHE[ip] = (time.monotonic(), dict(res))
+                            if known_ip and known_ip != ip:
+                                _GEO_IP_CACHE[known_ip] = (time.monotonic(), dict(res))
+                    return res
         except Exception:
             continue
     return None
 
 
-def check_connectivity(session_factory=None, *, include_egress=None, stun_probe=None):
+def check_connectivity(session_factory=None, *, include_egress=None, stun_probe=None, force: bool = False):
     def _probe(url):
         t0 = time.monotonic()
         try:
             with (session_factory() if session_factory else requests.Session()) as sess:
                 sess.trust_env = True
-                resp = sess.get(url, timeout=(6, 10), allow_redirects=False, stream=True)
+                resp = sess.get(url, timeout=(5, 8), allow_redirects=False, stream=True)
                 status = resp.status_code
                 resp.close()
                 return {
@@ -705,65 +761,106 @@ def check_connectivity(session_factory=None, *, include_egress=None, stun_probe=
         hf = _probe("https://huggingface.co/api/models?limit=1")
         return {"ok": google["ok"] and hf["ok"], "google": google, "huggingface": hf}
 
-    use_split_family = session_factory is None and not _has_explicit_proxy_env()
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        fut_google = pool.submit(_probe, "https://colab.research.google.com/")
-        fut_hf = pool.submit(_probe, "https://huggingface.co/api/models?limit=1")
-        fut_greg = pool.submit(_probe_google_region, session_factory, stun_probe=stun_probe)
-        fut_cf_v4 = pool.submit(
-            _probe_cloudflare_trace,
-            session_factory,
-            source_address=("0.0.0.0", 0) if use_split_family else None,
-        )
-        fut_cf_v6 = (
-            pool.submit(_probe_cloudflare_trace, session_factory, source_address=("::", 0))
-            if use_split_family
-            else None
-        )
-        fut_geo = pool.submit(
-            _probe_geo_enrich,
-            session_factory,
-            source_address=("0.0.0.0", 0) if use_split_family else None,
-        )
+    use_cache = session_factory is None
+    if use_cache:
+        min_age = _CONNECTIVITY_FORCE_MIN_INTERVAL if force else _CONNECTIVITY_CACHE_TTL
+        with _NET_CACHE_LOCK:
+            cached = _CONNECTIVITY_CACHE
+        if cached and (time.monotonic() - cached[0]) < min_age:
+            snap = json.loads(json.dumps(cached[1]))
+            snap["cached"] = True
+            return snap
 
-        google = fut_google.result()
-        hf = fut_hf.result()
-        google_region = fut_greg.result()
-        cf_v4 = fut_cf_v4.result()
-        cf_v6 = fut_cf_v6.result() if fut_cf_v6 is not None else None
-        geo_v4 = fut_geo.result()
+    def _run_all():
+        global _CONNECTIVITY_CACHE
+        if use_cache:
+            min_age = _CONNECTIVITY_FORCE_MIN_INTERVAL if force else _CONNECTIVITY_CACHE_TTL
+            with _NET_CACHE_LOCK:
+                cached_inner = _CONNECTIVITY_CACHE
+            if cached_inner and (time.monotonic() - cached_inner[0]) < min_age:
+                snap = json.loads(json.dumps(cached_inner[1]))
+                snap["cached"] = True
+                return snap
 
-    ipv4_info = None
-    if geo_v4 and not geo_v4.get("is_ipv6"):
-        ipv4_info = dict(geo_v4)
-        if cf_v4 and cf_v4.get("colo") and not ipv4_info.get("colo"):
-            ipv4_info["colo"] = cf_v4["colo"]
-    elif cf_v4 and not cf_v4.get("is_ipv6"):
-        ipv4_info = dict(cf_v4)
+        use_split_family = session_factory is None and not _has_explicit_proxy_env()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            fut_google = pool.submit(_probe, "https://colab.research.google.com/")
+            fut_hf = pool.submit(_probe, "https://huggingface.co/api/models?limit=1")
+            fut_cf_v4 = pool.submit(
+                _probe_cloudflare_trace,
+                session_factory,
+                source_address=("0.0.0.0", 0) if use_split_family else None,
+            )
+            fut_cf_v6 = (
+                pool.submit(_probe_cloudflare_trace, session_factory, source_address=("::", 0))
+                if use_split_family
+                else None
+            )
 
-    ipv6_info = None
-    if cf_v6 and cf_v6.get("is_ipv6"):
-        ipv6_info = dict(cf_v6)
-        v4_cc = (ipv4_info or {}).get("country_code")
-        v6_cc = ipv6_info.get("country_code")
-        ipv6_info["leak_warning"] = bool(
-            v6_cc in _COLAB_RESTRICTED_COUNTRIES and (not v4_cc or v4_cc != v6_cc or not hf.get("ok"))
-        )
-    elif cf_v4 and cf_v4.get("is_ipv6"):
-        ipv6_info = dict(cf_v4)
-        ipv6_info["leak_warning"] = bool(ipv6_info.get("country_code") in _COLAB_RESTRICTED_COUNTRIES)
+            cf_v4 = fut_cf_v4.result()
+            v4_ip = (cf_v4 or {}).get("ip") if cf_v4 and not cf_v4.get("is_ipv6") else None
+            fut_greg = pool.submit(
+                _probe_google_region,
+                session_factory,
+                stun_probe=stun_probe,
+                force_html=force,
+                known_ip_key=v4_ip or "",
+            )
+            # Only enrich city/org via ipinfo/ipwho once per unique IP (cached 6h) to avoid free-tier rate limits
+            fut_geo = pool.submit(
+                _probe_geo_enrich,
+                session_factory,
+                source_address=("0.0.0.0", 0) if use_split_family else None,
+                known_ip=v4_ip,
+            )
 
-    egress = {
-        "google_region": google_region,
-        "ipv4": ipv4_info,
-        "ipv6": ipv6_info,
-    }
-    return {
-        "ok": google["ok"] and hf["ok"],
-        "google": google,
-        "huggingface": hf,
-        "egress": egress,
-    }
+            google = fut_google.result()
+            hf = fut_hf.result()
+            google_region = fut_greg.result()
+            cf_v6 = fut_cf_v6.result() if fut_cf_v6 is not None else None
+            geo_v4 = fut_geo.result()
+
+        ipv4_info = None
+        if geo_v4 and not geo_v4.get("is_ipv6"):
+            ipv4_info = dict(geo_v4)
+            if cf_v4 and cf_v4.get("colo") and not ipv4_info.get("colo"):
+                ipv4_info["colo"] = cf_v4["colo"]
+        elif cf_v4 and not cf_v4.get("is_ipv6"):
+            ipv4_info = dict(cf_v4)
+
+        ipv6_info = None
+        if cf_v6 and cf_v6.get("is_ipv6"):
+            ipv6_info = dict(cf_v6)
+            v4_cc = (ipv4_info or {}).get("country_code")
+            v6_cc = ipv6_info.get("country_code")
+            ipv6_info["leak_warning"] = bool(
+                v6_cc in _COLAB_RESTRICTED_COUNTRIES and (not v4_cc or v4_cc != v6_cc or not hf.get("ok"))
+            )
+        elif cf_v4 and cf_v4.get("is_ipv6"):
+            ipv6_info = dict(cf_v4)
+            ipv6_info["leak_warning"] = bool(ipv6_info.get("country_code") in _COLAB_RESTRICTED_COUNTRIES)
+
+        out = {
+            "ok": google["ok"] and hf["ok"],
+            "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "cached": False,
+            "google": google,
+            "huggingface": hf,
+            "egress": {
+                "google_region": google_region,
+                "ipv4": ipv4_info,
+                "ipv6": ipv6_info,
+            },
+        }
+        if use_cache:
+            with _NET_CACHE_LOCK:
+                _CONNECTIVITY_CACHE = (time.monotonic(), json.loads(json.dumps(out)))
+        return out
+
+    if use_cache:
+        with _NET_PROBE_INFLIGHT_LOCK:
+            return _run_all()
+    return _run_all()
 
 
 def _is_transient_colab_error(exc):

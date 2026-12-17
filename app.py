@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.16"
+VERSION = "0.1.17"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -471,7 +471,13 @@ class Handler(BaseHTTPRequestHandler):
         pi = self._pi()
 
         if path in ("/api/network", "/api/network/test") and method in ("GET", "POST"):
-            return self.send(200, backend.check_connectivity())
+            force = query.get("force", ["0"])[0] in ("1", "true", "yes") or (
+                path == "/api/network/test" and method == "POST"
+            )
+            try:
+                return self.send(200, backend.check_connectivity(force=force))
+            except TypeError:
+                return self.send(200, backend.check_connectivity())
         if path == "/api/network/browser" and method == "POST":
             return self.send(200, {"verified": True, "reason": ""})
 

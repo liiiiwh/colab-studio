@@ -1059,6 +1059,20 @@ function baseStudioRoutes(overrides = {}) {
     "GET /api/notebooks": { status: 200, data: { notebooks: [] } },
     "GET /api/jobs": { status: 200, data: { active_id: null, waiting_ids: [], active_resources: 0, jobs: [] } },
     "GET /api/runtime": { status: 200, data: { warm: null, recovery_error: null } },
+    "GET /api/network": {
+      status: 200,
+      data: {
+        ok: true,
+        checked_at: "2026-12-17T12:00:00+00:00",
+        google: { ok: true, status: 200, latency_ms: 120 },
+        huggingface: { ok: true, status: 200, latency_ms: 180 },
+        egress: {
+          google_region: { ok: true, ip: "45.8.204.131", country_code: "US", country_name: "United States", colab_restricted: false },
+          ipv4: { ip: "45.8.204.131", country_code: "US", location: "Los Angeles", colo: "LAX" },
+          ipv6: null,
+        },
+      },
+    },
     "GET /api/account/status": { status: 200, data: { previous: null, attempt: null } },
     ...overrides,
   };
@@ -1185,7 +1199,7 @@ test("Slice 3c: Top bar OAuth flow, CU account refresh, connectivity check, HF t
           warnings: { usage: "示例非阻塞告警" },
         },
       },
-      "POST /api/network/test": {
+      "GET /api/network": {
         status: 200,
         data: {
           ok: false,
@@ -1220,12 +1234,12 @@ test("Slice 3c: Top bar OAuth flow, CU account refresh, connectivity check, HF t
   assert.equal(savedHf, "hf_test_token_12345");
   assert.equal(h.$("hf-key").value, "");
 
-  // Network check reveals settings panel + shows both results
-  await h.$("net-test").click();
-  assert.equal(h.$("net-status").hidden, false);
-  assert.match(h.$("net-status").textContent, /Google Colab/);
-  assert.match(h.$("net-status").textContent, /Hugging Face/);
-  assert.match(h.$("net-status").textContent, /timeout/);
+  // Live top-bar network status automatically loads on unlock without needing Settings open
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.$("net-live-bar").hidden, false);
+  assert.match(h.$("net-live-bar").textContent, /Colab ✓/);
+  assert.match(h.$("net-live-bar").textContent, /HF ✕/);
+  assert.match(h.$("net-live-bar").title, /timeout/);
 
   // OAuth start -> finish -> account pill updated
   await h.$("login").click();
@@ -5998,52 +6012,71 @@ test("Slice 47: interactive preview interact() and run() strictly refuse with 40
   h.app.destroy();
 });
 
-test("Slice 48: Network check displays Google/Colab egress IP, restricted region warning, and IPv6 leak alert", async () => {
-  const h = createStudioHarness({
-    routes: baseStudioRoutes({
-      "POST /api/network/test": {
-        status: 200,
-        data: {
-          ok: false,
-          google: { ok: true, status: 200, latency_ms: 180 },
-          huggingface: { ok: false, status: null, error: "ConnectionResetError(54)" },
-          egress: {
-            google_region: {
-              ok: true,
-              ip: "129.227.142.130",
-              country_code: "HK",
-              country_name: "Hong Kong",
-              colab_restricted: true,
-            },
-            ipv4: {
-              ip: "23.236.118.85",
-              country_code: "SG",
-              location: "Singapore",
-              colo: "SIN",
-            },
-            ipv6: {
-              ip: "240e:47f:32e0::1",
-              country_code: "CN",
-              leak_warning: true,
-            },
+test("Slice 48: Top-bar live network bar shows Google/Colab region restriction, IPv6 leak, and supports click-to-refresh + 1-min auto-poll", async () => {
+  let netCalls = 0;
+  let forceCalls = 0;
+  const netHandler = ({ url }) => {
+    netCalls += 1;
+    if (url.includes("force=1")) forceCalls += 1;
+    return {
+      status: 200,
+      data: {
+        ok: false,
+        checked_at: "2026-12-17T12:00:00+00:00",
+        google: { ok: true, status: 200, latency_ms: 180 },
+        huggingface: { ok: false, status: null, error: "ConnectionResetError(54)" },
+        egress: {
+          google_region: {
+            ok: true,
+            ip: "129.227.142.130",
+            country_code: "HK",
+            country_name: "Hong Kong",
+            colab_restricted: true,
+          },
+          ipv4: {
+            ip: "23.236.118.85",
+            country_code: "SG",
+            location: "Singapore",
+            colo: "SIN",
+          },
+          ipv6: {
+            ip: "240e:47f:32e0::1",
+            country_code: "CN",
+            leak_warning: true,
           },
         },
       },
+    };
+  };
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/network": netHandler,
+      "GET /api/network?force=1": netHandler,
     }),
   });
   await h.app.boot();
-
-  await h.$("net-test").click();
   await new Promise((r) => setTimeout(r, 20));
-  const netBox = h.$("net-status");
-  assert.equal(netBox.hidden, false);
-  const txt = netBox.textContent;
-  assert.ok(txt.includes("129.227.142.130"), `Must show Google egress IP: ${txt}`);
-  assert.ok(txt.includes("Hong Kong (HK)"), `Must show Google perceived region: ${txt}`);
-  assert.ok(txt.includes("HTTP 503"), `Must warn about Colab location block: ${txt}`);
-  assert.ok(txt.includes("23.236.118.85"), `Must show IPv4 general egress: ${txt}`);
-  assert.ok(txt.includes("240e:47f:32e0::1"), `Must show IPv6 egress when leaking: ${txt}`);
-  assert.ok(netBox.querySelector(".status-warn"), "IPv6 leak row should use status-warn styling");
+
+  // Old Network button and Settings net-status card must be removed
+  assert.equal(h.$("net-test"), null);
+  assert.equal(h.$("net-status"), null);
+
+  const bar = h.$("net-live-bar");
+  assert.ok(bar && bar.hidden === false, "Top-bar live network strip must be visible after unlock");
+  assert.equal(netCalls, 1);
+  assert.ok(bar.textContent.includes("Colab Blocked"), `Must flag restricted Colab region: ${bar.textContent}`);
+  assert.ok(bar.textContent.includes("HK"), `Must show Google country code: ${bar.textContent}`);
+  assert.ok(bar.textContent.includes("129.227.142.130"), `Must show Google egress IP: ${bar.textContent}`);
+  assert.ok(bar.textContent.includes("HF ✕"), `Must show HF unreachable chip: ${bar.textContent}`);
+  assert.ok(bar.textContent.includes("IPv6 Leak (CN)"), `Must show IPv6 leak chip: ${bar.textContent}`);
+  assert.ok(bar.title.includes("Hong Kong (HK)"), `Tooltip must include full region detail: ${bar.title}`);
+  assert.ok(bar.title.includes("23.236.118.85"), `Tooltip must include general IPv4 detail: ${bar.title}`);
+
+  // Clicking top-bar status forces an immediate refresh (?force=1)
+  await bar.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(netCalls, 2);
+  assert.equal(forceCalls, 1);
 
   h.app.destroy();
 });

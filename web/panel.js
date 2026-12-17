@@ -1286,6 +1286,11 @@
     let loginAttempt = sessionStorage.getItem("colabAttempt") || "";
     let destroyed = false;
     let bgPollTimer = null;
+    let netPollTimer = null;
+    let netCheckInFlight = false;
+    let lastNetStatus = null;
+    let lastNetCheckAt = 0;
+    const NET_POLL_INTERVAL_MS = 60000;
     let jobPollTimer = null;
     let healthKeyFile = "../.local-inference-key";
     let runtimeState = null;
@@ -1346,6 +1351,7 @@
       applyStaticI18n();
       if (rerender) {
         if (lastDriveSyncInfo) renderDriveSyncStatus(lastDriveSyncInfo);
+        if (lastNetStatus) renderLiveNetworkBar(lastNetStatus);
         if (piStatus) renderPiStatus(piStatus);
         if (piCatalog) renderPiCatalog(piCatalog);
         populateSpecOptions(null, {
@@ -2821,6 +2827,12 @@
         etaPill.textContent = "";
         etaPill.hidden = true;
       }
+      const netBar = $("net-live-bar");
+      if (netBar) {
+        netBar.replaceChildren();
+        netBar.hidden = true;
+      }
+      stopNetPoll();
       if (errorMessage) {
         notice(errorMessage, true);
       }
@@ -3013,79 +3025,193 @@
       }
     }
 
-    function renderConnectivityEntry(label, entry) {
-      if (!entry) return null;
-      const ok = Boolean(entry.ok);
-      const status = entry.status ?? entry.http_status;
-      const parts = [label, ok ? L("Reachable", "可达") : L("Unreachable", "不可达")];
-      if (status != null) parts.push(`HTTP ${status}`);
-      if (entry.latency_ms != null) parts.push(`${Math.round(entry.latency_ms)}ms`);
-      const errText = formatErrorDetail(entry.error || entry.detail || entry.message);
-      if (!ok && errText) parts.push(errText);
-      return makeEl("p", parts.join(" · "), ok ? "status-ok" : "status-err");
+    function stopNetPoll() {
+      if (netPollTimer !== null) {
+        cancelTimeout(netPollTimer);
+        netPollTimer = null;
+      }
     }
 
-    function renderConnectivity(data) {
-      const box = $("net-status");
-      const source = data?.checks || data?.targets || data || {};
-      const lines = [];
-      const colabRow = renderConnectivityEntry("Google Colab", source.colab || source.google_colab || source.google);
-      const hfRow = renderConnectivityEntry("Hugging Face", source.huggingface || source.hf || source.hugging_face);
-      if (colabRow) lines.push(colabRow);
-      if (hfRow) lines.push(hfRow);
+    function renderLiveNetworkBar(data, { checking = false } = {}) {
+      const bar = $("net-live-bar");
+      if (!bar) return;
+      if (!token || $("controls")?.hidden) {
+        bar.hidden = true;
+        return;
+      }
+      if (!data) {
+        if (checking) {
+          bar.replaceChildren(makeEl("span", L("Network…", "网络检测中…"), "pill pill-muted"));
+          bar.title = L("Checking Google Colab, Hugging Face & egress IP…", "正在检测 Google Colab、Hugging Face 与出口 IP…");
+          bar.hidden = false;
+        }
+        return;
+      }
 
+      const source = data?.checks || data?.targets || data || {};
+      const colab = source.colab || source.google_colab || source.google || null;
+      const hf = source.huggingface || source.hf || source.hugging_face || null;
       const egress = data?.egress && typeof data.egress === "object" ? data.egress : null;
-      if (egress) {
-        const greg = egress.google_region && typeof egress.google_region === "object" ? egress.google_region : null;
+      const greg = egress?.google_region && typeof egress.google_region === "object" ? egress.google_region : null;
+      const v4 = egress?.ipv4 && typeof egress.ipv4 === "object" ? egress.ipv4 : null;
+      const v6 = egress?.ipv6 && typeof egress.ipv6 === "object" ? egress.ipv6 : null;
+
+      const chips = [];
+      const tips = [];
+
+      if (colab) {
+        const colabOk = Boolean(colab.ok);
+        const restricted = Boolean(greg?.colab_restricted);
+        const gCode = greg?.country_code || "";
+        const gIp = greg?.ip || (!v4 || v4.country_code === gCode ? v4?.ip || "" : "");
+        const colabLabelParts = [];
+        if (!colabOk) {
+          colabLabelParts.push(L("Colab ✕", "Colab 不可达"));
+        } else if (restricted) {
+          colabLabelParts.push(L("Colab Blocked", "Colab 受限"));
+        } else {
+          colabLabelParts.push("Colab ✓");
+        }
+        if (gCode) colabLabelParts.push(gCode);
+        if (gIp) colabLabelParts.push(gIp);
+        const colabClass = !colabOk || restricted ? "pill pill-err" : "pill pill-ok";
+        chips.push(makeEl("span", colabLabelParts.join(" · "), colabClass));
+
+        const colabTip = [
+          "Google Colab",
+          colabOk ? L("Reachable", "可达") : L("Unreachable", "不可达"),
+          colab.status != null ? `HTTP ${colab.status}` : "",
+          colab.latency_ms != null ? `${Math.round(colab.latency_ms)}ms` : "",
+          !colabOk ? formatErrorDetail(colab.error || colab.detail || colab.message) : "",
+        ].filter(Boolean);
+        tips.push(colabTip.join(" · "));
+
         if (greg && (greg.ok || greg.ip || greg.country_code || greg.country_name)) {
-          const gParts = [L("Google / Colab Egress", "Google / Colab 出口")];
-          if (greg.ip) gParts.push(greg.ip);
           const regionText =
             greg.country_name && greg.country_code
               ? `${greg.country_name} (${greg.country_code})`
               : greg.country_name || greg.country_code || "";
-          if (regionText) gParts.push(regionText);
-          if (greg.colab_restricted) {
-            gParts.push(
+          const gTip = [L("Google / Colab Egress", "Google / Colab 出口"), greg.ip || "", regionText].filter(Boolean);
+          if (restricted) {
+            gTip.push(
               L(
-                "Colab may block this location (HTTP 503) — switch proxy exit to US/EU/JP/TW",
-                "Colab 可能限制该地区分配 GPU（HTTP 503），建议将 Google/Colab 分流切至美/欧/日/台节点"
+                "Colab may block this location (HTTP 503) — switch proxy to US/EU/JP/TW",
+                "Colab 可能限制该地区分配 GPU（HTTP 503），建议切至美/欧/日/台节点"
               )
             );
           }
-          lines.push(makeEl("p", gParts.join(" · "), greg.colab_restricted ? "status-err" : "status-ok"));
-        }
-
-        const v4 = egress.ipv4 && typeof egress.ipv4 === "object" ? egress.ipv4 : null;
-        if (v4 && v4.ip) {
-          const v4Parts = [L("General Egress (IPv4)", "常规出口（IPv4）"), v4.ip];
-          const loc = [v4.location, v4.country_code, v4.colo ? `edge ${v4.colo}` : ""].filter(Boolean).join(" / ");
-          if (loc) v4Parts.push(loc);
-          lines.push(makeEl("p", v4Parts.join(" · "), "muted"));
-        }
-
-        const v6 = egress.ipv6 && typeof egress.ipv6 === "object" ? egress.ipv6 : null;
-        if (v6 && v6.ip) {
-          const v6Parts = [L("IPv6 Egress", "IPv6 出口"), v6.ip];
-          if (v6.country_code) v6Parts.push(v6.country_code);
-          if (v6.leak_warning) {
-            v6Parts.push(
-              L(
-                "Direct IPv6 bypasses IPv4-only TUN and may cause HF/Google resets",
-                "检测到直连 IPv6 绕过代理，可能导致 Hugging Face / Google 连接重置"
-              )
-            );
-          }
-          lines.push(makeEl("p", v6Parts.join(" · "), v6.leak_warning ? "status-warn" : "muted"));
+          tips.push(gTip.join(" · "));
         }
       }
 
-      if (lines.length === 0) {
-        lines.push(makeEl("p", formatErrorDetail(data) || L("Check complete", "检测完成")));
+      if (hf) {
+        const hfOk = Boolean(hf.ok);
+        chips.push(makeEl("span", hfOk ? "HF ✓" : L("HF ✕", "HF 不可达"), hfOk ? "pill pill-ok" : "pill pill-err"));
+        const hfTip = [
+          "Hugging Face",
+          hfOk ? L("Reachable", "可达") : L("Unreachable", "不可达"),
+          hf.status != null ? `HTTP ${hf.status}` : "",
+          hf.latency_ms != null ? `${Math.round(hf.latency_ms)}ms` : "",
+          !hfOk ? formatErrorDetail(hf.error || hf.detail || hf.message) : "",
+        ].filter(Boolean);
+        tips.push(hfTip.join(" · "));
       }
-      box.replaceChildren(...lines);
-      box.hidden = false;
-      setSettingsOpen(true);
+
+      if (v6 && v6.leak_warning) {
+        chips.push(
+          makeEl(
+            "span",
+            L(`IPv6 Leak (${v6.country_code || "CN"})`, `IPv6 泄漏 (${v6.country_code || "CN"})`),
+            "pill pill-warn"
+          )
+        );
+      } else if (v4 && v4.ip) {
+        const diffFromGoogle =
+          !greg?.ip && !greg?.country_code
+            ? true
+            : Boolean(
+                (v4.country_code && greg?.country_code && v4.country_code !== greg.country_code) ||
+                  (greg?.ip && v4.ip !== greg.ip)
+              );
+        if (diffFromGoogle) {
+          const v4Chip = [v4.country_code || "IPv4", v4.ip].filter(Boolean).join(" · ");
+          chips.push(makeEl("span", v4Chip, "pill pill-muted"));
+        }
+      }
+
+      if (v4 && v4.ip) {
+        const loc = [v4.location, v4.country_code, v4.colo ? `edge ${v4.colo}` : ""].filter(Boolean).join(" / ");
+        tips.push([L("General Egress (IPv4)", "常规出口（IPv4）"), v4.ip, loc].filter(Boolean).join(" · "));
+      }
+      if (v6 && v6.ip) {
+        const v6Tip = [L("IPv6 Egress", "IPv6 出口"), v6.ip, v6.country_code || ""];
+        if (v6.leak_warning) {
+          v6Tip.push(
+            L(
+              "Direct IPv6 bypasses IPv4-only TUN and may cause HF/Google resets",
+              "检测到直连 IPv6 绕过代理，可能导致 Hugging Face / Google 连接重置"
+            )
+          );
+        }
+        tips.push(v6Tip.filter(Boolean).join(" · "));
+      }
+
+      if (data.checked_at) {
+        const hm = formatSyncClock(data.checked_at);
+        if (hm) {
+          tips.push(L(`Auto-checks every 1 min · Updated ${hm} · Click to refresh`, `每 1 分钟自动检测 · 更新于 ${hm} · 点击立即刷新`));
+        }
+      } else {
+        tips.push(L("Auto-checks every 1 min · Click to refresh", "每 1 分钟自动检测 · 点击立即刷新"));
+      }
+
+      if (chips.length === 0) {
+        chips.push(makeEl("span", L("Network OK", "网络正常"), "pill pill-muted"));
+      }
+      bar.replaceChildren(...chips);
+      bar.title = tips.join("\n");
+      bar.setAttribute("aria-label", tips.join("; "));
+      bar.hidden = false;
+    }
+
+    async function refreshNetworkStatus({ force = false, silent = true } = {}) {
+      if (destroyed || !token || $("controls")?.hidden || netCheckInFlight) return null;
+      const bar = $("net-live-bar");
+      netCheckInFlight = true;
+      if (bar) {
+        bar.disabled = true;
+        if (!lastNetStatus) renderLiveNetworkBar(null, { checking: true });
+      }
+      try {
+        const path = force ? "network?force=1" : "network";
+        const result = await api(path, "GET");
+        if (destroyed) return null;
+        lastNetStatus = result;
+        lastNetCheckAt = getNow();
+        renderLiveNetworkBar(result);
+        return result;
+      } catch (err) {
+        if (!silent) {
+          notice(L(`Connectivity check failed: ${formatError(err)}`, `连通性检测失败：${formatError(err)}`), true);
+        }
+        return null;
+      } finally {
+        netCheckInFlight = false;
+        if (bar) bar.disabled = false;
+      }
+    }
+
+    function scheduleNetPoll() {
+      stopNetPoll();
+      if (destroyed) return;
+      netPollTimer = scheduleTimeout(async () => {
+        netPollTimer = null;
+        if (destroyed) return;
+        if (token && !$("controls").hidden && !document.hidden) {
+          await refreshNetworkStatus({ force: false, silent: true });
+        }
+        scheduleNetPoll();
+      }, NET_POLL_INTERVAL_MS);
     }
 
     function renderRuntime(state, { showLive = false } = {}) {
@@ -6603,6 +6729,8 @@
           syncActivePiActivity(),
         ]);
         await maybeAutoRefreshDriveAuth();
+        void refreshNetworkStatus({ force: false, silent: true });
+        scheduleNetPoll();
       } catch (err) {
         if (allowAutoRecover && err.status === 401) {
           token = "";
@@ -6729,22 +6857,11 @@
 
     $("detect").addEventListener("click", () => refreshAccount());
 
-    $("net-test").addEventListener("click", async () => {
-      $("net-test").disabled = true;
-      $("net-status").hidden = false;
-      $("net-status").replaceChildren(makeEl("p", L("Testing…", "正在检测…")));
-      setSettingsOpen(true);
-      try {
-        const result = await api("network/test", "POST");
-        renderConnectivity(result);
-      } catch (err) {
-        const msg = L(`Connectivity check failed: ${formatError(err)}`, `连通性检测失败：${formatError(err)}`);
-        $("net-status").replaceChildren(makeEl("p", msg, "status-err"));
-        notice(msg, true);
-      } finally {
-        $("net-test").disabled = false;
-      }
-    });
+    if ($("net-live-bar")) {
+      $("net-live-bar").addEventListener("click", async () => {
+        await refreshNetworkStatus({ force: true, silent: false });
+      });
+    }
 
     async function startGoogleLogin() {
       const tab = window.open("about:blank", "_blank");
@@ -7525,6 +7642,9 @@
       try {
         await Promise.all([refreshJobs(), refreshRuntime(false)]);
         await maybeAutoRefreshDriveAuth();
+        if (nowMs - lastNetCheckAt >= NET_POLL_INTERVAL_MS) {
+          void refreshNetworkStatus({ force: false, silent: true });
+        }
       } catch {
         // Ignore transient network errors on background return
       } finally {
@@ -8405,6 +8525,7 @@
       }
       previewFrames.clear();
       stopJobPoll();
+      stopNetPoll();
       stopPiActivityPoll();
       if (bgPollTimer !== null) {
         cancelTimeout(bgPollTimer);

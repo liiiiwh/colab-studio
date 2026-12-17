@@ -16,12 +16,13 @@
         <div id="controls" class="btn-group" hidden>
           <button id="login" type="button" class="quiet small" data-i18n="btn.connectGoogle">Connect Google</button>
           <button id="detect" type="button" class="quiet small" data-i18n="btn.refresh">Refresh</button>
-          <button id="net-test" type="button" class="quiet small" data-i18n="btn.network">Network</button>
           <span id="drive-sync-pill" class="pill pill-muted" role="status" data-i18n="drive.autoSync">Drive Auto-Sync</span>
           <button id="btn-drive-pull" type="button" class="quiet small" data-i18n="btn.retrySync" hidden>Retry Sync</button>
           <span id="cu-eta-pill" class="pill pill-muted" role="status" hidden></span>
         </div>
       </div>
+
+      <button id="net-live-bar" type="button" class="net-live-bar" role="status" hidden></button>
 
       <div id="runtime-group" class="topbar-runtime" hidden>
         <span id="runtime-status" class="pill pill-muted" role="status" data-i18n="runtime.idle">Idle</span>
@@ -128,7 +129,6 @@
         </div>
       </form>
 
-      <div id="net-status" class="status-card" role="status" hidden></div>
       <div id="runtime-live-list" class="status-card" hidden></div>
       <div id="runtime-cleanup-result" class="status-card" hidden></div>
 
