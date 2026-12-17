@@ -6470,6 +6470,86 @@ test("Slice 51: unassigned Colab console A100 (SHAPE_STANDARD) and lower-VRAM un
   h.app.destroy();
 });
 
+test("Slice 52: Direct Service API drawer works for any arbitrary VM service (FastAPI/ComfyUI) and preview getStatus exposes real local URLs", async () => {
+  const nbComfy = {
+    id: "nb-comfy-1",
+    title: "ComfyUI Flux Service",
+    kind: "custom",
+    runner: "custom",
+    model: "black-forest-labs/FLUX.1-dev",
+    recommended_gpu: "L4",
+    min_vram_gb: 24,
+    load_code: "STATE['service_url'] = 'http://127.0.0.1:8188'",
+    run_code: "RESULT = {'ok': True}",
+    api_example: "curl -sS 'http://127.0.0.1:8870/api/notebooks/nb-comfy-1/service/prompt' -H 'Authorization: Bearer ${KEY}' -d '{}'",
+    ui_schema: {
+      inputs: [],
+      hud: [],
+      output_type: "image",
+      preview_html: "<div>Comfy Preview</div>",
+      hide_default_inputs: true,
+      hide_default_output: true,
+    },
+    chat_history: [],
+  };
+  const warmRt = {
+    endpoint: "gpu-l4-comfy",
+    notebook_id: "nb-comfy-1",
+    gpu: "NVIDIA L4",
+    spec: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" },
+    state: "idle",
+    keep_alive_seconds: -1,
+    always_on: true,
+    loaded_at: "2026-12-17T12:00:00+00:00",
+    service_port: 8188,
+    service_url: "http://127.0.0.1:8188",
+    service_proxy: true,
+  };
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/runtime": { status: 200, data: { warm: warmRt, runtimes: [warmRt] } },
+      "GET /api/jobs": { status: 200, data: { jobs: [], warm_runtimes: [warmRt], active_id: null } },
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbComfy] } },
+    }),
+  });
+
+  await h.app.boot();
+
+  // Direct Service API card is visible with the exact 127.0.0.1 service base URL (non-LLM service -> no OpenAI URL row)
+  const svcEl = h.$("nb-service-api");
+  assert.ok(svcEl && !svcEl.hidden, "nb-service-api must be shown for any VM HTTP service");
+  assert.match(svcEl.textContent, /http:\/\/127\.0\.0\.1:8870\/api\/notebooks\/nb-comfy-1\/service/);
+  assert.match(svcEl.textContent, /VM :8188/);
+  assert.doesNotMatch(svcEl.textContent, /OpenAI Base URL/);
+  assert.match(h.$("snippet-curl-label").textContent, /\/run/);
+
+  // Preview bridge getStatus() returns real studio_origin, service_base_url, openai_base_url, key_file
+  const iframe = h.$("job-output-slot").querySelector("iframe.preview-frame");
+  assert.ok(iframe);
+  const frameId = iframe.src.split("#")[1];
+  const posted = [];
+  iframe.contentWindow = { postMessage(msg) { posted.push(msg); } };
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: { type: "colab-preview:ready", frameId },
+  });
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: { type: "colab-preview:api-status", frameId, reqId: "st-1" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const reply = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "st-1");
+  assert.ok(reply && reply.ok);
+  assert.equal(reply.data.studio_origin, "http://127.0.0.1:8870");
+  assert.equal(reply.data.service_base_url, "http://127.0.0.1:8870/api/notebooks/nb-comfy-1/service");
+  assert.equal(reply.data.openai_base_url, "http://127.0.0.1:8870/api/notebooks/nb-comfy-1/service/v1");
+  assert.equal(reply.data.service_proxy, true);
+
+  h.app.destroy();
+});
+
 
 
 

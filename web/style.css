@@ -1046,6 +1046,49 @@ summary {
   gap: 0.3rem;
 }
 
+.service-api-card {
+  display: grid;
+  gap: 0.42rem;
+  padding: 0.58rem 0.68rem;
+  border: 1px solid rgba(15, 118, 110, 0.28);
+  border-radius: 8px;
+  background: rgba(15, 118, 110, 0.045);
+}
+
+.service-url-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.service-url-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.service-url-code {
+  flex: 1 1 14rem;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  padding: 0.22rem 0.42rem;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.service-api-hint {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+  margin: 0;
+}
+
 .snippet-head,
 .output-head {
   display: flex;

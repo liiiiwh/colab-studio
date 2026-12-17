@@ -2721,9 +2721,21 @@ _PROXY_CHUNK_PREFIX = "COLAB_PROXY_CHUNK "
 _PROXY_END_PREFIX = "COLAB_PROXY_END"
 _PROXY_ERR_PREFIX = "COLAB_PROXY_ERR "
 _PROXY_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
-_PROXY_SAFE_REQ_HEADERS = frozenset({"content-type", "accept", "x-request-id"})
+_PROXY_SAFE_REQ_HEADERS = frozenset(
+    {"content-type", "accept", "accept-language", "range", "if-none-match", "if-modified-since", "x-request-id"}
+)
 _PROXY_SAFE_RESP_HEADERS = frozenset(
-    {"content-type", "cache-control", "x-request-id", "openai-model", "openai-processing-ms"}
+    {
+        "content-type",
+        "content-disposition",
+        "content-range",
+        "accept-ranges",
+        "etag",
+        "cache-control",
+        "x-request-id",
+        "openai-model",
+        "openai-processing-ms",
+    }
 )
 
 

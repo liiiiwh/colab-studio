@@ -647,6 +647,76 @@
     return { curl, python };
   }
 
+  function detectNotebookServiceInfo(
+    notebook,
+    warmRuntime = null,
+    origin = "http://127.0.0.1:8870",
+    keyFile = "../.local-inference-key"
+  ) {
+    if (!notebook || !notebook.id) {
+      return { declaresService: false, isOpenAi: false, live: false };
+    }
+    const baseOrigin = origin || "http://127.0.0.1:8870";
+    const keyPath = keyFile || "../.local-inference-key";
+    const safeShellKeyPath = keyPath.replace(/'/g, "'\\''");
+    const serviceBaseUrl = `${baseOrigin}/api/notebooks/${encodeURIComponent(notebook.id)}/service`;
+    const openaiBaseUrl = `${serviceBaseUrl}/v1`;
+    const topOpenaiBaseUrl = `${baseOrigin}/v1`;
+    const loadCode = String(notebook.load_code || "");
+    const apiExample = String(notebook.api_example || "");
+    const combined = `${loadCode}\n${apiExample}`;
+    const hasLiveProxy = Boolean(warmRuntime && (warmRuntime.service_proxy || warmRuntime.service_port));
+    const declaresService =
+      hasLiveProxy ||
+      notebook.runner === "sglang" ||
+      /STATE\s*\[\s*['"]service_url['"]\s*\]|\buvicorn\b|\bfastapi\b|\bflask\b|\bgradio\b|vllm\s+serve|\bsglang\b|\bollama\b|\bcomfy|\bHTTPServer\b|\bThreadingHTTPServer\b|\baiohttp\b/i.test(
+        loadCode
+      ) ||
+      /\/api\/notebooks\/[^/\s'"]+\/service\b/i.test(apiExample);
+    const isOpenAi =
+      Boolean(warmRuntime?.service_model) ||
+      notebook.runner === "sglang" ||
+      /vllm\s+serve|vllm\.entrypoints\.openai|\bsglang\b|\bollama\b|\/v1\/chat\/completions|STATE\s*\[\s*['"]service_model['"]\s*\]/i.test(
+        combined
+      );
+    const serviceModel = String(warmRuntime?.service_model || notebook.model || "").trim();
+    const servicePort = warmRuntime?.service_port ? Number(warmRuntime.service_port) : null;
+    const directCurl = isOpenAi
+      ? [
+          `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
+          `curl -N -sS -X POST '${openaiBaseUrl}/chat/completions' \\`,
+          `  -H "Authorization: Bearer \${KEY}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '${JSON.stringify(
+            {
+              model: serviceModel || "default",
+              messages: [{ role: "user", content: "Hello" }],
+              stream: true,
+            },
+            null,
+            2
+          ).replace(/'/g, "'\\''")}'`,
+        ].join("\n")
+      : [
+          `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
+          `# Append any HTTP route exposed by the VM service (GET/POST/PUT/PATCH/DELETE, SSE, multipart upload, binary):`,
+          `curl -sS '${serviceBaseUrl}/health' \\`,
+          `  -H "Authorization: Bearer \${KEY}"`,
+        ].join("\n");
+    return {
+      declaresService,
+      isOpenAi,
+      live: hasLiveProxy,
+      servicePort,
+      serviceModel,
+      serviceBaseUrl,
+      openaiBaseUrl,
+      topOpenaiBaseUrl,
+      keyPath,
+      directCurl,
+    };
+  }
+
   function extractHfRepo(raw) {
     const trimmed = String(raw || "").trim();
     if (!trimmed) return null;
@@ -1584,6 +1654,7 @@
             !nbRt.needs_kernel_restart &&
             (nbRt.loaded_at || nbRt.model || (nbRt.loaded_at === undefined && nbRt.model === undefined))
         );
+        const svcBaseUrl = `${location.origin}/api/notebooks/${encodeURIComponent(nbId)}/service`;
         sendPreviewApiResult(targetWin, frameId, reqId, {
           ok: true,
           status: 200,
@@ -1592,6 +1663,10 @@
             service_ready: rtReady,
             service_proxy: Boolean(nbRt && (nbRt.service_proxy || nbRt.service_port)),
             service_model: nbRt?.service_model || null,
+            studio_origin: location.origin,
+            service_base_url: svcBaseUrl,
+            openai_base_url: `${svcBaseUrl}/v1`,
+            key_file: healthKeyFile || "",
             gpu: nbRt ? formatGpuShortLabel(nbRt.gpu, nbRt.spec) : null,
             active_job_id: nbJob?.id || null,
             active_job_status: nbJob?.status || null,
@@ -3573,6 +3648,7 @@
         populateSpecOptions(null, { minVramGb, keepSpec });
       }
       renderServiceStatus();
+      updateApiDrawer();
       renderNotebookList();
       const warmEpKey = runtimes.map((r) => r.endpoint || "").filter(Boolean).sort().join(",");
       if (warmEpKey !== lastWarmEndpoint) {
@@ -4194,11 +4270,105 @@
     }
 
     function updateApiDrawer() {
+      const svcEl = $("nb-service-api");
+      const curlLabel = $("snippet-curl-label");
+      const pyLabel = $("snippet-python-label");
       if (!activeNotebook) {
         $("snippet-curl").textContent = "";
         $("snippet-python").textContent = "";
         $("nb-api-example").hidden = true;
+        if (svcEl) {
+          svcEl.replaceChildren();
+          svcEl.hidden = true;
+        }
         return;
+      }
+
+      const matchedWarm = getWarmRuntimeForNotebook(runtimeState, activeNotebook);
+      const svcInfo = detectNotebookServiceInfo(activeNotebook, matchedWarm, location.origin, healthKeyFile);
+      const customExample = activeNotebook.api_example;
+      const customExampleText = customExample
+        ? typeof customExample === "string"
+          ? customExample.trim()
+          : Object.keys(customExample).length > 0
+            ? JSON.stringify(customExample, null, 2)
+            : ""
+        : "";
+
+      if (svcEl) {
+        if (svcInfo.declaresService) {
+          const card = document.createElement("div");
+          card.className = "service-api-card";
+          const head = makeEl("div", "", "snippet-head");
+          head.append(
+            makeEl("strong", L("Direct Service API (127.0.0.1 · Non-blocking)", "直连服务 API（本机 127.0.0.1 · 非阻塞）")),
+            makeEl(
+              "span",
+              svcInfo.live
+                ? svcInfo.servicePort
+                  ? L(`Live · VM :${svcInfo.servicePort}`, `已就绪 · VM :${svcInfo.servicePort}`)
+                  : L("Live", "已就绪")
+                : L("Available after Start Service", "启动服务后可用"),
+              svcInfo.live ? "pill pill-ok" : "pill pill-muted"
+            )
+          );
+          card.append(head);
+
+          const baseRow = makeEl("div", "", "service-url-row");
+          baseRow.append(
+            makeEl("span", L("Service Base URL", "服务根地址"), "service-url-label"),
+            makeEl("code", svcInfo.serviceBaseUrl, "service-url-code"),
+            createCopyButton(L("Copy", "复制"), () => svcInfo.serviceBaseUrl)
+          );
+          card.append(baseRow);
+
+          if (svcInfo.isOpenAi) {
+            const oaiRow = makeEl("div", "", "service-url-row");
+            oaiRow.append(
+              makeEl("span", L("OpenAI Base URL", "OpenAI 根地址"), "service-url-label"),
+              makeEl("code", svcInfo.openaiBaseUrl, "service-url-code"),
+              createCopyButton(L("Copy", "复制"), () => svcInfo.openaiBaseUrl)
+            );
+            card.append(oaiRow);
+          }
+
+          card.append(
+            makeEl(
+              "p",
+              L(
+                `Append any internal VM HTTP route directly (GET/POST/PUT/PATCH/DELETE, SSE streaming, uploads, binary, concurrent — creates 0 Run History jobs). Auth: Authorization: Bearer $(tr -d '\\n' < '${svcInfo.keyPath}').`,
+                `直接拼接 VM 内部任意 HTTP 路径即可调用（支持 GET/POST/PUT/PATCH/DELETE、SSE 流式、文件上传、二进制返回与并发，不产生运行记录）。鉴权请求头：Authorization: Bearer $(tr -d '\\n' < '${svcInfo.keyPath}')。`
+              ),
+              "service-api-hint"
+            )
+          );
+
+          const exampleAlreadyUsesService = /\/api\/notebooks\/[^/\s'"]+\/service\b/i.test(customExampleText);
+          if (!exampleAlreadyUsesService && svcInfo.directCurl) {
+            const curlHead = makeEl("div", "", "snippet-head");
+            curlHead.append(
+              makeEl("strong", L("Direct Service curl", "直连服务 curl")),
+              createCopyButton(L("Copy", "复制"), () => svcInfo.directCurl)
+            );
+            card.append(curlHead, makeEl("pre", svcInfo.directCurl));
+          }
+          svcEl.replaceChildren(card);
+          svcEl.hidden = false;
+        } else {
+          svcEl.replaceChildren();
+          svcEl.hidden = true;
+        }
+      }
+
+      if (curlLabel) {
+        curlLabel.textContent = svcInfo.declaresService
+          ? L("curl (/run · Task History)", "curl（/run · 创建运行记录）")
+          : "curl";
+      }
+      if (pyLabel) {
+        pyLabel.textContent = svcInfo.declaresService
+          ? L("Python (/run · Task History)", "Python（/run · 创建运行记录）")
+          : "Python";
       }
 
       const kaRaw = $("keep-alive").value;
@@ -4235,12 +4405,18 @@
       $("snippet-python").textContent = python;
 
       const exampleEl = $("nb-api-example");
-      const customExample = activeNotebook.api_example;
-      if (customExample && (typeof customExample === "string" ? customExample.trim() : Object.keys(customExample).length > 0)) {
-        const text = typeof customExample === "string" ? customExample : JSON.stringify(customExample, null, 2);
+      if (customExampleText) {
         const head = makeEl("div", "", "snippet-head");
-        head.append(makeEl("strong", L("Notebook Example", "Notebook 示例")), createCopyButton(L("Copy", "复制"), () => text));
-        exampleEl.replaceChildren(head, makeEl("pre", text));
+        head.append(
+          makeEl(
+            "strong",
+            svcInfo.declaresService
+              ? L("Service API Examples (Notebook)", "服务 API 示例（Notebook 定义）")
+              : L("Notebook Example", "Notebook 示例")
+          ),
+          createCopyButton(L("Copy", "复制"), () => customExampleText)
+        );
+        exampleEl.replaceChildren(head, makeEl("pre", customExampleText));
         exampleEl.hidden = false;
       } else {
         exampleEl.replaceChildren();
@@ -7816,6 +7992,7 @@
       if (!nbId || startingNotebookIds.has(nbId)) return null;
       startingNotebookIds.add(nbId);
       renderServiceStatus();
+      updateApiDrawer();
       renderNotebookList();
       try {
         const job = await api(`notebooks/${encodeURIComponent(nbId)}/start`, "POST", payload);
@@ -8893,6 +9070,7 @@
     validateAttachmentBounds,
     buildNotebookRunPayload,
     generateNotebookApiSnippets,
+    detectNotebookServiceInfo,
     parseCustomModelsInput,
     getSpecVramGb,
     getNotebookMinVramGb,

@@ -3587,18 +3587,24 @@ class Jobs:
             items = []
             seen = set()
             for w in self.warm_runtimes.values():
-                if w.get("loaded_model"):
-                    mid = w["loaded_model"]
-                    if mid in seen:
+                has_svc = bool(w.get("service_port"))
+                nb_id = w.get("notebook_id")
+                for mid in (w.get("service_model"), w.get("loaded_model")):
+                    if not mid or mid in seen:
                         continue
                     seen.add(mid)
-                    items.append({
+                    entry = {
                         "id": mid,
                         "object": "model",
                         "owned_by": "local-colab",
                         "runner": w.get("loaded_runner"),
                         "loaded": True,
-                    })
+                    }
+                    if nb_id:
+                        entry["notebook_id"] = nb_id
+                    if has_svc:
+                        entry["service_proxy"] = True
+                    items.append(entry)
             for row in reversed(self.rows.values()):
                 mid = row.get("model_label") or row.get("model")
                 if mid and mid not in seen:

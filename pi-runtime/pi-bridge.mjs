@@ -953,7 +953,14 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
           if (nb && typeof nb === "object") {
             delete nb.chat_history;
           }
-          return { ok: true, notebook: nb };
+          return {
+            ok: true,
+            notebook: nb,
+            studio_origin: res.data?.studio_origin || studioApi?.base_url || "",
+            key_file: res.data?.key_file || "",
+            service_base_url: res.data?.service_base_url || "",
+            openai_base_url: res.data?.openai_base_url || "",
+          };
         }, params.notebook_id);
       },
     },
@@ -983,7 +990,11 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
             type: "object",
             description: "UI form inputs, HUD metrics, output_type, optional notes, and optional preview_html (sandboxed interactive HTML/JS/3D/Canvas/SVG renderer receiving colab-studio:render events with blob: artifact URLs).",
           },
-          api_example: { type: "string" },
+          api_example: {
+            type: "string",
+            description:
+              "Ready-to-run external local 127.0.0.1 API examples. For ANY Notebook running an HTTP service in the VM (STATE['service_url'] — FastAPI, ComfyUI, Gradio, Whisper, TTS, vLLM, SGLang, Ollama, custom server, etc.), document the REAL non-blocking service proxy URLs (<service_base_url>/<route> from get_notebook) with curl/Python examples and Authorization: Bearer ${KEY} (never hardcode secrets). For pure batch scripts without an HTTP server, document POST <studio_origin>/api/notebooks/<id>/run.",
+          },
         },
         required: ["title", "runner"],
       },
@@ -1028,7 +1039,11 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
             type: "object",
             description: "UI form inputs, HUD metrics, output_type, optional notes, and optional preview_html (sandboxed interactive HTML/JS/3D/Canvas/SVG renderer receiving colab-studio:render events with blob: artifact URLs).",
           },
-          api_example: { type: "string" },
+          api_example: {
+            type: "string",
+            description:
+              "Ready-to-run external local 127.0.0.1 API examples. For ANY Notebook running an HTTP service in the VM (STATE['service_url'] — FastAPI, ComfyUI, Gradio, Whisper, TTS, vLLM, SGLang, Ollama, custom server, etc.), document the REAL non-blocking service proxy URLs (<service_base_url>/<route> from get_notebook) with curl/Python examples and Authorization: Bearer ${KEY} (never hardcode secrets). For pure batch scripts without an HTTP server, document POST <studio_origin>/api/notebooks/<id>/run.",
+          },
         },
         required: ["notebook_id"],
       },

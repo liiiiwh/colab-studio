@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.21"
+VERSION = "0.1.22"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -333,7 +333,16 @@ class Handler(BaseHTTPRequestHandler):
                 lk = str(k or "").lower()
                 if lk == "content-type":
                     ct = str(v)
-                elif lk in ("x-request-id", "openai-model", "openai-processing-ms"):
+                elif lk in (
+                    "content-disposition",
+                    "content-range",
+                    "accept-ranges",
+                    "etag",
+                    "cache-control",
+                    "x-request-id",
+                    "openai-model",
+                    "openai-processing-ms",
+                ):
                     extra.append((str(k), str(v)))
             self.send_header("Content-Type", ct or "application/octet-stream")
             self._base_headers(extra)
@@ -857,7 +866,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/runtime" and method == "GET":
             live = query.get("live", ["0"])[0] in ("1", "true", "yes")
             adopt = query.get("adopt", ["1"])[0] not in ("0", "false", "no")
-            return self.send(200, s.jobs.runtime_status(live=live, adopt=adopt))
+            rt_res = s.jobs.runtime_status(live=live, adopt=adopt)
+            studio_origin = f"http://{host}"
+            rt_res["studio_origin"] = studio_origin
+            rt_res["key_file"] = str(KEY)
+            rt_res["openai_base_url"] = f"{studio_origin}/v1"
+            for r_item in rt_res.get("runtimes") or []:
+                if isinstance(r_item, dict) and r_item.get("notebook_id"):
+                    r_nb = quote(str(r_item["notebook_id"]), safe="")
+                    r_item["service_base_url"] = f"{studio_origin}/api/notebooks/{r_nb}/service"
+                    r_item["openai_base_url"] = f"{studio_origin}/api/notebooks/{r_nb}/service/v1"
+            if isinstance(rt_res.get("warm"), dict) and rt_res["warm"].get("notebook_id"):
+                w_nb = quote(str(rt_res["warm"]["notebook_id"]), safe="")
+                rt_res["warm"]["service_base_url"] = f"{studio_origin}/api/notebooks/{w_nb}/service"
+                rt_res["warm"]["openai_base_url"] = f"{studio_origin}/api/notebooks/{w_nb}/service/v1"
+            return self.send(200, rt_res)
         if path == "/api/runtime/adopt" and method == "POST":
             body = self.optional_body(4096)
             eps = body.get("endpoints")
@@ -1049,7 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.query:
                 subpath = f"{subpath}?{parsed.query}"
             req_h = {}
-            for hk in ("Content-Type", "Accept", "X-Request-Id"):
+            for hk in ("Content-Type", "Accept", "Accept-Language", "Range", "If-None-Match", "If-Modified-Since", "X-Request-Id"):
                 hv = self.headers.get(hk)
                 if hv:
                     req_h[hk] = hv
@@ -1071,7 +1094,18 @@ class Handler(BaseHTTPRequestHandler):
             nb_id, sub = nb_match.group(1), nb_match.group(2)
             if sub is None:
                 if method == "GET":
-                    return self.send(200, {"notebook": store.get(nb_id)})
+                    studio_origin = f"http://{host}"
+                    nb_q = quote(nb_id, safe="")
+                    return self.send(
+                        200,
+                        {
+                            "notebook": store.get(nb_id),
+                            "studio_origin": studio_origin,
+                            "key_file": str(KEY),
+                            "service_base_url": f"{studio_origin}/api/notebooks/{nb_q}/service",
+                            "openai_base_url": f"{studio_origin}/api/notebooks/{nb_q}/service/v1",
+                        },
+                    )
                 if method == "PUT":
                     nb = store.update(nb_id, self.body(MAX_INFER_BODY))
                     nb, sync_res = self._sync_notebook_to_drive(backend, store, drive_mgr, pi, nb)
@@ -1477,6 +1511,47 @@ class Handler(BaseHTTPRequestHandler):
                 s.jobs.openai_chat_completions(body, source="api" if primary else "panel"),
             )
 
+        if path.startswith("/v1/") and method in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            raw_b = self._raw_body(MAX_INFER_BODY) if method in ("POST", "PUT", "PATCH", "DELETE") else b""
+            req_ct = (self.headers.get("Content-Type") or "").lower()
+            model_hint = None
+            fwd_raw = raw_b
+            parsed_json = None
+            if raw_b and "application/json" in req_ct:
+                try:
+                    obj = json.loads(raw_b.decode("utf-8"))
+                    if isinstance(obj, dict):
+                        parsed_json = obj
+                        model_hint = obj.get("model")
+                except Exception:
+                    parsed_json = None
+            svc_rt = s.jobs.resolve_openai_service_runtime(model_hint)
+            if svc_rt is not None:
+                if parsed_json is not None:
+                    svc_model = svc_rt.get("service_model")
+                    if svc_model and (
+                        not parsed_json.get("model")
+                        or str(parsed_json.get("model")).strip().lower()
+                        == str(svc_rt.get("loaded_model") or "").strip().lower()
+                    ):
+                        parsed_json["model"] = svc_model
+                        fwd_raw = json.dumps(parsed_json, ensure_ascii=False).encode("utf-8")
+                subpath = f"{path}?{parsed.query}" if parsed.query else path
+                req_h = {}
+                for hk in ("Content-Type", "Accept", "Accept-Language", "Range", "X-Request-Id"):
+                    hv = self.headers.get(hk)
+                    if hv:
+                        req_h[hk] = hv
+                return self._proxy_service_stream(
+                    s.jobs,
+                    notebook_id=svc_rt.get("notebook_id"),
+                    model=svc_rt.get("service_model") or model_hint,
+                    method=method,
+                    subpath=subpath,
+                    raw_body=fwd_raw,
+                    req_headers=req_h,
+                )
+
         raise Problem(404, "地址不存在。")
 
     def do_GET(self):
@@ -1506,6 +1581,7 @@ class Handler(BaseHTTPRequestHandler):
     do_PUT = do_GET
     do_DELETE = do_GET
     do_PATCH = do_GET
+    do_HEAD = do_GET
 
 
 def main():

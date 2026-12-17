@@ -1539,6 +1539,46 @@ class AppHttpIntegrationTests(unittest.TestCase):
             self.assertIn("text/event-stream", hdr_oai.get("Content-Type", ""))
             self.assertIn(b"data: [DONE]", raw_oai)
             self.assertEqual(seen_calls[1]["body"]["model"], "qwen4-35b-a3b-fp8")
+
+            # 2c. GET /api/notebooks/<id> and GET /api/runtime expose real local service_base_url & studio_origin
+            st_nb, _, raw_nb = self._req(f"/api/notebooks/{nb_id}", headers=auth)
+            self.assertEqual(st_nb, 200)
+            nb_meta = json.loads(raw_nb)
+            self.assertEqual(nb_meta["studio_origin"], self.base)
+            self.assertEqual(nb_meta["service_base_url"], f"{self.base}/api/notebooks/{nb_id}/service")
+            self.assertEqual(nb_meta["openai_base_url"], f"{self.base}/api/notebooks/{nb_id}/service/v1")
+
+            st_rt, _, raw_rt = self._req("/api/runtime", headers=auth)
+            self.assertEqual(st_rt, 200)
+            rt_meta = json.loads(raw_rt)
+            self.assertEqual(rt_meta["studio_origin"], self.base)
+            self.assertEqual(rt_meta["runtimes"][0]["service_base_url"], f"{self.base}/api/notebooks/{nb_id}/service")
+
+            # 2d. GET /v1/models includes served service_model AND arbitrary non-LLM VM paths (e.g. FastAPI / ComfyUI) work non-blocking
+            st_m, _, raw_m = self._req("/v1/models", headers=auth)
+            self.assertEqual(st_m, 200)
+            model_ids = [m["id"] for m in json.loads(raw_m)["data"]]
+            self.assertIn("qwen4-35b-a3b-fp8", model_ids)
+
+            def fake_arbitrary_service(conn, *, port, method, path, headers, body, on_head, on_chunk, cancel_event=None, timeout=300.0):
+                seen_calls.append({"port": port, "method": method, "path": path, "headers": headers, "raw_body": body})
+                on_head(200, {"Content-Type": "image/png", "Content-Disposition": 'inline; filename="out.png"'})
+                on_chunk(b"\x89PNG\r\n\x1a\nFAKEPNG")
+                return {"status": 200, "headers": {"Content-Type": "image/png"}, "ended": True}
+
+            self.fake_executor.stream_http_service = fake_arbitrary_service
+            st_arb, hdr_arb, raw_arb = self._req(
+                f"/api/notebooks/{nb_id}/service/view?filename=out.png&type=output",
+                method="GET",
+                headers=auth,
+            )
+            self.assertEqual(st_arb, 200)
+            self.assertEqual(hdr_arb.get("Content-Type"), "image/png")
+            self.assertIn("out.png", hdr_arb.get("Content-Disposition", ""))
+            self.assertEqual(raw_arb, b"\x89PNG\r\n\x1a\nFAKEPNG")
+            self.assertEqual(seen_calls[-1]["path"], "/view?filename=out.png&type=output")
+            # Zero Run History jobs created by non-blocking service proxy calls
+            self.assertEqual(self.server.jobs.list()["jobs"], [])
         finally:
             delattr(self.fake_executor, "stream_http_service")
             with self.server.jobs.changed:
