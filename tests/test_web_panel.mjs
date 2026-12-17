@@ -5514,6 +5514,139 @@ test("Slice 42: transient 503 network outage preserves linked Google state, retr
   h.app.destroy();
 });
 
+test("Slice 43: interacting state hides delete button and shows stop, queued jobs show predecessor hint, failed job bootstraps fresh run on interact", async () => {
+  const nb = {
+    id: "nb-h3",
+    title: "H3 Studio",
+    kind: "inference",
+    model: "org/h3",
+    runner: "custom",
+    recommended_gpu: "AUTO",
+    min_vram_gb: 80,
+    load_code: "pass",
+    run_code: "RESULT = {'ok': True}",
+    ui_schema: {
+      inputs: [],
+      hud: [],
+      output_type: "mixed",
+      preview_html: "<!doctype html><html><body><div id='app'>H3</div></body></html>",
+    },
+    chat_history: [],
+  };
+  const jobQueued = {
+    id: "11111111111111111111111111111111",
+    notebook_id: "nb-h3",
+    status: "queued",
+    queue_position: 1,
+    load_only: false,
+    interacting: false,
+    logs: [],
+  };
+  const jobRunning = {
+    id: "22222222222222222222222222222222",
+    notebook_id: "nb-h3",
+    status: "running",
+    load_only: true,
+    interacting: false,
+    logs: ["Allocating G4 GPU…"],
+  };
+  const jobInteracting = {
+    id: "33333333333333333333333333333333",
+    notebook_id: "nb-h3",
+    status: "succeeded",
+    load_only: false,
+    interacting: true,
+    logs: ["Step 1 done"],
+    result: { text: "ok", value: { ok: true }, artifacts: [] },
+  };
+  const jobFailed = {
+    id: "44444444444444444444444444444444",
+    notebook_id: "nb-h3",
+    status: "failed",
+    load_only: false,
+    interacting: false,
+    error: "GPU busy",
+    logs: ["503 busy"],
+  };
+
+  let bootstrapCalls = 0;
+  let failedInteractCalls = 0;
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "GET /api/jobs": {
+        status: 200,
+        data: { jobs: [jobQueued, jobRunning, jobInteracting, jobFailed], active_id: jobRunning.id, warm_runtimes: [] },
+      },
+      [`POST /api/jobs/${jobFailed.id}/interact`]: () => {
+        failedInteractCalls += 1;
+        return { status: 400, data: { error: "should not interact with failed job" } };
+      },
+      "POST /api/notebooks/nb-h3/run": () => {
+        bootstrapCalls += 1;
+        return {
+          status: 200,
+          data: {
+            id: "55555555555555555555555555555555",
+            notebook_id: "nb-h3",
+            status: "succeeded",
+            result: { text: "fresh", value: { fresh: true }, artifacts: [] },
+          },
+        };
+      },
+    }),
+  });
+  await h.app.boot();
+
+  // 1. Queued job (displayed first) shows queue position and predecessor hint with jump button
+  assert.ok(h.$("run-status").textContent.includes("Queued (#1)"), `Unexpected run-status: ${h.$("run-status").textContent}`);
+  const queueHint = h.$("job-logs-slot").querySelector(".job-queue-hint");
+  assert.ok(queueHint, "Queued job with 0 logs must show queue predecessor hint");
+  assert.ok(queueHint.textContent.includes("22222222"), `Hint must name running predecessor, got: ${queueHint.textContent}`);
+
+  // 2. Run History hides × delete button on interacting job & shows Interacting… label (only failed job is deletable)
+  const pills = h.$("nb-jobs-list").querySelectorAll(".job-pill");
+  assert.equal(pills.length, 4);
+  assert.ok(pills[2].textContent.includes("Interacting…"), `Expected Interacting… pill, got: ${pills[2].textContent}`);
+  const delBtns = h.$("nb-jobs-list").querySelectorAll(".job-pill-del");
+  assert.equal(delBtns.length, 1, "Only the non-interacting failed job should have a delete × button");
+
+  // 3. Selecting the interacting job keeps Stop button visible and shows Interacting… status
+  await pills[2].click();
+  assert.equal(h.$("btn-cancel").hidden, false, "Stop button must be visible while job.interacting is true");
+  assert.ok(h.$("run-status").textContent.includes("Interacting…"));
+
+  // 4. Selecting the failed job and calling preview interact() auto-bootstraps via /notebooks/nb-h3/run instead of /jobs/<failed>/interact
+  await pills[3].click();
+  const iframe = h.$("job-output-slot").querySelector("iframe.preview-frame");
+  assert.ok(iframe);
+  const frameId = iframe.src.split("#")[1];
+  const posted = [];
+  iframe.contentWindow = { postMessage(m) { posted.push(m); } };
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: { type: "colab-preview:ready", frameId },
+  });
+  await h.env.window.dispatchEvent({
+    type: "message",
+    source: iframe.contentWindow,
+    data: {
+      type: "colab-preview:api-interact",
+      frameId,
+      reqId: "boot-after-fail",
+      payload: { values: { prompt: "retry" } },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(failedInteractCalls, 0, "Must NEVER call /interact on a failed job");
+  assert.equal(bootstrapCalls, 1, "Must auto-bootstrap a fresh run via /api/notebooks/<id>/run");
+  const rep = posted.find((m) => m.type === "colab-preview:api-result" && m.reqId === "boot-after-fail");
+  assert.ok(rep && rep.ok && rep.data?.value?.fresh === true);
+
+  h.app.destroy();
+});
+
 
 
 

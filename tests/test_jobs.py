@@ -1816,6 +1816,56 @@ class JobLifecycleSliceTests(unittest.TestCase):
         j_new = self._wait(self.queue.submit(self._body(model="org/m1")))
         self.assertEqual(j_new["status"], "succeeded")
 
+    def test_interact_rejects_non_succeeded_or_busy_target_job(self):
+        failed_id = "c" * 32
+        cancelled_id = "d" * 32
+        ok_id = "e" * 32
+        with self.queue.changed:
+            self.queue.rows[failed_id] = {
+                "id": failed_id,
+                "notebook_id": "nb-h3",
+                "status": "failed",
+                "load_only": False,
+                "resource_state": "not_acquired",
+                "logs": [],
+            }
+            self.queue.rows[cancelled_id] = {
+                "id": cancelled_id,
+                "notebook_id": "nb-h3",
+                "status": "cancelled",
+                "load_only": False,
+                "resource_state": "not_acquired",
+                "logs": [],
+            }
+            self.queue.rows[ok_id] = {
+                "id": ok_id,
+                "notebook_id": "nb-h3",
+                "status": "succeeded",
+                "load_only": False,
+                "resource_state": "retained",
+                "logs": [],
+            }
+            self.queue._active_interact_by_job[ok_id] = "interact-1111222233334444"
+
+        for bad_id in (failed_id, cancelled_id):
+            with self.assertRaises(Problem) as ctx:
+                self.queue.interact(bad_id, self._body(notebook_id="nb-h3", model="org/m1"))
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "invalid_interact_target")
+
+        with self.assertRaises(Problem) as busy_ctx:
+            self.queue.interact(ok_id, self._body(notebook_id="nb-h3", model="org/m1"))
+        self.assertEqual(busy_ctx.exception.status, 409)
+        self.assertEqual(busy_ctx.exception.code, "interact_busy")
+
+        # Cancelling a queued interactive step clears interacting flag immediately
+        with self.queue.changed:
+            queued_step = {"id": "interact-1111222233334444", "status": "queued"}
+            self.queue.waiting.append((queued_step, {}, 0.0))
+        snap = self.queue.get(ok_id, cancel=True)
+        self.assertFalse(snap["interacting"])
+        self.assertEqual(queued_step["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

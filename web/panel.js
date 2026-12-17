@@ -1663,9 +1663,20 @@
           });
           return;
         }
-        if (targetJobObj && targetJobObj.load_only) {
+        if (targetJobObj && (targetJobObj.load_only || ["failed", "cancelled"].includes(targetJobObj.status))) {
           targetJobId = "";
           targetJobObj = null;
+        } else if (targetJobObj && isJobActive(targetJobObj)) {
+          sendPreviewApiResult(targetWin, frameId, reqId, {
+            ok: false,
+            status: 409,
+            code: "interact_busy",
+            error: L(
+              "An interactive step or run is already in progress on this job session; wait for it to finish or stop it first.",
+              "当前任务会话正在执行或排队中，请等待完成或先停止后再发起新的交互。"
+            ),
+          });
+          return;
         }
 
         const attachColdRuntimeControls = (bodyObj) => {
@@ -1720,8 +1731,12 @@
               [];
             const hydrated = await hydratePreviewPayload(finalJob, finalArts);
             if (finalJob.status === "succeeded") {
+              entry.jobId = finalJob.id;
               sendPreviewApiResult(targetWin, frameId, reqId, { ok: true, status: 200, data: hydrated });
             } else {
+              if (entry.jobId === firstJob.id) {
+                entry.jobId = "";
+              }
               sendPreviewApiResult(targetWin, frameId, reqId, {
                 ok: false,
                 status: 500,
@@ -1740,15 +1755,37 @@
             payload.artifact_refs = cleanRefs;
           }
           attachColdRuntimeControls(payload);
-          const res = await api(`jobs/${encodeURIComponent(targetJobId)}/interact`, "POST", payload);
+          const optimisticTarget = jobsList.find((j) => j.id === targetJobId) || null;
+          if (optimisticTarget) {
+            optimisticTarget.interacting = true;
+            if (activeNotebook?.id === nbId) renderJobArea();
+            renderNotebookList();
+          }
+          let res;
+          try {
+            res = await api(`jobs/${encodeURIComponent(targetJobId)}/interact`, "POST", payload);
+          } catch (interactErr) {
+            const curTarget = jobsList.find((j) => j.id === targetJobId) || null;
+            if (curTarget) {
+              curTarget.interacting = false;
+              if (activeNotebook?.id === nbId) renderJobArea();
+              renderNotebookList();
+            }
+            throw interactErr;
+          }
           const updatedJob = res?.job || null;
           if (updatedJob) {
             if (!updatedJob.notebook_id) updatedJob.notebook_id = nbId;
             upsertJob(updatedJob);
-            entry.jobId = updatedJob.id;
+            entry.jobId = updatedJob.status === "succeeded" ? updatedJob.id : "";
             if (activeNotebook?.id === nbId) {
               renderJobArea();
             }
+            renderNotebookList();
+          } else if (optimisticTarget) {
+            optimisticTarget.interacting = false;
+            if (activeNotebook?.id === nbId) renderJobArea();
+            renderNotebookList();
           }
           if (!mutateJob) {
             const step = res?.step_result || {};
@@ -3442,9 +3479,7 @@
 
       const rowModels = filtered.map((nb) => {
         const nbRt = getWarmRuntimeForNotebook(runtimeState, nb);
-        const nbActiveJob = jobsList.find(
-          (j) => j.notebook_id === nb.id && ["queued", "running", "cancelling"].includes(j.status)
-        );
+        const nbActiveJob = jobsList.find((j) => j.notebook_id === nb.id && isJobActive(j));
         const isPiActiveHere = Boolean(chatBusy && activePiActivityKey === nb.id);
         const isStarting = Boolean(!nbRt && (nbActiveJob || startingNotebookIds.has(nb.id)));
         const gpuShort = nbRt ? formatGpuShortLabel(nbRt.gpu, nbRt.spec) : "";
@@ -4140,6 +4175,10 @@
       return jobsList.filter((j) => j.notebook_id === activeNotebook.id);
     }
 
+    function isJobActive(job) {
+      return Boolean(job && (["queued", "running", "cancelling"].includes(job.status) || job.interacting));
+    }
+
     function getDisplayedJob() {
       const nbJobs = getJobsForActiveNotebook();
       if (selectedJobId) {
@@ -4443,7 +4482,7 @@
 
     function pushPreviewUpdate(frameId, entry, job, artifacts) {
       if (!entry || !previewFrames.has(frameId)) return;
-      entry.jobId = job && !job.load_only ? job.id || "" : "";
+      entry.jobId = job && !job.load_only && job.status === "succeeded" ? job.id || "" : "";
       const updateSeq = (entry.updateSeq || 0) + 1;
       entry.updateSeq = updateSeq;
       (async () => {
@@ -4518,7 +4557,7 @@
         defaultHeight,
         isStandalone: false,
         notebookId: boundNbId,
-        jobId: job && !job.load_only ? job.id || "" : "",
+        jobId: job && !job.load_only && job.status === "succeeded" ? job.id || "" : "",
         isCustomNotebookPreview: Boolean(isCustomNotebookPreview),
         updateSeq: 0,
       };
@@ -4727,9 +4766,9 @@
       const nb = activeNotebook;
       const job = getDisplayedJob();
       const nbActiveJobs = nb?.id
-        ? jobsList.filter((j) => j.notebook_id === nb.id && ["queued", "running", "cancelling"].includes(j.status))
-        : jobsList.filter((j) => ["queued", "running", "cancelling"].includes(j.status));
-      const jobActive = Boolean(job && ["queued", "running", "cancelling"].includes(job.status));
+        ? jobsList.filter((j) => j.notebook_id === nb.id && isJobActive(j))
+        : jobsList.filter((j) => isJobActive(j));
+      const jobActive = isJobActive(job);
       const nbJobActive = Boolean(jobActive || nbActiveJobs.length > 0);
       const matchedWarm = getWarmRuntimeForNotebook(runtimeState, nb);
       const matchesWarm = Boolean(matchedWarm);
@@ -4857,13 +4896,24 @@
       renderHud(activeNotebook, job);
       renderServiceStatus();
 
-      const isActive = Boolean(job && ["queued", "running", "cancelling"].includes(job.status));
+      const isActive = isJobActive(job);
       $("btn-cancel").hidden = !isActive;
       $("btn-cancel").disabled = job?.status === "cancelling";
 
       if (job) {
-        const statusText = getStatusLabel(job.status);
-        const dur = job.total_ms != null ? ` · ${formatDurationMs(job.total_ms)}` : "";
+        let statusText = job.interacting ? L("Interacting…", "交互中…") : getStatusLabel(job.status);
+        if (
+          !job.interacting &&
+          job.status === "queued" &&
+          Number.isFinite(Number(job.queue_position)) &&
+          Number(job.queue_position) > 0
+        ) {
+          statusText = L(
+            `Queued (#${job.queue_position})`,
+            `排队中（第 ${job.queue_position} 位）`
+          );
+        }
+        const dur = !job.interacting && job.total_ms != null ? ` · ${formatDurationMs(job.total_ms)}` : "";
         $("run-status").textContent = `${statusText}${dur}`;
       } else {
         $("run-status").textContent = "";
@@ -5116,7 +5166,8 @@
           logsSummaryEl &&
           logsPreEl &&
           logsDetailsEl.parentNode === logsSlot;
-        const shouldDefaultOpen = ["running", "cancelling", "failed"].includes(job.status);
+        const shouldDefaultOpen =
+          ["running", "cancelling", "failed"].includes(job.status) || Boolean(job.interacting);
 
         if (!sameJob) {
           renderedLogJobId = job.id;
@@ -5172,7 +5223,73 @@
         logsDetailsEl = null;
         logsSummaryEl = null;
         logsPreEl = null;
-        logsSlot.replaceChildren();
+        if (job && job.status === "queued") {
+          const blockingJob =
+            jobsList.find(
+              (j) =>
+                j.id !== job.id &&
+                j.notebook_id === job.notebook_id &&
+                (["running", "cancelling"].includes(j.status) || j.interacting)
+            ) ||
+            jobsList.find(
+              (j) => j.id !== job.id && (["running", "cancelling"].includes(j.status) || j.interacting)
+            ) ||
+            null;
+          const qPos =
+            Number.isFinite(Number(job.queue_position)) && Number(job.queue_position) > 0
+              ? Number(job.queue_position)
+              : null;
+          const posPrefix = qPos
+            ? L(`Queued (#${qPos} in line): `, `排队中（第 ${qPos} 位）：`)
+            : L("Queued: ", "排队中：");
+          let detailMsg;
+          if (blockingJob) {
+            const shortBlocker = String(blockingJob.id || "").slice(0, 8);
+            const sameNb = Boolean(blockingJob.notebook_id && blockingJob.notebook_id === job.notebook_id);
+            const blockerNb = blockingJob.notebook_id
+              ? notebooks.find((n) => n.id === blockingJob.notebook_id)
+              : null;
+            const blockerLabel = blockingJob.interacting
+              ? L("interactive step", "交互任务")
+              : blockingJob.load_only
+                ? L("Start Service", "启动服务")
+                : L("running job", "运行中任务");
+            if (sameNb) {
+              detailMsg = L(
+                `${posPrefix}waiting for ${shortBlocker} (${blockerLabel}) to finish. Live logs will appear once this job starts.`,
+                `${posPrefix}正在等待前置任务 ${shortBlocker}（${blockerLabel}）完成，轮到本任务后将自动显示实时日志。`
+              );
+            } else {
+              const nbLabel = blockerNb?.title || blockingJob.notebook_id || shortBlocker;
+              detailMsg = L(
+                `${posPrefix}waiting for ${nbLabel} (${shortBlocker}) to finish. Live logs will appear once this job starts.`,
+                `${posPrefix}正在等待其他任务（${nbLabel} · ${shortBlocker}）完成，轮到本任务后将自动显示实时日志。`
+              );
+            }
+          } else {
+            detailMsg = L(
+              `${posPrefix}waiting for an execution slot. Live logs will appear once this job starts.`,
+              `${posPrefix}正在等待调度执行，开始后将自动显示实时日志。`
+            );
+          }
+          const hintBox = makeEl("div", "", "banner banner-info job-queue-hint");
+          const row = makeEl("div", "", "banner-row");
+          row.append(makeEl("span", detailMsg));
+          if (blockingJob && blockingJob.notebook_id === job.notebook_id) {
+            const jumpBtn = makeEl("button", L("View running logs", "查看前置任务日志"), "quiet small");
+            jumpBtn.type = "button";
+            jumpBtn.addEventListener("click", () => {
+              selectedJobId = blockingJob.id;
+              renderJobArea();
+              if (isJobActive(blockingJob)) scheduleJobPoll(blockingJob.id);
+            });
+            row.append(jumpBtn);
+          }
+          hintBox.append(row);
+          logsSlot.replaceChildren(hintBox);
+        } else {
+          logsSlot.replaceChildren();
+        }
       }
 
       // Recent runs strip for active Notebook
@@ -5182,7 +5299,7 @@
       if (nbJobs.length > 0) {
         jobsSec.hidden = false;
         const isJobDeletable = (item) =>
-          !["queued", "running", "cancelling"].includes(item.status) &&
+          !isJobActive(item) &&
           item.resource_state !== "cleanup_pending";
         const hasDeletable = nbJobs.some(isJobDeletable);
         if (clearBtn) {
@@ -5194,15 +5311,21 @@
             const isActiveItem = Boolean(job && item.id === job.id);
             const canDeleteItem = isJobDeletable(item);
             const wrap = makeEl("span", "", isActiveItem ? "job-pill-wrap is-active" : "job-pill-wrap");
+            const itemStatusLabel = item.interacting
+              ? L("Interacting…", "交互中…")
+              : getStatusLabel(item.status);
             const btn = makeEl(
               "button",
-              `${item.id.slice(0, 8)} · ${getStatusLabel(item.status)}`,
+              `${item.id.slice(0, 8)} · ${itemStatusLabel}`,
               isActiveItem ? "job-pill is-active" : "job-pill"
             );
             btn.type = "button";
             btn.addEventListener("click", () => {
               selectedJobId = item.id;
               renderJobArea();
+              if (isJobActive(item)) {
+                scheduleJobPoll(item.id);
+              }
             });
             wrap.append(btn);
             if (canDeleteItem) {
@@ -5275,7 +5398,7 @@
             lastObservedJobPhase = phaseKey;
             refreshAccountQuiet();
           }
-          if (["queued", "running", "cancelling"].includes(fresh.status)) {
+          if (isJobActive(fresh)) {
             scheduleJobPoll(jobId, 0);
           } else {
             await refreshRuntime(false);
@@ -6252,9 +6375,7 @@
       renderActiveWorkbench({ preserveValues: !changed });
       syncChatComposerState();
       if (changed && found?.id) {
-        const activeJobForFound = jobsList.find(
-          (j) => j.notebook_id === found.id && ["queued", "running", "cancelling"].includes(j.status)
-        );
+        const activeJobForFound = jobsList.find((j) => j.notebook_id === found.id && isJobActive(j));
         if (activeJobForFound) {
           scheduleJobPoll(activeJobForFound.id);
         }
@@ -6361,7 +6482,7 @@
       if (Array.isArray(accountInfo?.active_assignments) && accountInfo.active_assignments.length > 0) {
         return true;
       }
-      return jobsList.some((j) => ["queued", "running", "cancelling"].includes(j.status));
+      return jobsList.some((j) => isJobActive(j));
     }
 
     function scheduleBgPoll() {

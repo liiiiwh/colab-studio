@@ -1031,12 +1031,41 @@ class Jobs:
     ) -> dict:
         if not re.fullmatch(r"[0-9a-f]{32}", str(target_job_id)):
             raise Problem(400, "无效的任务 ID。")
+        loc = self._job_locale()
         with self.changed:
             target_row = self.rows.get(target_job_id)
             if target_row is None:
-                raise Problem(404, "未找到任务。")
+                raise Problem(404, _loc(loc, "Job not found.", "未找到任务。"))
             if target_row.get("load_only"):
-                raise Problem(400, "服务启动记录不支持交互追加，请先执行一次测试创建任务会话。", code="invalid_interact_target")
+                raise Problem(
+                    400,
+                    _loc(
+                        loc,
+                        "Service startup records cannot accept interactive steps; run a test first to create a job session.",
+                        "服务启动记录不支持交互追加，请先执行一次测试创建任务会话。",
+                    ),
+                    code="invalid_interact_target",
+                )
+            if target_row.get("status") != "succeeded":
+                raise Problem(
+                    400,
+                    _loc(
+                        loc,
+                        "Only succeeded job sessions accept interactive steps; start a new run for failed or cancelled records.",
+                        "仅支持对已成功建立的任务会话执行交互追加，失败或已取消的记录请重新运行创建新会话。",
+                    ),
+                    code="invalid_interact_target",
+                )
+            if target_job_id in self._active_interact_by_job:
+                raise Problem(
+                    409,
+                    _loc(
+                        loc,
+                        "An interactive step is already running on this job session; wait for it to finish or stop it first.",
+                        "当前任务会话正在执行交互步骤，请等待完成或先停止。",
+                    ),
+                    code="interact_busy",
+                )
             target_nb_id = target_row.get("notebook_id")
 
         req_body = copy.deepcopy(body) if isinstance(body, dict) else {}
@@ -1096,8 +1125,29 @@ class Jobs:
         step_id = "interact-" + uuid4().hex[:16]
         done_ev = Event()
         with self.changed:
-            if self.rows.get(target_job_id) is None:
-                raise Problem(404, "未找到任务。")
+            cur_target = self.rows.get(target_job_id)
+            if cur_target is None:
+                raise Problem(404, _loc(loc, "Job not found.", "未找到任务。"))
+            if cur_target.get("load_only") or cur_target.get("status") != "succeeded":
+                raise Problem(
+                    400,
+                    _loc(
+                        loc,
+                        "Only succeeded job sessions accept interactive steps; start a new run for failed or cancelled records.",
+                        "仅支持对已成功建立的任务会话执行交互追加，失败或已取消的记录请重新运行创建新会话。",
+                    ),
+                    code="invalid_interact_target",
+                )
+            if target_job_id in self._active_interact_by_job:
+                raise Problem(
+                    409,
+                    _loc(
+                        loc,
+                        "An interactive step is already running on this job session; wait for it to finish or stop it first.",
+                        "当前任务会话正在执行交互步骤，请等待完成或先停止。",
+                    ),
+                    code="interact_busy",
+                )
             if len(self.waiting) >= 32:
                 raise Problem(429, "队列已满（最多等待 32 个任务）。")
             if any(r["resource_state"] == "cleanup_pending" for r in self.rows.values()) or self.orphaned_endpoints:
@@ -1211,6 +1261,8 @@ class Jobs:
                     if queued_step is not None:
                         self.waiting.remove(queued_step)
                         self.events.pop(active_step_id, None)
+                        if self._active_interact_by_job.get(job_id) == active_step_id:
+                            self._active_interact_by_job.pop(job_id, None)
                         queued_step[0]["status"] = "cancelled"
                         done = self.done_events.get(active_step_id)
                         if done:
