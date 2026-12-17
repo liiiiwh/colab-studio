@@ -1387,6 +1387,7 @@
     let logsSummaryEl = null;
     let logsPreEl = null;
     const startingNotebookIds = new Set();
+    const dirtyLoadParamNotebookIds = new Set();
     let driveAuthRefreshInFlight = false;
     let pageReturnInFlight = false;
     let lastPageReturnAt = 0;
@@ -3938,6 +3939,34 @@
       return rawValues;
     }
 
+    function collectLoadParamValues(notebook, rawValues = {}) {
+      const fields = getEffectiveInputFields(notebook);
+      const values = {};
+      for (const field of fields) {
+        if (field.target !== "load_parameters") continue;
+        const key = field.key;
+        const type = String(field.type || "text").toLowerCase();
+        if (FILE_FIELD_TYPES.has(type)) continue;
+        if (type === "checkbox" || type === "boolean") {
+          values[key] = Boolean(
+            Object.prototype.hasOwnProperty.call(rawValues, key) ? rawValues[key] : field.default
+          );
+          continue;
+        }
+        const rawVal = Object.prototype.hasOwnProperty.call(rawValues, key) ? rawValues[key] : field.default;
+        if (type === "number" || type === "slider" || type === "range" || type === "seed") {
+          const str = rawVal === undefined || rawVal === null ? "" : String(rawVal).trim();
+          if (!str) continue;
+          const num = Number(str);
+          if (Number.isFinite(num)) values[key] = num;
+          continue;
+        }
+        const str = rawVal === undefined || rawVal === null ? "" : String(rawVal);
+        if (str !== "") values[key] = str;
+      }
+      return values;
+    }
+
     function getAllAttachedFiles() {
       const all = [];
       for (const list of Object.values(filesByField)) {
@@ -4088,6 +4117,13 @@
 
       const fields = getEffectiveInputFields(nb);
       const nodes = [];
+      const onFieldChanged = (field) => {
+        updateApiDrawer();
+        if (field?.target === "load_parameters" && activeNotebook?.id) {
+          dirtyLoadParamNotebookIds.add(activeNotebook.id);
+          renderServiceStatus();
+        }
+      };
 
       for (const field of fields) {
         const key = field.key;
@@ -4104,10 +4140,10 @@
           cb.checked = Object.prototype.hasOwnProperty.call(prevValues, key)
             ? Boolean(prevValues[key])
             : Boolean(field.default);
-          cb.addEventListener("change", updateApiDrawer);
+          cb.addEventListener("change", () => onFieldChanged(field));
           lbl.append(cb, makeEl("span", labelText));
           wrap.append(lbl);
-          fieldControls.set(key, { type, el: cb });
+          fieldControls.set(key, { type, target: field.target || "parameters", el: cb });
           nodes.push(wrap);
           continue;
         }
@@ -4341,9 +4377,9 @@
           if (field.placeholder) ta.placeholder = field.placeholder;
           if (field.required) ta.required = true;
           ta.value = String(initialVal ?? "");
-          ta.addEventListener("input", updateApiDrawer);
+          ta.addEventListener("input", () => onFieldChanged(field));
           wrap.append(ta);
-          fieldControls.set(key, { type, el: ta });
+          fieldControls.set(key, { type, target: field.target || "parameters", el: ta });
         } else if (type === "select") {
           const sel = document.createElement("select");
           sel.id = inputId;
@@ -4358,9 +4394,9 @@
           if (initialVal !== "" && initialVal !== undefined) {
             sel.value = String(initialVal);
           }
-          sel.addEventListener("change", updateApiDrawer);
+          sel.addEventListener("change", () => onFieldChanged(field));
           wrap.append(sel);
-          fieldControls.set(key, { type, el: sel });
+          fieldControls.set(key, { type, target: field.target || "parameters", el: sel });
         } else if (type === "slider" || type === "range") {
           const row = makeEl("div", "", "slider-row");
           const inp = document.createElement("input");
@@ -4374,11 +4410,11 @@
           const readout = makeEl("span", startVal, "slider-val");
           inp.addEventListener("input", () => {
             readout.textContent = inp.value;
-            updateApiDrawer();
+            onFieldChanged(field);
           });
           row.append(inp, readout);
           wrap.append(row);
-          fieldControls.set(key, { type, el: inp });
+          fieldControls.set(key, { type, target: field.target || "parameters", el: inp });
         } else if (isSeedField(field)) {
           const row = makeEl("div", "", "seed-input-row");
           const inp = document.createElement("input");
@@ -4406,7 +4442,7 @@
           rollBtn.type = "button";
           rollBtn.addEventListener("click", () => {
             inp.value = String(rollRandomSeed(env.crypto));
-            updateApiDrawer();
+            onFieldChanged(field);
           });
 
           inp.addEventListener("input", () => {
@@ -4414,13 +4450,13 @@
             if (v !== "" && v !== "-1") {
               randCb.checked = false;
             }
-            updateApiDrawer();
+            onFieldChanged(field);
           });
-          randCb.addEventListener("change", updateApiDrawer);
+          randCb.addEventListener("change", () => onFieldChanged(field));
 
           row.append(inp, randLabel, rollBtn);
           wrap.append(row);
-          fieldControls.set(key, { type: "seed", el: inp, isSeed: true, randomCb: randCb });
+          fieldControls.set(key, { type: "seed", target: field.target || "parameters", el: inp, isSeed: true, randomCb: randCb });
         } else {
           const inp = document.createElement("input");
           inp.type = type === "number" ? "number" : "text";
@@ -4431,9 +4467,9 @@
           if (field.placeholder) inp.placeholder = field.placeholder;
           if (field.required) inp.required = true;
           inp.value = String(initialVal ?? "");
-          inp.addEventListener("input", updateApiDrawer);
+          inp.addEventListener("input", () => onFieldChanged(field));
           wrap.append(inp);
-          fieldControls.set(key, { type, el: inp });
+          fieldControls.set(key, { type, target: field.target || "parameters", el: inp });
         }
 
         nodes.push(wrap);
@@ -5074,10 +5110,26 @@
             : isSameSpec(selectedSpec, matchedWarm.spec)
         : false;
 
+      const activeHasGpu = Boolean(matchedWarm || nbActiveJobs.some((j) => Boolean(j.endpoint)));
+      const isWarmLoaded = Boolean(
+        matchedWarm && (matchedWarm.loaded_at || matchedWarm.model) && !matchedWarm.needs_kernel_restart
+      );
+      const isWarmProbing = Boolean(
+        matchedWarm && !nbJobActive && (matchedWarm.state === "busy" || matchedWarm.busy)
+      );
+
       if (nbStarting || (jobActive && job?.load_only)) {
         pill.textContent = L("Starting", "启动中");
         pill.className = "pill pill-warn";
         stopBtn.hidden = false;
+        stopBtn.disabled = false;
+        stopBtn.className = "quiet small";
+        stopBtn.textContent = activeHasGpu
+          ? L("Cancel (Keep GPU)", "停止加载（保留 GPU）")
+          : L("Cancel Start", "取消启动");
+        stopBtn.title = activeHasGpu
+          ? L("Cancel active loading task without releasing the GPU", "仅取消当前加载任务，不会释放已分配的 GPU")
+          : L("Cancel pending start request", "取消当前启动/排队任务");
         if (startBtn) {
           startBtn.disabled = true;
           startBtn.textContent = L("Starting…", "启动中…");
@@ -5088,17 +5140,37 @@
         }
       } else if (matchesWarm) {
         const gpuLabel = formatGpuLabel(matchedWarm.gpu, matchedWarm.spec);
-        const needsRecoveryReload = Boolean(matchedWarm.needs_kernel_restart);
-        pill.textContent = needsRecoveryReload
-          ? L(`GPU Preserved · ${gpuLabel}`, `已保留 GPU · ${gpuLabel}`)
-          : L(`Ready · ${gpuLabel}`, `服务就绪 · ${gpuLabel}`);
-        pill.className = needsRecoveryReload ? "pill pill-warn" : "pill pill-ok";
+        const needsRecoveryReload = Boolean(!isWarmLoaded);
+        if (isWarmProbing) {
+          pill.textContent = L(`Busy · ${gpuLabel}`, `探测中 · ${gpuLabel}`);
+          pill.className = "pill pill-warn";
+        } else {
+          pill.textContent = needsRecoveryReload
+            ? L(`GPU Preserved · ${gpuLabel}`, `已保留 GPU · ${gpuLabel}`)
+            : L(`Ready · ${gpuLabel}`, `服务就绪 · ${gpuLabel}`);
+          pill.className = needsRecoveryReload ? "pill pill-warn" : "pill pill-ok";
+        }
         stopBtn.hidden = false;
+        stopBtn.disabled = Boolean(isWarmProbing);
+        if (nbJobActive) {
+          stopBtn.className = "quiet small";
+          stopBtn.textContent = L("Stop Task (Keep GPU)", "停止任务（保留 GPU）");
+          stopBtn.title = L("Stop the running task without releasing the GPU", "仅停止当前运行任务，不会释放 GPU");
+        } else {
+          stopBtn.className = "danger-quiet small";
+          stopBtn.textContent = L("Release GPU", "释放 GPU");
+          stopBtn.title = L(
+            "Release this Notebook's Colab GPU runtime",
+            "释放当前 Notebook 的 Colab GPU 运行时（释放后需重新申请算力）"
+          );
+        }
         if (startBtn) {
           const nbUpdatedMs = nb?.updated_at ? Date.parse(nb.updated_at) : NaN;
           const rtLoadedMs = matchedWarm?.loaded_at ? Date.parse(matchedWarm.loaded_at) : NaN;
+          const loadParamsDirty = Boolean(nb?.id && dirtyLoadParamNotebookIds.has(nb.id));
           const needsHotReload =
             needsRecoveryReload ||
+            loadParamsDirty ||
             (Number.isFinite(nbUpdatedMs) &&
               Number.isFinite(rtLoadedMs) &&
               nbUpdatedMs > rtLoadedMs + 1500);
@@ -5134,6 +5206,19 @@
           pill.textContent = L(`Drive Auth Needed · ${gpuLabel}`, `待 Drive 授权 · ${gpuLabel}`);
           pill.className = "pill pill-warn";
           stopBtn.hidden = false;
+          stopBtn.disabled = false;
+          if (nbJobActive) {
+            stopBtn.className = "quiet small";
+            stopBtn.textContent = L("Cancel (Keep GPU)", "停止加载（保留 GPU）");
+            stopBtn.title = L("Cancel active task without releasing the GPU", "仅取消当前任务，不会释放 GPU");
+          } else {
+            stopBtn.className = "danger-quiet small";
+            stopBtn.textContent = L("Release GPU", "释放 GPU");
+            stopBtn.title = L(
+              "Release this Notebook's Colab GPU runtime",
+              "释放当前 Notebook 的 Colab GPU 运行时（释放后需重新申请算力）"
+            );
+          }
           if (startBtn) {
             startBtn.disabled = nbJobActive;
             startBtn.textContent = L("Retry Auth", "重新请求授权");
@@ -5146,6 +5231,10 @@
           pill.textContent = L("Stopped", "未启动");
           pill.className = "pill pill-muted";
           stopBtn.hidden = !nbJobActive;
+          stopBtn.disabled = false;
+          stopBtn.className = "quiet small";
+          stopBtn.textContent = L("Cancel Task", "停止任务");
+          stopBtn.title = L("Cancel active task", "停止当前任务");
           if (startBtn) {
             startBtn.disabled = nbJobActive || Boolean(selectedReuseEp && selectedReuseRt?.state !== "idle");
             startBtn.textContent = selectedReuseEp
@@ -7707,8 +7796,16 @@
       } else if (spec) {
         payload.spec = spec;
       }
+      const loadParamValues = collectLoadParamValues(activeNotebook, collectRawFieldValues());
+      if (Object.keys(loadParamValues).length > 0) {
+        payload.values = loadParamValues;
+      }
 
-      await startServiceRequest(activeNotebook.id, payload);
+      const startedJob = await startServiceRequest(activeNotebook.id, payload);
+      if (startedJob && activeNotebook?.id) {
+        dirtyLoadParamNotebookIds.delete(activeNotebook.id);
+        renderServiceStatus();
+      }
     });
 
     $("btn-stop-service").addEventListener("click", async () => {
@@ -7724,25 +7821,45 @@
             return j && ["queued", "running", "cancelling"].includes(j.status) ? j : null;
           })();
         if (activeJob) {
+          const matchedWarm = getWarmRuntimeForNotebook(runtimeState, activeNotebook);
+          const keepsGpu = Boolean(matchedWarm || activeJob.endpoint);
           const updated = await api(`jobs/${encodeURIComponent(activeJob.id)}/cancel`, "POST", {});
           upsertJob(updated);
           renderJobArea();
-          notice(L("Stop requested", "已请求停止任务"));
+          notice(
+            keepsGpu
+              ? L("Task stop requested (GPU preserved)", "已请求停止任务（GPU 将保留）")
+              : L("Stop requested", "已请求停止任务")
+          );
         } else {
           const matchedWarm = getWarmRuntimeForNotebook(runtimeState, activeNotebook);
+          const gpuLabel = matchedWarm ? formatGpuLabel(matchedWarm.gpu, matchedWarm.spec) : "GPU";
+          if (
+            typeof window.confirm === "function" &&
+            !window.confirm(
+              L(
+                `Release this Notebook's ${gpuLabel} runtime? You will need to allocate a new GPU next time.`,
+                `确认释放当前 Notebook 的 ${gpuLabel} 运行时？释放后下次使用需重新申请算力。`
+              )
+            )
+          ) {
+            return;
+          }
           const relBody = matchedWarm?.endpoint
             ? { endpoint: matchedWarm.endpoint, notebook_id: nbId }
             : nbId
               ? { notebook_id: nbId }
               : {};
           await api("runtime/release", "POST", relBody);
-          notice(L("Service stopped and GPU released", "已停止当前服务并释放 GPU"));
+          if (nbId) dirtyLoadParamNotebookIds.delete(nbId);
+          notice(L("GPU runtime released", "已释放当前 GPU 运行时"));
           await Promise.all([refreshRuntime(false), refreshJobs(), refreshAccountQuiet()]);
         }
       } catch (err) {
         notice(L(`Failed to stop service: ${formatError(err)}`, `停止服务失败：${formatError(err)}`), true);
       } finally {
         $("btn-stop-service").disabled = false;
+        renderServiceStatus();
       }
     });
 

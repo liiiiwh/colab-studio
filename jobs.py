@@ -1385,6 +1385,8 @@ class Jobs:
                     scope_idles.append((0, rt))
                 elif rt_nb is None and repo and rt.get("loaded_model") == repo:
                     scope_idles.append((1, rt))
+                elif rt_nb is None and not rt.get("loaded_model"):
+                    scope_idles.append((2, rt))
             else:
                 if rt_nb is None:
                     scope_idles.append((0, rt))
@@ -1403,7 +1405,7 @@ class Jobs:
                 return None, rt
         return None, None
 
-    def _acquire_runtime(self, row, session, *, cancel_event=None):
+    def _acquire_runtime(self, row, session, *, cancel_event=None, load_fp=None):
         candidates = []
         seen_cand = set()
         for item in (row.get("candidate_specs") or [row["spec"]]):
@@ -1425,7 +1427,10 @@ class Jobs:
             if warm is not None:
                 prev_nb_id = warm.get("notebook_id")
                 prev_model = warm.get("loaded_model")
-                is_takeover = bool(reuse_ep and prev_nb_id != row.get("notebook_id"))
+                auto_claim_unassigned = bool(
+                    not reuse_ep and prev_nb_id is None and row.get("notebook_id") and not prev_model
+                )
+                is_takeover = bool((reuse_ep or auto_claim_unassigned) and prev_nb_id != row.get("notebook_id"))
                 warm["state"] = "busy"
                 self._persist_runtime_state()
             elif switch_warm is not None:
@@ -1476,7 +1481,23 @@ class Jobs:
             if warm is not None:
                 next_kernel_id = warm.get("kernel_id")
                 needs_reset = bool(warm.get("needs_kernel_restart"))
-                if is_takeover or needs_reset:
+                already_loaded = bool(warm.get("loaded_at") or warm.get("loaded_fingerprint") or warm.get("loaded_model"))
+                fp_matches = bool(load_fp and warm.get("loaded_fingerprint") and warm.get("loaded_fingerprint") == load_fp)
+                legacy_matches = bool(
+                    not warm.get("loaded_fingerprint")
+                    and warm.get("loaded_runner") == row["runner"]
+                    and warm.get("loaded_model") == row["selection"]["repo"]
+                    and warm.get("loaded_revision") == row["selection"].get("revision")
+                    and (not row.get("notebook_id") or warm.get("notebook_id") == row.get("notebook_id"))
+                )
+                needs_reload_reset = bool(
+                    not is_takeover
+                    and not needs_reset
+                    and already_loaded
+                    and next_kernel_id
+                    and (bool(row.get("load_only")) or not (fp_matches or legacy_matches))
+                )
+                if is_takeover or needs_reset or needs_reload_reset:
                     gpu_label = warm.get("gpu") or (warm.get("spec") or {}).get("accelerator") or "GPU"
                     if is_takeover:
                         prev_label = prev_model or prev_nb_id or _loc(
@@ -1490,6 +1511,15 @@ class Jobs:
                                 self._job_locale(row),
                                 f"Reusing existing {gpu_label} runtime ({endpoint}, previously {prev_label}); restarting remote kernel to clear VRAM…",
                                 f"正在复用已有 {gpu_label} 运行时（{endpoint}，原：{prev_label}），先重启远程内核清理显存…",
+                            ),
+                        )
+                    elif needs_reload_reset:
+                        self.append_log(
+                            row,
+                            _loc(
+                                self._job_locale(row),
+                                f"Reloading {gpu_label} runtime ({endpoint}); restarting remote kernel to clear previous VRAM…",
+                                f"正在重新加载 {gpu_label} 运行时（{endpoint}），先重启远程内核清理旧显存…",
                             ),
                         )
                     else:
@@ -1896,7 +1926,8 @@ class Jobs:
             if event.is_set():
                 raise executor.Cancelled()
 
-            conn = self.phase(row, "allocate", lambda: self._acquire_runtime(row, session, cancel_event=event))
+            load_fp = self._load_fingerprint(row, body)
+            conn = self.phase(row, "allocate", lambda: self._acquire_runtime(row, session, cancel_event=event, load_fp=load_fp))
             endpoint = conn["endpoint"]
             reused_warm = bool(conn.get("reused"))
             kernel_id = conn.get("kernel_id")
@@ -1989,7 +2020,6 @@ class Jobs:
             infer_payload["_job_id"] = artifact_owner_id
             infer_payload["_save_outputs_to_drive"] = bool(row.get("save_outputs_to_drive", False))
 
-            load_fp = self._load_fingerprint(row, body)
             can_skip_load = False
             if not row.get("load_only") and reused_warm and kernel_id:
                 with self.changed:
@@ -2322,11 +2352,17 @@ class Jobs:
                 err_code = "internal_error"
         finally:
             keep_reused_warm = bool(reused_warm and err_code != "runtime_not_found")
+            keep_persistent_service_vm = bool(
+                row.get("load_only")
+                and row["keep_alive_seconds"] != 0
+                and err_code != "runtime_not_found"
+            )
             should_retain = (
                 endpoint is not None
                 and row["keep_alive_seconds"] != 0
                 and (
                     keep_reused_warm
+                    or keep_persistent_service_vm
                     or (
                         status != "cancelled"
                         and not event.is_set()
@@ -2343,6 +2379,13 @@ class Jobs:
                         w_rt["idle_deadline_epoch"] = (
                             None if row["keep_alive_seconds"] == -1 else time.time() + row["keep_alive_seconds"]
                         )
+                        if status == "cancelled" or event.is_set():
+                            w_rt["needs_kernel_restart"] = True
+                            w_rt["loaded_runner"] = None
+                            w_rt["loaded_model"] = None
+                            w_rt["loaded_revision"] = None
+                            w_rt["loaded_fingerprint"] = None
+                            w_rt["loaded_at"] = None
                         self._persist_runtime_state()
                     row["stages"]["release"] = {
                         "started_at": utc(),
@@ -3076,6 +3119,7 @@ class Jobs:
                 if w_cur is not None and w_cur.get("state") == "busy":
                     w_cur["state"] = "idle"
                     self._persist_runtime_state()
+                self.changed.notify_all()
 
     def release_active_runtime(self, endpoint=None, *, notebook_id=None, all_runtimes=False):
         targets = []
@@ -3473,6 +3517,9 @@ class Jobs:
                 if self._stop:
                     return
                 busy_lanes = set(self.active_ids.values())
+                for rt in self.warm_runtimes.values():
+                    if rt.get("state") in ("busy", "releasing") and rt.get("notebook_id"):
+                        busy_lanes.add(f"nb:{rt['notebook_id']}")
                 remaining_wait = deque()
                 while self.waiting:
                     item = self.waiting.popleft()

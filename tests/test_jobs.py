@@ -142,6 +142,7 @@ class FakeExecutor:
         self.block_load = threading.Event()
         self.block_load.set()
         self.entered_load = threading.Event()
+        self.fail_load = None
         self.fail_infer = None
         self.drive_auth_url = None
         self.return_artifacts = []
@@ -161,6 +162,8 @@ class FakeExecutor:
             while not self.block_load.wait(0.01):
                 if cancel_event.is_set():
                     raise self.Cancelled()
+            if self.fail_load:
+                raise self.fail_load
             if on_log:
                 on_log(f"Loaded {selection['repo']} on L4")
             return kernel_id or "kern-1", {"gpu": "NVIDIA L4", "task": selection["kind"], "runner": runner, "cache_source": "hub"}
@@ -1865,6 +1868,219 @@ class JobLifecycleSliceTests(unittest.TestCase):
         snap = self.queue.get(ok_id, cancel=True)
         self.assertFalse(snap["interacting"])
         self.assertEqual(queued_step["status"], "cancelled")
+
+    def test_probe_busy_lane_queues_notebook_job_and_reuses_gpu_without_duplicate_alloc(self):
+        spec_g4 = {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+        self.backend.specs = [spec_g4]
+        started = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-qwen4",
+                    model="Qwen/Qwen4-35B-A3B-FP8",
+                    spec=spec_g4,
+                    load_only=True,
+                    keep_alive_seconds=-1,
+                )
+            )
+        )
+        self.assertEqual(started["status"], "succeeded")
+        ep = started["endpoint"]
+        self.assertEqual(len(self.backend.assign_calls), 1)
+
+        # Hold probe_warm_runtime mid-flight so warm runtime stays state="busy"
+        probe_entered = threading.Event()
+        probe_release = threading.Event()
+
+        def blocking_probe(conn, code, *, kernel_id=None, timeout=30.0):
+            probe_entered.set()
+            probe_release.wait(5.0)
+            return kernel_id or "k-1", {"ok": True, "stdout": "ok", "stderr": "", "error": None}
+
+        self.executor.probe_kernel = blocking_probe
+        orig_assign = self.backend.assign_runtime
+
+        def forbid_second_g4(session, spec):
+            raise Problem(409, "G4 cap reached", code="too_many_assignments")
+
+        self.backend.assign_runtime = forbid_second_g4
+        probe_err = []
+
+        def _run_probe():
+            try:
+                self.queue.probe_warm_runtime("print('hi')", notebook_id="nb-qwen4")
+            except Exception as exc:
+                probe_err.append(exc)
+
+        t = threading.Thread(target=_run_probe, daemon=True)
+        t.start()
+        self.assertTrue(probe_entered.wait(2.0))
+
+        # Submit Reload while probe holds G4 busy -> must queue behind probe, NOT trigger HTTP 412!
+        reload_job = self.queue.submit(
+            self._body(
+                notebook_id="nb-qwen4",
+                model="Qwen/Qwen4-35B-A3B-FP8",
+                spec=spec_g4,
+                load_only=True,
+                keep_alive_seconds=-1,
+            )
+        )
+        time.sleep(0.1)
+        mid = self.queue.get(reload_job["id"])
+        self.assertEqual(mid["status"], "queued", "Job on busy Notebook runtime must queue instead of allocating a second GPU")
+
+        probe_release.set()
+        t.join(timeout=3.0)
+        self.assertEqual(probe_err, [])
+
+        try:
+            done = self._wait(reload_job["id"])
+        finally:
+            self.backend.assign_runtime = orig_assign
+        self.assertEqual(done["status"], "succeeded", done.get("error"))
+        self.assertEqual(done["endpoint"], ep)
+        self.assertTrue(done["stages"]["allocate"]["reused"])
+        self.assertEqual(len(self.backend.assign_calls), 1)
+
+    def test_auto_claims_unassigned_adopted_gpu_of_matching_spec_without_412(self):
+        spec_g4 = {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+        self.backend.specs = [spec_g4]
+        cloud = self.backend.assign_runtime(None, spec_g4)
+        ep_cloud = cloud["endpoint"]
+        self.queue.reconcile_live_assignments(
+            [{"endpoint": ep_cloud, "accelerator": "G4", "variant": "VARIANT_GPU", "shape": "SHAPE_STANDARD"}],
+            owner="user-1",
+            adopt_unmanaged=True,
+        )
+        restart_calls = []
+        self.executor.restart_kernel = lambda conn, kid=None: (restart_calls.append(kid), (True, "k-clean"))[1]
+        orig_assign = self.backend.assign_runtime
+        self.backend.assign_runtime = lambda session, spec: (_ for _ in ()).throw(
+            Problem(409, "G4 cap reached", code="too_many_assignments")
+        )
+        try:
+            res = self._wait(
+                self.queue.submit(
+                    self._body(
+                        notebook_id="nb-claim",
+                        model="Qwen/Qwen4-35B-A3B-FP8",
+                        spec=spec_g4,
+                        load_only=True,
+                        keep_alive_seconds=-1,
+                    )
+                )
+            )
+        finally:
+            self.backend.assign_runtime = orig_assign
+        self.assertEqual(res["status"], "succeeded", res.get("error"))
+        self.assertEqual(res["endpoint"], ep_cloud)
+        self.assertTrue(res["stages"]["allocate"]["reused"])
+        self.assertEqual(len(restart_calls), 1)
+        rts = self.queue.runtime_status()["runtimes"]
+        self.assertEqual(rts[0]["notebook_id"], "nb-claim")
+        self.assertFalse(rts[0]["adopted"])
+
+    def test_load_only_retains_persistent_gpu_on_load_failure_and_cancel_and_resets_kernel_on_reload(self):
+        spec_g4 = {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+        self.backend.specs = [spec_g4]
+        restart_calls = []
+        self.executor.restart_kernel = lambda conn, kid=None: (restart_calls.append(kid), (True, f"k-r{len(restart_calls)}"))[1]
+
+        # 1. Cold-start load_only fails during load -> brand-new persistent GPU MUST be retained (not destroyed!)
+        self.executor.fail_load = Problem(502, "vLLM startup failed", code="remote_execution_error")
+        failed = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-retain",
+                    model="Qwen/Qwen4-35B-A3B-FP8",
+                    spec=spec_g4,
+                    load_only=True,
+                    keep_alive_seconds=-1,
+                )
+            )
+        )
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["resource_state"], "retained")
+        self.assertEqual(len(self.backend.release_calls), 0)
+        rt1 = self.queue.runtime_status()["runtimes"][0]
+        self.assertEqual(rt1["endpoint"], failed["endpoint"])
+        self.assertIsNone(rt1["loaded_at"])
+        self.assertIsNone(rt1["model"])
+
+        # 2. Cancelling an in-progress load_only on the preserved GPU STILL retains the GPU and marks needs_kernel_restart
+        self.executor.fail_load = None
+        self.executor.block_load.clear()
+        self.executor.entered_load.clear()
+        hanging = self.queue.submit(
+            self._body(
+                notebook_id="nb-retain",
+                model="Qwen/Qwen4-35B-A3B-FP8",
+                spec=spec_g4,
+                load_only=True,
+                keep_alive_seconds=-1,
+            )
+        )
+        self.assertTrue(self.executor.entered_load.wait(2.0))
+        self.queue.get(hanging["id"], cancel=True)
+        cancelled = self._wait(hanging["id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled["resource_state"], "retained")
+        self.assertEqual(len(self.backend.release_calls), 0)
+        rt2 = self.queue.runtime_status()["runtimes"][0]
+        self.assertTrue(rt2["needs_kernel_restart"])
+        self.assertIsNone(rt2["loaded_at"])
+
+        # 3. Reload succeeds on same GPU after automatic kernel restart
+        self.executor.block_load.set()
+        reloaded = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-retain",
+                    model="Qwen/Qwen4-35B-A3B-FP8",
+                    spec=spec_g4,
+                    load_only=True,
+                    keep_alive_seconds=-1,
+                    load_parameters={"max_running_requests": "16"},
+                )
+            )
+        )
+        self.assertEqual(reloaded["status"], "succeeded", reloaded.get("error"))
+        self.assertEqual(len(self.backend.assign_calls), 1)
+        self.assertEqual(len(restart_calls), 1)
+
+        # 4. Run with DIFFERENT load_parameters restarts kernel to clear previous VRAM before reloading
+        changed_run = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-retain",
+                    model="Qwen/Qwen4-35B-A3B-FP8",
+                    spec=spec_g4,
+                    keep_alive_seconds=-1,
+                    load_parameters={"max_running_requests": "1"},
+                )
+            )
+        )
+        self.assertEqual(changed_run["status"], "succeeded", changed_run.get("error"))
+        self.assertEqual(len(restart_calls), 2, "Changing load_parameters must reset kernel to clear old VRAM before reload")
+        self.assertEqual(len(self.backend.assign_calls), 1)
+
+        # 5. Subsequent run with SAME load_parameters skips load AND does NOT restart kernel
+        self.executor.phases.clear()
+        fast_run = self._wait(
+            self.queue.submit(
+                self._body(
+                    notebook_id="nb-retain",
+                    model="Qwen/Qwen4-35B-A3B-FP8",
+                    spec=spec_g4,
+                    keep_alive_seconds=-1,
+                    load_parameters={"max_running_requests": "1"},
+                )
+            )
+        )
+        self.assertEqual(fast_run["status"], "succeeded")
+        self.assertTrue(fast_run["stages"]["load"]["reused"])
+        self.assertEqual(len(restart_calls), 2)
+        self.assertEqual([p[0] for p in self.executor.phases], ["infer", "return"])
 
 
 if __name__ == "__main__":

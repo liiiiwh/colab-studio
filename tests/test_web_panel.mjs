@@ -6081,6 +6081,148 @@ test("Slice 48: Top-bar live network bar shows Google/Colab region restriction, 
   h.app.destroy();
 });
 
+test("Slice 49: Failed load shows GPU Preserved + enabled Reload Service, Cancel keeps GPU, Release GPU requires confirm, and load_parameters edits enable Reload & forward values", async () => {
+  const g4Spec = { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" };
+  const nb = {
+    id: "nb-qwen4",
+    title: "Qwen4 vLLM",
+    kind: "custom",
+    runner: "custom",
+    model: "Qwen/Qwen4-35B-A3B-FP8",
+    recommended_gpu: "G4",
+    recommended_shape: "SHAPE_STANDARD",
+    updated_at: "2026-12-17T12:00:00.000Z",
+    ui_schema: {
+      inputs: [
+        {
+          name: "max_running_requests",
+          label: "Concurrency",
+          type: "select",
+          target: "load_parameters",
+          default: "auto",
+          options: [
+            { value: "auto", label: "Auto" },
+            { value: "1", label: "1" },
+            { value: "16", label: "16" },
+          ],
+        },
+        {
+          name: "prompt",
+          label: "Prompt",
+          type: "text",
+          target: "parameters",
+          default: "hi",
+        },
+      ],
+    },
+  };
+
+  let currentRuntime = {
+    endpoint: "gpu-g4-1",
+    spec: g4Spec,
+    gpu: "G4",
+    notebook_id: "nb-qwen4",
+    model: null,
+    loaded_at: null,
+    state: "idle",
+    always_on: true,
+    keep_alive_seconds: -1,
+    needs_kernel_restart: false,
+  };
+  let currentJobs = [];
+  let releaseCalls = 0;
+  let cancelCalls = 0;
+  const startBodies = [];
+
+  const h = createStudioHarness({
+    confirmAnswer: false,
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "GET /api/notebooks/nb-qwen4": { status: 200, data: { notebook: nb } },
+      "GET /api/runtime": () => ({ status: 200, data: { warm: currentRuntime, runtimes: currentRuntime ? [currentRuntime] : [] } }),
+      "GET /api/runtime?live=1": () => ({ status: 200, data: { warm: currentRuntime, runtimes: currentRuntime ? [currentRuntime] : [] } }),
+      "GET /api/jobs": () => ({ status: 200, data: { jobs: currentJobs, active_id: currentJobs[0]?.status === "running" ? currentJobs[0].id : null, warm_runtimes: currentRuntime ? [currentRuntime] : [] } }),
+      "POST /api/runtime/release": () => {
+        releaseCalls += 1;
+        currentRuntime = null;
+        return { status: 200, data: { released: true } };
+      },
+      "POST /api/jobs/11112222333344445555666677778888/cancel": () => {
+        cancelCalls += 1;
+        currentJobs = [{ ...currentJobs[0], status: "cancelled" }];
+        return { status: 200, data: currentJobs[0] };
+      },
+      "POST /api/notebooks/nb-qwen4/start": (req) => {
+        startBodies.push(req.body);
+        const j = {
+          id: "11112222333344445555666677778888",
+          notebook_id: "nb-qwen4",
+          endpoint: "gpu-g4-1",
+          status: "running",
+          phase: "load",
+          load_only: true,
+          logs: [],
+        };
+        currentJobs = [j];
+        return { status: 202, data: j };
+      },
+    }),
+  });
+  await h.app.boot();
+
+  // 1. Failed load leaves warm GPU with model=null & loaded_at=null: must NOT show green Ready or disabled Started!
+  assert.match(h.$("service-status").textContent, /GPU Preserved · G4/);
+  assert.equal(h.$("service-status").className, "pill pill-warn");
+  assert.equal(h.$("btn-start-service").disabled, false, "Reload Service must be enabled after failed load");
+  assert.equal(h.$("btn-start-service").textContent, "Reload Service");
+  assert.equal(h.$("btn-stop-service").textContent, "Release GPU");
+  assert.match(h.$("btn-stop-service").className, /danger-quiet/);
+
+  // 2. Clicking Release GPU with confirmAnswer=false cancels safely without releasing GPU!
+  await h.$("btn-stop-service").click();
+  assert.equal(releaseCalls, 0, "Declining Release GPU confirmation must preserve the GPU");
+
+  // 3. Clicking Reload Service sends load_parameters values, and while loading, Stop button clearly says Cancel (Keep GPU)
+  await h.$("btn-start-service").click();
+  assert.equal(startBodies.length, 1);
+  assert.deepEqual(startBodies[0].values, { max_running_requests: "auto" });
+  assert.equal(h.$("btn-stop-service").textContent, "Cancel (Keep GPU)");
+  assert.doesNotMatch(h.$("btn-stop-service").className, /danger-quiet/);
+
+  // Clicking Cancel (Keep GPU) cancels job without releasing GPU
+  await h.$("btn-stop-service").click();
+  assert.equal(cancelCalls, 1);
+  assert.equal(releaseCalls, 0);
+
+  // 4. Once loaded & Ready, changing a load_parameters select re-enables Reload Service and forwards the new value!
+  currentJobs = [];
+  currentRuntime = {
+    ...currentRuntime,
+    model: nb.model,
+    loaded_at: "2026-12-17T12:05:00.000Z",
+    state: "idle",
+  };
+  await h.$("runtime-live").click();
+  // Also refresh jobs so jobsList clears the cancelled active job
+  await h.$("detect").click();
+  assert.match(h.$("service-status").textContent, /Ready · G4/);
+  assert.equal(h.$("btn-start-service").disabled, true);
+  assert.equal(h.$("btn-start-service").textContent, "Started");
+
+  const mrrSel = h.$("dyn-max_running_requests");
+  assert.ok(mrrSel, "load_parameters select must be rendered");
+  mrrSel.value = "1";
+  await mrrSel.dispatchEvent({ type: "change" });
+  assert.equal(h.$("btn-start-service").disabled, false, "Editing a load_parameters control must enable Reload Service");
+  assert.equal(h.$("btn-start-service").textContent, "Reload Service");
+
+  await h.$("btn-start-service").click();
+  assert.equal(startBodies.length, 2);
+  assert.deepEqual(startBodies[1].values, { max_running_requests: "1" });
+
+  h.app.destroy();
+});
+
 
 
 
