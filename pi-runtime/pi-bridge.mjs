@@ -1085,13 +1085,21 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
           async () => {
             const rt = await callStudioApi(studioApi, "GET", "/api/runtime?live=0");
             const rts = (rt.ok && rt.data && Array.isArray(rt.data.runtimes) ? rt.data.runtimes : []) || [];
-            const hasWarm = rts.some((r) => r && r.notebook_id === params.notebook_id);
-            if (!hasWarm) {
+            const matchedWarm = rts.find((r) => r && r.notebook_id === params.notebook_id);
+            if (!matchedWarm) {
               return {
                 ok: false,
                 code: "no_warm_runtime",
                 error:
                   "No warm Colab GPU runtime exists for this Notebook. Pi Agent never allocates new GPUs automatically — complete zero-CU verification via verify_notebook and let the user start or reuse a GPU via Start Service.",
+              };
+            }
+            if (mode === "run" && (matchedWarm.needs_kernel_restart || (!matchedWarm.loaded_at && !matchedWarm.model))) {
+              return {
+                ok: false,
+                code: "service_not_ready",
+                error:
+                  "The warm GPU runtime for this Notebook has not finished Start Service yet. Do not call test_notebook(mode='run') before the service is loaded and ready.",
               };
             }
             const body = { async: true };

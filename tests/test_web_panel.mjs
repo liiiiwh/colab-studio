@@ -5719,6 +5719,94 @@ test("Slice 44: clicking Notebook header title enables inline rename with Enter/
   h.app.destroy();
 });
 
+test("Slice 45: Auto Fix skips Colab 503 assign_failed and allocate-phase failures while still diagnosing real load/infer errors", async () => {
+  const nb = {
+    id: "nb-af",
+    title: "AF Guard",
+    kind: "inference",
+    model: "org/m",
+    runner: "custom",
+    recommended_gpu: "G4",
+    load_code: "pass",
+    run_code: "RESULT = {}",
+    ui_schema: { inputs: [], hud: [], output_type: "text" },
+    chat_history: [],
+  };
+  const chatCalls = [];
+  let runSeq = 0;
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "POST /api/notebooks/nb-af/run": () => {
+        runSeq += 1;
+        if (runSeq === 1) {
+          return {
+            status: 200,
+            data: {
+              id: "11111111111111111111111111111111",
+              notebook_id: "nb-af",
+              status: "failed",
+              phase: "allocate",
+              error_code: "assign_failed",
+              error: "Colab GPU 算力池繁忙（HTTP 503）",
+            },
+          };
+        }
+        if (runSeq === 2) {
+          return {
+            status: 200,
+            data: {
+              id: "22222222222222222222222222222222",
+              notebook_id: "nb-af",
+              status: "failed",
+              phase: "allocate",
+              error_code: "some_future_alloc_error",
+              error: "Cloud capacity busy",
+            },
+          };
+        }
+        return {
+          status: 200,
+          data: {
+            id: "33333333333333333333333333333333",
+            notebook_id: "nb-af",
+            status: "failed",
+            phase: "infer",
+            error_code: "remote_execution_error",
+            error: "ValueError: bad pipeline kwarg",
+          },
+        };
+      },
+      "POST /api/notebooks/nb-af/chat": ({ body }) => {
+        chatCalls.push(body);
+        return { status: 200, data: { reply: "Fixed", updated: false, notebook: nb } };
+      },
+    }),
+  });
+  await h.app.boot();
+
+  // 1. assign_failed 503 during allocate must NOT auto-trigger Pi Agent
+  await h.$("run-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(runSeq, 1);
+  assert.equal(chatCalls.length, 0, "assign_failed 503 must NEVER trigger Pi Auto Fix");
+
+  // 2. Any failure during allocate phase must NOT auto-trigger Pi Agent
+  await h.$("run-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(runSeq, 2);
+  assert.equal(chatCalls.length, 0, "allocate-phase failure must NEVER trigger Pi Auto Fix");
+
+  // 3. Real infer-phase script error STILL auto-triggers Pi Agent
+  await h.$("run-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(runSeq, 3);
+  assert.equal(chatCalls.length, 1, "infer-phase script error must still trigger Pi Auto Fix");
+  assert.ok(String(chatCalls[0].message || "").includes("ValueError: bad pipeline kwarg"));
+
+  h.app.destroy();
+});
+
 
 
 

@@ -1137,13 +1137,28 @@
     "drive_auth_required",
     "insufficient_vram",
     "runtime_limit_reached",
+    "too_many_assignments",
+    "assign_failed",
     "no_warm_runtime",
     "cleanup_pending",
     "reuse_runtime_busy",
     "reuse_runtime_not_found",
     "reuse_runtime_reclaimed",
     "kernel_transport_error",
+    "network_error",
+    "drive_network_error",
+    "drive_propagation_failed",
+    "drive_scope_required",
+    "missing_colab_scope",
     "auth_required",
+    "auth_expired",
+    "not_authenticated",
+    "runtime_not_found",
+    "list_runtimes_failed",
+    "release_before_switch_failed",
+    "cold_start_requires_spec",
+    "runtime_busy",
+    "interact_busy",
     "cancelled",
   ]);
   const MEDIA_OUTPUT_TYPES = new Set(["image", "video", "audio", "3d"]);
@@ -1186,6 +1201,9 @@
     if (errCode && AUTO_DIAGNOSE_SKIP_ERROR_CODES.has(errCode)) return null;
 
     if (job.status === "failed") {
+      // Allocation-phase failures happen before any Notebook script executes (e.g. Colab 503 pool busy)
+      // and should never auto-trigger Pi Agent to rewrite the Notebook.
+      if (job.phase === "allocate") return null;
       const errMsg = String(job.error || L("Run failed", "执行失败")).trim().slice(0, 180);
       return { kind: "failed", reasons: [errMsg], summary: errMsg };
     }
