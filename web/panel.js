@@ -9093,8 +9093,21 @@
         syncChatComposerState();
         try {
           const nbId = getPiSessionTargetNotebookId(curKey);
-          await api("pi/abort", "POST", { notebook_id: nbId, locale: getLocale() });
-          notice(L("Stopping Pi Agent…", "正在停止 Pi Agent…"));
+          const res = await api("pi/abort", "POST", { notebook_id: nbId, locale: getLocale() });
+          if (res && res.aborted === false && res.running === false) {
+            piRunsByKey.delete(curKey);
+            if (curKey === "__auto_adapt__") {
+              pendingAdaptSession = null;
+              viewingAdaptSession = false;
+            }
+            if (!hasAnyPiRun()) stopPiActivityPoll();
+            renderNotebookList();
+            renderChatThread();
+            syncChatComposerState();
+            notice(L("Pi Agent already stopped", "Pi Agent 已停止"));
+          } else {
+            notice(L("Stopping Pi Agent…", "正在停止 Pi Agent…"));
+          }
         } catch (err) {
           curRun.aborting = false;
           syncChatComposerState();
