@@ -591,6 +591,8 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(attempts["n"], 3)
         self.assertEqual(done["keep_alive_seconds"], 600)
         self.assertTrue(any("queue retry" in line for line in done["logs"]))
+        self.assertTrue(any("Allocated" in line for line in done["logs"]))
+        self.assertNotIn("Queued", str((done.get("hud") or {}).get("stage") or ""))
         self.assertEqual(len(self.notifications), 1)
         self.assertIn("Service ready for testing", self.notifications[0][1])
 

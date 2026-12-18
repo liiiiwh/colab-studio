@@ -2112,6 +2112,16 @@ class Jobs:
                         f"检测到 Colab 网页端已分配可用 {gpu_label} 运行时（{endpoint}），已自动接管并先重置远程内核清理显存…",
                     ),
                 )
+                self.update_hud(
+                    row,
+                    {
+                        "stage": _loc(
+                            job_loc,
+                            f"Adopted {gpu_label} · Loading…",
+                            f"已接管 {gpu_label} · 加载中…",
+                        )
+                    },
+                )
                 executor = self._get_executor()
                 next_kernel_id = None
                 if callable(getattr(executor, "restart_kernel", None)):
@@ -2177,6 +2187,25 @@ class Jobs:
                 self._persist_runtime_state()
                 row.update(spec=dict(winning_spec), endpoint=endpoint, runtime=rt_name, resource_state="allocated")
                 self.save(row)
+            win_label = self._format_spec_short(winning_spec)
+            self.append_log(
+                row,
+                _loc(
+                    job_loc,
+                    f"Allocated {win_label} runtime ({endpoint}); starting kernel and loading model…",
+                    f"已分配 {win_label} 运行时（{endpoint}），开始启动内核并加载模型…",
+                ),
+            )
+            self.update_hud(
+                row,
+                {
+                    "stage": _loc(
+                        job_loc,
+                        f"Allocated {win_label} · Loading…",
+                        f"已分配 {win_label} · 加载中…",
+                    )
+                },
+            )
         finally:
             if alloc_slot_held:
                 with self.changed:
