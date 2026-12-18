@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.22"
+VERSION = "0.1.23"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -1614,13 +1614,13 @@ def main():
 
     server.key = key
     server.login = Login()
-    server.jobs = Jobs(DATA)
-    server.notebooks = notebooks.NotebookStore(DATA / "notebooks")
     server.pi_agent_dir = DATA / "pi-agent"
-    server.pi = pi_agent.PiAssistant(server.notebooks, server.pi_agent_dir, doc_fetcher=hub.fetch_repo_docs)
+    server.notebooks = notebooks.NotebookStore(DATA / "notebooks")
     server.drive_state = drive_state.DriveStateManager(DATA, server.pi_agent_dir, DATA / "notebooks")
     colab_backend.set_persisted_quota_project(server.drive_state.get_quota_project())
     colab_backend.set_quota_project_callback(lambda pid: server.drive_state.set_quota_project(pid, persist=True))
+    server.jobs = Jobs(DATA)
+    server.pi = pi_agent.PiAssistant(server.notebooks, server.pi_agent_dir, doc_fetcher=hub.fetch_repo_docs)
     server.jobs.locale_getter = lambda: server.drive_state.get_settings().get("ui_locale", "en")
     server.tokens = {}
     server.tokens_lock = Lock()

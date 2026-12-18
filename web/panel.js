@@ -1220,6 +1220,13 @@
     "runtime_limit_reached",
     "too_many_assignments",
     "assign_failed",
+    "no_runtimes",
+    "assign_timeout",
+    "account_denylisted",
+    "insufficient_quota",
+    "colab_api_not_enabled",
+    "colab_api_project_required",
+    "colab_unavailable",
     "no_warm_runtime",
     "cleanup_pending",
     "reuse_runtime_busy",
@@ -3733,6 +3740,8 @@
 
     function isAccountAuthFailure(info, errStatus = null) {
       const code = String(info?.code || "").trim().toLowerCase();
+      const blockerCode = String(info?.blocker?.code || "").trim().toLowerCase();
+      if (["colab_api_not_enabled", "colab_api_project_required"].includes(blockerCode)) return false;
       if (["not_authenticated", "auth_expired", "invalid_credentials"].includes(code)) return true;
       if (info?.errors && typeof info.errors === "object" && info.errors.permission) return true;
       const st = Number(errStatus || info?.blocker?.status || 0);
@@ -3816,13 +3825,44 @@
           );
         }
       } else {
+        const blockerCode = String(accountInfo?.blocker?.code || "").trim().toLowerCase();
+        const colabApiSetupMissing = ["colab_api_not_enabled", "colab_api_project_required"].includes(blockerCode);
         const authFailed = isAccountAuthFailure(accountInfo, errStatus);
-        const transientNet = !authFailed && (accountInfo.identity_verified || accountHadVerifiedIdentity);
+        const transientNet = !authFailed && !colabApiSetupMissing && (accountInfo.identity_verified || accountHadVerifiedIdentity);
         const displayEmail = accountInfo.email || accountLastEmail || "";
         const errText = accountInfo.error
           ? formatError({ message: accountInfo.error, detail: accountInfo.detail })
           : L("Disconnected", "未连接");
-        if (transientNet) {
+        if (colabApiSetupMissing) {
+          accountNetworkDegraded = false;
+          $("account-pill").textContent = displayEmail
+            ? L(`${displayEmail} · Enable Colab API`, `${displayEmail} · 需启用 Colab API`)
+            : L("Enable Colab API", "需启用 Colab API");
+          $("account-pill").className = "pill pill-warn";
+          renderAccountAndCuEta();
+          updateGoogleBanner(true);
+          const enableUrl = String(accountInfo?.blocker?.detail?.enable_url || "");
+          if (
+            enableUrl.startsWith("https://console.developers.google.com/") ||
+            enableUrl.startsWith("https://console.cloud.google.com/")
+          ) {
+            const bar = $("notice");
+            const link = document.createElement("a");
+            link.href = enableUrl;
+            link.target = "_blank";
+            link.rel = "noreferrer";
+            link.textContent = L("Open Google Cloud Console", "前往 Google Cloud 启用 Colab API");
+            link.className = "auth-link";
+            bar.replaceChildren(
+              makeEl("span", `${accountInfo.blocker.error || L("Please enable Colab API in your Google Cloud project", "请先在 Google Cloud 项目中启用免费的 Colab API")} `),
+              link
+            );
+            bar.classList.add("notice-error");
+            bar.hidden = false;
+          } else if (accountInfo.blocker?.error) {
+            notice(accountInfo.blocker.error, true);
+          }
+        } else if (transientNet) {
           accountNetworkDegraded = true;
           $("account-pill").textContent = displayEmail
             ? L(`${displayEmail} · Network Error`, `${displayEmail} · 网络异常`)
@@ -3839,7 +3879,7 @@
           renderAccountAndCuEta();
           updateGoogleBanner(false);
         }
-        if (accountInfo.error) notice(errText, true);
+        if (!colabApiSetupMissing && accountInfo.error) notice(errText, true);
       }
     }
 
@@ -5685,7 +5725,34 @@
               : null,
           })
         : null;
-      $("drive-auth-slot").replaceChildren(...(driveBanner ? [driveBanner] : []));
+      const hudStageStr = String(job?.hud?.stage || "");
+      const isCapacityQueuing = Boolean(
+        isActive &&
+        job?.phase === "allocate" &&
+        /(?:排队|Queued|轮询|Rotating|Round\s+\d)/i.test(hudStageStr)
+      );
+      let queueHintBanner = null;
+      if (!driveBanner && isCapacityQueuing) {
+        queueHintBanner = makeEl("div", "", "banner");
+        const colabLink = document.createElement("a");
+        colabLink.href = "https://colab.research.google.com/#create=true";
+        colabLink.target = "_blank";
+        colabLink.rel = "noreferrer";
+        colabLink.className = "auth-link";
+        colabLink.textContent = L("Open Colab Web UI", "打开 Colab 网页端申请");
+        queueHintBanner.append(
+          makeEl(
+            "span",
+            L(
+              "Waiting for Colab GPU capacity… You can also connect a matching GPU in Colab Web UI; this page will auto-adopt it within seconds. ",
+              "当前 GPU 正在排队等待空闲算力… 你也可以在 Colab 网页端申请同型号 GPU，连上后本页会在几秒内自动发现并接管。"
+            )
+          ),
+          colabLink
+        );
+      }
+      const slotNodes = driveBanner ? [driveBanner] : queueHintBanner ? [queueHintBanner] : [];
+      $("drive-auth-slot").replaceChildren(...slotNodes);
 
       // Error box + one-click Pi fix
       const errSlot = $("job-error-slot");

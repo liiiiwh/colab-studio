@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -32,7 +33,9 @@ TERMINAL = {"succeeded", "cancelled", "failed"}
 DEFAULT_KEEP_ALIVE_SECONDS = -1
 MAX_KEEP_ALIVE_SECONDS = 86400
 DEFAULT_MAX_CONCURRENT_RUNTIMES = 5
-_ASSIGN_RETRY_DELAYS = (10.0, 15.0, 20.0, 30.0)
+_ASSIGN_RETRY_DELAYS = (15.0, 30.0, 45.0, 60.0, 90.0)
+DEFAULT_MAX_ASSIGN_ROUNDS = 6
+_QUEUE_ADOPT_POLL_INTERVAL = 5.0
 
 
 def _escape_applescript(text: str) -> str:
@@ -376,6 +379,7 @@ class Jobs:
         heartbeat_interval=180.0,
         discover_interval=60.0,
         assign_retry_delays=_ASSIGN_RETRY_DELAYS,
+        max_assign_rounds=DEFAULT_MAX_ASSIGN_ROUNDS,
         desktop_notifier=None,
         kernel_pinger=None,
         kernel_toucher=None,
@@ -397,7 +401,8 @@ class Jobs:
         self._last_discover_monotonic = 0.0
         self._kernel_pinger = kernel_pinger
         self._kernel_toucher = kernel_toucher
-        self._assign_retry_delays = tuple(float(d) for d in assign_retry_delays) or (10.0,)
+        self._assign_retry_delays = tuple(float(d) for d in assign_retry_delays) or (15.0,)
+        self._max_assign_rounds = max(1, int(max_assign_rounds)) if max_assign_rounds is not None else DEFAULT_MAX_ASSIGN_ROUNDS
         self._desktop_notifier = _default_desktop_notify if desktop_notifier is None else desktop_notifier
         self._last_ui_poll_monotonic = 0.0
         self.max_concurrent_runtimes = max(1, int(max_concurrent_runtimes))
@@ -709,6 +714,7 @@ class Jobs:
             remaining = max(0, int(round(w["idle_deadline_epoch"] - time.time())))
         return {
             "endpoint": w["endpoint"],
+            "runtime_name": w.get("runtime_name"),
             "spec": copy.deepcopy(w["spec"]),
             "runner": w.get("loaded_runner"),
             "model": w.get("loaded_model"),
@@ -1368,15 +1374,165 @@ class Jobs:
         shape = (spec or {}).get("shape") or "SHAPE_STANDARD"
         return f"{acc} Highmem" if shape == "SHAPE_HIGHMEM" else str(acc)
 
-    def _call_assign_runtime(self, session, spec, notebook_hash):
+    def _call_assign_runtime(self, session, spec, notebook_hash, *, cancel_event=None):
         fn = self.backend.assign_runtime
         try:
             params = inspect.signature(fn).parameters
         except (TypeError, ValueError):
             params = {}
-        if "notebook_hash" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return fn(session, spec, notebook_hash=notebook_hash)
-        return fn(session, spec)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs = {}
+        if "cancel_event" in params or has_varkw:
+            kwargs["cancel_event"] = cancel_event
+        if "notebook_hash" in params:
+            kwargs["notebook_hash"] = notebook_hash
+        return fn(session, spec, **kwargs) if kwargs else fn(session, spec)
+
+    def _call_release_runtime(self, session, endpoint, *, runtime_name=None):
+        fn = self.backend.release_runtime
+        rn = runtime_name
+        if not rn:
+            with self.changed:
+                rn = (self.warm_runtimes.get(endpoint) or {}).get("runtime_name")
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if rn and ("runtime_name" in params or has_varkw):
+            return fn(session, endpoint, runtime_name=rn)
+        return fn(session, endpoint)
+
+    def _call_refresh_runtime_connection(self, session, endpoint, *, runtime_name=None):
+        fn = self.backend.refresh_runtime_connection
+        rn = runtime_name
+        if not rn:
+            with self.changed:
+                rn = (self.warm_runtimes.get(endpoint) or {}).get("runtime_name")
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if rn and ("runtime_name" in params or has_varkw):
+            return fn(session, endpoint, runtime_name=rn)
+        return fn(session, endpoint)
+
+    @staticmethod
+    def _jitter_delay(delay: float) -> float:
+        d = max(0.0, float(delay))
+        if d < 2.0:
+            return d
+        return round(d * random.uniform(0.85, 1.15), 1)
+
+    def _try_adopt_live_candidate_during_queue(self, row, session, candidates):
+        """Detect and auto-adopt a matching unassigned live Colab GPU (e.g. just opened in Colab Web UI)."""
+        list_fn = getattr(self.backend, "list_runtimes", None)
+        if not callable(list_fn):
+            return None
+        try:
+            live_items = list_fn(session)
+        except Exception:
+            return None
+        if not isinstance(live_items, list) or not live_items:
+            return None
+
+        owner = row.get("owner")
+        nb_id = row.get("notebook_id")
+        claimed = None
+        with self.changed:
+            active_eps = {
+                self.rows[jid].get("endpoint")
+                for jid in self.active_ids
+                if jid in self.rows and self.rows[jid].get("endpoint")
+            }
+            cleanup_eps = {
+                r.get("endpoint")
+                for r in self.rows.values()
+                if r.get("resource_state") == "cleanup_pending" and r.get("endpoint")
+            }
+            for item in live_items:
+                if not isinstance(item, dict):
+                    continue
+                ep = item.get("endpoint")
+                if not isinstance(ep, str) or not ep:
+                    continue
+                if ep in self.orphaned_endpoints or ep in cleanup_eps or ep in active_eps:
+                    continue
+                if not item.get("url") or not item.get("token"):
+                    continue
+
+                raw_spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+                variant = item.get("variant") or raw_spec.get("variant") or "VARIANT_GPU"
+                accelerator = str(item.get("accelerator") or raw_spec.get("accelerator") or "").strip().upper()
+                shape = item.get("shape") or raw_spec.get("shape") or "SHAPE_STANDARD"
+                item_spec = {"variant": variant, "accelerator": accelerator or "NONE", "shape": shape}
+
+                matched_cand = None
+                for cand in candidates:
+                    if cand == item_spec:
+                        matched_cand = dict(cand)
+                        break
+                if matched_cand is None and accelerator:
+                    for cand in candidates:
+                        if cand.get("variant") == variant and str(cand.get("accelerator") or "").upper() == accelerator:
+                            matched_cand = dict(item_spec)
+                            break
+                if matched_cand is None:
+                    continue
+
+                existing = self.warm_runtimes.get(ep)
+                if existing is not None:
+                    if (
+                        existing.get("state") != "idle"
+                        or existing.get("notebook_id") is not None
+                        or existing.get("loaded_model")
+                        or existing.get("owner") not in (None, owner)
+                    ):
+                        continue
+                    existing["url"] = item["url"]
+                    existing["token"] = item["token"]
+                    existing["expires_at"] = item.get("expires_at")
+                    if item.get("runtime_name"):
+                        existing["runtime_name"] = item["runtime_name"]
+                    existing["owner"] = owner
+                    existing["notebook_id"] = nb_id
+                    existing["state"] = "busy"
+                    existing["keep_alive_seconds"] = row["keep_alive_seconds"]
+                    existing["idle_deadline_epoch"] = None
+                    existing["needs_kernel_restart"] = True
+                    claimed = dict(existing)
+                else:
+                    rt_entry = {
+                        "endpoint": ep,
+                        "runtime_name": item.get("runtime_name") or f"runtimes/{ep}",
+                        "url": item["url"],
+                        "token": item["token"],
+                        "expires_at": item.get("expires_at"),
+                        "spec": dict(item_spec),
+                        "owner": owner,
+                        "notebook_id": nb_id,
+                        "kernel_id": None,
+                        "loaded_runner": None,
+                        "loaded_model": None,
+                        "loaded_revision": None,
+                        "loaded_fingerprint": None,
+                        "loaded_at": None,
+                        "gpu": accelerator or None,
+                        "drive_mounted": False,
+                        "drive_cache_dir": None,
+                        "state": "busy",
+                        "keep_alive_seconds": row["keep_alive_seconds"],
+                        "idle_deadline_epoch": None,
+                        "adopted": True,
+                        "recovered": False,
+                        "needs_kernel_restart": True,
+                    }
+                    self.warm_runtimes[ep] = rt_entry
+                    claimed = dict(rt_entry)
+                self._persist_runtime_state()
+                break
+        return claimed
 
     @staticmethod
     def _job_lane(row):
@@ -1498,10 +1654,12 @@ class Jobs:
             need_refresh = not warm.get("token") or self._is_token_expiring(warm.get("expires_at"))
             if need_refresh:
                 try:
-                    refreshed = self.backend.refresh_runtime_connection(session, endpoint)
+                    refreshed = self._call_refresh_runtime_connection(session, endpoint, runtime_name=warm.get("runtime_name"))
                     warm["url"] = refreshed["url"]
                     warm["token"] = refreshed["token"]
                     warm["expires_at"] = refreshed["expires_at"]
+                    if refreshed.get("runtime_name"):
+                        warm["runtime_name"] = refreshed["runtime_name"]
                 except Problem as exc:
                     if exc.status == 404 or exc.code == "runtime_not_found":
                         with self.changed:
@@ -1638,7 +1796,7 @@ class Jobs:
                 ),
             )
             try:
-                self.backend.release_runtime(session, old_ep)
+                self._call_release_runtime(session, old_ep, runtime_name=switch_warm.get("runtime_name"))
             except Exception as exc:
                 with self.changed:
                     self.orphaned_endpoints.add(old_ep)
@@ -1706,6 +1864,7 @@ class Jobs:
         cand_idx = 0
         round_num = 1
         winning_spec = dict(candidates[0])
+        adopted_during_queue = None
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1729,10 +1888,14 @@ class Jobs:
                         },
                     )
                 try:
-                    handle = self._call_assign_runtime(session, current_spec, nbh)
+                    handle = self._call_assign_runtime(session, current_spec, nbh, cancel_event=cancel_event)
                     winning_spec = dict(current_spec)
                     break
                 except Problem as exc:
+                    if exc.code == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+                        self.update(row, resource_state="not_acquired")
+                        raise self._get_executor().Cancelled()
+
                     if exc.code == "too_many_assignments":
                         candidates.pop(cand_idx)
                         multi_gpu = len(candidates) > 1
@@ -1742,7 +1905,9 @@ class Jobs:
                             if wrapped:
                                 cand_idx = 0
                                 round_num += 1
-                                delay = self._assign_retry_delays[min(max(0, round_num - 2), len(self._assign_retry_delays) - 1)]
+                                delay = self._jitter_delay(
+                                    self._assign_retry_delays[min(max(0, round_num - 2), len(self._assign_retry_delays) - 1)]
+                                )
                             else:
                                 delay = min(3.0, self._assign_retry_delays[0])
                             rem_names = " / ".join(self._format_spec_short(c) for c in candidates)
@@ -1751,8 +1916,8 @@ class Jobs:
                                 row,
                                 _loc(
                                     job_loc,
-                                    f"Colab {acc_label} concurrency quota reached (HTTP 412); skipping {acc_label} and continuing with {rem_names} in {delay:g}s…",
-                                    f"Colab {acc_label} 并发配额已达上限（HTTP 412），已跳过 {acc_label}，{delay:g} 秒后继续申请 {rem_names}…",
+                                    f"Colab {acc_label} concurrency quota reached; skipping {acc_label} and continuing with {rem_names} in {delay:g}s…",
+                                    f"Colab {acc_label} 并发配额已达上限，已跳过 {acc_label}，{delay:g} 秒后继续申请 {rem_names}…",
                                 ),
                             )
                             self.update_hud(
@@ -1760,7 +1925,7 @@ class Jobs:
                                 {
                                     "stage": _loc(
                                         job_loc,
-                                        f"Skipped {acc_label} (412) · next {next_label}",
+                                        f"Skipped {acc_label} (quota) · next {next_label}",
                                         f"跳过 {acc_label}（配额满）· 下一个 {next_label}",
                                     )
                                 },
@@ -1777,16 +1942,27 @@ class Jobs:
                             409,
                             _loc(
                                 job_loc,
-                                f"Colab concurrency limit reached for {acc_label} (HTTP 412). This account already hit its limit for this GPU type or total active runtimes — choose a different GPU, reuse an existing GPU, or release an idle runtime first.",
-                                f"Colab {acc_label} 并发运行时数量已达上限（HTTP 412）。当前账号对此型号 GPU 或总并发数已达配额上限，请改选其他型号 GPU、复用已有 GPU，或先释放空闲运行时。",
+                                f"Colab concurrency limit reached for {acc_label}. This account already hit its limit for this GPU type or total active runtimes — choose a different GPU, reuse an existing GPU, or release an idle runtime first.",
+                                f"Colab {acc_label} 并发运行时数量已达上限。当前账号对此型号 GPU 或总并发数已达配额上限，请改选其他型号 GPU、复用已有 GPU，或先释放空闲运行时。",
                             ),
                             code="too_many_assignments",
                             detail=exc.detail,
                         ) from exc
 
+                    non_retryable_codes = (
+                        "account_denylisted",
+                        "insufficient_quota",
+                        "colab_api_not_enabled",
+                        "colab_api_project_required",
+                        "auth_expired",
+                        "permission_denied",
+                    )
                     is_capacity_err = (
-                        exc.status in (429, 502, 503, 504)
-                        or (exc.code == "assign_failed" and exc.status >= 500)
+                        exc.code not in non_retryable_codes
+                        and (
+                            exc.code == "no_runtimes"
+                            or (exc.code in ("assign_failed", "colab_unavailable", "assign_timeout") and exc.status in (502, 503, 504))
+                        )
                     )
                     next_idx = cand_idx + 1
                     can_try_other_candidate = next_idx < len(candidates)
@@ -1794,6 +1970,14 @@ class Jobs:
                     if not retryable:
                         self.update(row, resource_state="not_acquired")
                         raise
+
+                    # Before waiting/failing, see if the user already grabbed a matching GPU on Colab Web UI
+                    adopted_now = self._try_adopt_live_candidate_during_queue(row, session, candidates)
+                    if adopted_now is not None:
+                        adopted_during_queue = adopted_now
+                        winning_spec = dict(adopted_now["spec"])
+                        break
+
                     attempt += 1
                     if next_idx < len(candidates):
                         cand_idx = next_idx
@@ -1818,18 +2002,31 @@ class Jobs:
                             },
                         )
                     else:
-                        cand_idx = 0
                         completed_round = round_num
+                        if completed_round >= self._max_assign_rounds:
+                            self.update(row, resource_state="not_acquired")
+                            raise Problem(
+                                503,
+                                _loc(
+                                    job_loc,
+                                    f"Colab {acc_label} has no free capacity after {completed_round} rounds ({exc.code or exc.status}). Stopped automatic retries to avoid triggering Google anti-abuse limits. Retry later, pick another GPU, or open Colab Web UI to allocate a GPU and let Colab Studio adopt it.",
+                                    f"已尝试 {completed_round} 轮仍无空闲 {acc_label} 算力（{exc.code or f'HTTP {exc.status}'}）。为避免高频重试触发 Google 账号风控，已自动暂停排队。你可稍后重试、切换其他型号 GPU，或在 Colab 网页端申请 GPU 后由本面板直接接管。",
+                                ),
+                                code=exc.code or "no_runtimes",
+                                detail=exc.detail,
+                            ) from exc
+                        cand_idx = 0
                         round_num += 1
                         next_label = self._format_spec_short(candidates[cand_idx])
-                        delay = self._assign_retry_delays[min(completed_round - 1, len(self._assign_retry_delays) - 1)]
+                        raw_delay = self._assign_retry_delays[min(completed_round - 1, len(self._assign_retry_delays) - 1)]
+                        delay = self._jitter_delay(raw_delay)
                         if multi_gpu:
                             self.append_log(
                                 row,
                                 _loc(
                                     job_loc,
-                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); round {completed_round} full, retrying {next_label} in {delay:g}s…",
-                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {completed_round} 轮均繁忙，{delay:g} 秒后继续轮询 {next_label}…",
+                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); round {completed_round}/{self._max_assign_rounds} full, retrying {next_label} in {delay:g}s…",
+                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {completed_round}/{self._max_assign_rounds} 轮均暂无空闲，{delay:g} 秒后继续轮询 {next_label}…",
                                 ),
                             )
                             self.update_hud(
@@ -1837,8 +2034,8 @@ class Jobs:
                                 {
                                     "stage": _loc(
                                         job_loc,
-                                        f"Round {completed_round} · next {next_label}",
-                                        f"第 {completed_round} 轮排队 · 下一个 {next_label}",
+                                        f"Round {completed_round}/{self._max_assign_rounds} · next {next_label}",
+                                        f"第 {completed_round}/{self._max_assign_rounds} 轮排队 · 下一个 {next_label}",
                                     )
                                 },
                             )
@@ -1847,8 +2044,8 @@ class Jobs:
                                 row,
                                 _loc(
                                     job_loc,
-                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); queue retry #{attempt} in {delay:g}s…",
-                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {attempt} 次排队等待，{delay:g} 秒后继续申请…",
+                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); queue retry #{attempt}/{self._max_assign_rounds} in {delay:g}s…",
+                                    f"Colab {acc_label} 算力池暂无空闲（HTTP {exc.status}），第 {attempt}/{self._max_assign_rounds} 次排队等待，{delay:g} 秒后继续申请…",
                                 ),
                             )
                             self.update_hud(
@@ -1856,33 +2053,107 @@ class Jobs:
                                 {
                                     "stage": _loc(
                                         job_loc,
-                                        f"Queued {acc_label} (#{attempt})",
-                                        f"排队申请 {acc_label} (#{attempt})",
+                                        f"Queued {acc_label} (#{attempt}/{self._max_assign_rounds})",
+                                        f"排队申请 {acc_label} (#{attempt}/{self._max_assign_rounds})",
                                     )
                                 },
                             )
-                        if attempt == 5 or (attempt > 5 and (attempt - 5) % 20 == 0):
+                        if attempt == 1:
                             self.append_log(
                                 row,
                                 _loc(
                                     job_loc,
-                                    "Tip: persistent HTTP 503 can be GPU pool congestion or a location-restricted proxy exit (e.g. HK/CN). Check the top-bar network status to verify your Google/Colab exit region.",
-                                    "提示：若持续出现 HTTP 503，除了算力池繁忙外，也可能是当前代理访问 Google/Colab 的出口地区受限（如香港/内地直连）；可查看顶部网络状态栏确认 Google/Colab 出口 IP 与地区。",
+                                    "Tip: if you connect a matching GPU in Colab Web UI (https://colab.research.google.com) while queued, Colab Studio will detect and auto-adopt it within seconds.",
+                                    "提示：排队期间若在 Colab 网页端（https://colab.research.google.com）连上同型号 GPU，Colab Studio 会在几秒内自动发现并接管，无需取消排队。",
+                                ),
+                            )
+                        elif attempt == 3:
+                            self.append_log(
+                                row,
+                                _loc(
+                                    job_loc,
+                                    "Tip: persistent capacity errors can also be caused by a location-restricted proxy exit (e.g. HK/CN). Check the top-bar network status to verify your Google/Colab exit region.",
+                                    "提示：若持续无空闲算力，也可检查顶部网络状态栏确认 Google/Colab 出口地区是否受限（如香港/内地直连）。",
                                 ),
                             )
                     wait_until = time.monotonic() + delay
+                    next_adopt_check = time.monotonic() + min(_QUEUE_ADOPT_POLL_INTERVAL, max(0.05, delay * 0.5))
                     while time.monotonic() < wait_until:
                         if cancel_event is not None and cancel_event.is_set():
                             self.update(row, resource_state="not_acquired")
                             raise self._get_executor().Cancelled()
+                        now_m = time.monotonic()
+                        if now_m >= next_adopt_check:
+                            adopted_now = self._try_adopt_live_candidate_during_queue(row, session, candidates)
+                            if adopted_now is not None:
+                                adopted_during_queue = adopted_now
+                                winning_spec = dict(adopted_now["spec"])
+                                break
+                            next_adopt_check = time.monotonic() + _QUEUE_ADOPT_POLL_INTERVAL
                         time.sleep(min(0.2, max(0.01, wait_until - time.monotonic())))
+                    if adopted_during_queue is not None:
+                        break
                 except Exception:
                     self.update(row, resource_state="not_acquired")
                     raise
+
+            if adopted_during_queue is not None:
+                endpoint = adopted_during_queue["endpoint"]
+                gpu_label = adopted_during_queue.get("gpu") or (adopted_during_queue.get("spec") or {}).get("accelerator") or "GPU"
+                if alloc_slot_held:
+                    with self.changed:
+                        self._allocating_count = max(0, self._allocating_count - 1)
+                        alloc_slot_held = False
+                self.append_log(
+                    row,
+                    _loc(
+                        job_loc,
+                        f"Detected live Colab Web UI {gpu_label} runtime ({endpoint}); auto-adopting and restarting remote kernel to clear VRAM…",
+                        f"检测到 Colab 网页端已分配可用 {gpu_label} 运行时（{endpoint}），已自动接管并先重置远程内核清理显存…",
+                    ),
+                )
+                executor = self._get_executor()
+                next_kernel_id = None
+                if callable(getattr(executor, "restart_kernel", None)):
+                    _, next_kernel_id = executor.restart_kernel(
+                        {"url": adopted_during_queue["url"], "token": adopted_during_queue["token"]},
+                        adopted_during_queue.get("kernel_id"),
+                    )
+                with self.changed:
+                    w_cur = self.warm_runtimes.get(endpoint)
+                    if w_cur is not None:
+                        w_cur["kernel_id"] = next_kernel_id
+                        w_cur["needs_kernel_restart"] = False
+                        w_cur["adopted"] = False
+                        self._persist_runtime_state()
+                    row.update(
+                        spec=dict(winning_spec),
+                        endpoint=endpoint,
+                        runtime=adopted_during_queue.get("runtime_name") or f"runtimes/{endpoint}",
+                        resource_state="allocated",
+                    )
+                    self.save(row)
+                close_relays = getattr(executor, "close_service_relays", None)
+                if callable(close_relays):
+                    close_relays(endpoint)
+                return {
+                    "endpoint": endpoint,
+                    "url": adopted_during_queue["url"],
+                    "token": adopted_during_queue["token"],
+                    "expires_at": adopted_during_queue["expires_at"],
+                    "kernel_id": next_kernel_id,
+                    "reused": True,
+                    "taken_over": True,
+                    "adopted_during_queue": True,
+                    "_stage_meta": {"reused": True, "taken_over": True, "adopted_during_queue": True},
+                }
+
             endpoint = handle["endpoint"]
+            rt_name = handle.get("runtime_name") or f"runtimes/{endpoint}"
             with self.changed:
                 self.warm_runtimes[endpoint] = {
                     "endpoint": endpoint,
+                    "runtime_name": rt_name,
                     "url": handle["url"],
                     "token": handle["token"],
                     "expires_at": handle["expires_at"],
@@ -1904,7 +2175,7 @@ class Jobs:
                     self._allocating_count = max(0, self._allocating_count - 1)
                     alloc_slot_held = False
                 self._persist_runtime_state()
-                row.update(spec=dict(winning_spec), endpoint=endpoint, runtime=f"runtimes/{endpoint}", resource_state="allocated")
+                row.update(spec=dict(winning_spec), endpoint=endpoint, runtime=rt_name, resource_state="allocated")
                 self.save(row)
         finally:
             if alloc_slot_held:
@@ -1934,7 +2205,8 @@ class Jobs:
 
     def _release_endpoint(self, row, session, endpoint):
         self.update(row, resource_state="cleanup_pending")
-        self.backend.release_runtime(session, endpoint)
+        rn = row.get("runtime") if isinstance(row.get("runtime"), str) and row.get("runtime", "").startswith("runtimes/") else None
+        self._call_release_runtime(session, endpoint, runtime_name=rn)
         with self.changed:
             if endpoint in self.warm_runtimes:
                 self.warm_runtimes.pop(endpoint, None)
@@ -2357,7 +2629,7 @@ class Jobs:
                         ),
                     )
                     try:
-                        refreshed = self.backend.refresh_runtime_connection(session, endpoint)
+                        refreshed = self._call_refresh_runtime_connection(session, endpoint)
                         conn["url"] = refreshed["url"]
                         conn["token"] = refreshed["token"]
                         conn["expires_at"] = refreshed["expires_at"]
@@ -2572,7 +2844,7 @@ class Jobs:
                     logger.warning("Recovery release failed for job %s (%s): %s", row["id"], row["endpoint"], last_err)
             for ep in orphans:
                 try:
-                    self.backend.release_runtime(session, ep)
+                    self._call_release_runtime(session, ep)
                     with self.changed:
                         self.orphaned_endpoints.discard(ep)
                         if ep in self.warm_runtimes:
@@ -2685,13 +2957,15 @@ class Jobs:
                                     self.warm_runtimes.pop(endpoint, None)
                                     self._persist_runtime_state()
                             continue
-                    refreshed = self.backend.refresh_runtime_connection(session, endpoint)
+                    refreshed = self._call_refresh_runtime_connection(session, endpoint)
                     with self.changed:
                         w_rt = self.warm_runtimes.get(endpoint)
                         if w_rt is not None:
                             w_rt["url"] = refreshed["url"]
                             w_rt["token"] = refreshed["token"]
                             w_rt["expires_at"] = refreshed["expires_at"]
+                            if refreshed.get("runtime_name"):
+                                w_rt["runtime_name"] = refreshed["runtime_name"]
                             self._persist_runtime_state()
                     touched = False
                     if kernel_id:
@@ -2761,7 +3035,7 @@ class Jobs:
             session = self.backend.credentials()
             for endpoint in expired_eps:
                 try:
-                    self.backend.release_runtime(session, endpoint)
+                    self._call_release_runtime(session, endpoint)
                     with self.changed:
                         self.warm_runtimes.pop(endpoint, None)
                         self._persist_runtime_state()
@@ -2901,6 +3175,9 @@ class Jobs:
                             existing["token"] = item["token"]
                         if item.get("expires_at"):
                             existing["expires_at"] = item["expires_at"]
+                        if item.get("runtime_name") and existing.get("runtime_name") != item["runtime_name"]:
+                            existing["runtime_name"] = item["runtime_name"]
+                            dirty = True
                         if notebook_id and not existing.get("notebook_id") and target_eps is not None:
                             existing["notebook_id"] = notebook_id
                             dirty = True
@@ -2913,6 +3190,7 @@ class Jobs:
 
                 self.warm_runtimes[ep] = {
                     "endpoint": ep,
+                    "runtime_name": item.get("runtime_name") or f"runtimes/{ep}",
                     "url": item.get("url"),
                     "token": item.get("token"),
                     "expires_at": item.get("expires_at"),
@@ -3169,7 +3447,7 @@ class Jobs:
             if need_refresh:
                 session = self.backend.credentials()
                 try:
-                    refreshed = self.backend.refresh_runtime_connection(session, target_ep)
+                    refreshed = self._call_refresh_runtime_connection(session, target_ep)
                 finally:
                     session.close()
                 conn["url"] = refreshed["url"]
@@ -3366,7 +3644,7 @@ class Jobs:
         if need_refresh:
             session = self.backend.credentials()
             try:
-                refreshed = self.backend.refresh_runtime_connection(session, target_ep)
+                refreshed = self._call_refresh_runtime_connection(session, target_ep)
             finally:
                 session.close()
             conn["url"] = refreshed["url"]
@@ -3451,7 +3729,7 @@ class Jobs:
         try:
             for target in targets:
                 try:
-                    self.backend.release_runtime(session, target)
+                    self._call_release_runtime(session, target)
                     released_eps.append(target)
                 except Exception:
                     with self.changed:
@@ -3491,7 +3769,8 @@ class Jobs:
         skipped = []
         try:
             live = self.backend.list_runtimes(session)
-            live_eps = [item["endpoint"] for item in live]
+            live_by_ep = {item["endpoint"]: item for item in live if isinstance(item, dict) and item.get("endpoint")}
+            live_eps = list(live_by_ep.keys())
             targets = list(endpoints) if endpoints is not None else live_eps
             with self.changed:
                 busy_eps = {
@@ -3506,7 +3785,8 @@ class Jobs:
                     skipped.append(ep)
                     continue
                 try:
-                    self.backend.release_runtime(session, ep)
+                    rn = (live_by_ep.get(ep) or {}).get("runtime_name")
+                    self._call_release_runtime(session, ep, runtime_name=rn)
                     released.append(ep)
                     with self.changed:
                         if ep in self.warm_runtimes:

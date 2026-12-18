@@ -6550,6 +6550,81 @@ test("Slice 52: Direct Service API drawer works for any arbitrary VM service (Fa
   h.app.destroy();
 });
 
+test("Slice 53: colab_api_not_enabled shows clickable Cloud Console notice without OAuth disconnect, and queuing shows Colab Web UI auto-adopt link", async () => {
+  const nbQueue = {
+    id: "nb-queue-hint",
+    title: "Queue Hint NB",
+    kind: "inference",
+    runner: "custom",
+    model_repo: "Qwen/Qwen4-35B-A3B-FP8",
+    default_spec: { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" },
+    ui_schema: { inputs: [], output_type: "text" },
+    chat_history: [],
+  };
+  const queuingJob = {
+    id: "job-queue-1",
+    notebook_id: "nb-queue-hint",
+    status: "running",
+    phase: "allocate",
+    load_only: true,
+    spec: { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" },
+    hud: { stage: "排队申请 G4 (#2/6)" },
+    logs: ["Colab G4 算力池暂无空闲（HTTP 503）"],
+    created_at: "2026-12-18T01:00:00Z",
+  };
+  const h1 = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/account/status": {
+        status: 200,
+        data: {
+          previous: { identity_verified: true, email: "me@example.com", connected: false },
+          attempt: null,
+        },
+      },
+      "GET /api/account": {
+        status: 200,
+        data: {
+          connected: false,
+          identity_verified: true,
+          email: "me@example.com",
+          specs: [],
+          active_assignments: [],
+          warnings: {},
+          errors: {},
+          blocker: {
+            status: 403,
+            code: "colab_api_not_enabled",
+            error: "请在 Google Cloud 项目 proj-1 中启用免费的 Colab API",
+            detail: {
+              project_id: "proj-1",
+              enable_url: "https://console.developers.google.com/apis/api/colaboratory.googleapis.com/overview?project=proj-1",
+            },
+          },
+        },
+      },
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbQueue] } },
+      "GET /api/jobs": { status: 200, data: { jobs: [queuingJob], warm_runtimes: [], active_id: "job-queue-1" } },
+      "GET /api/jobs/job-queue-1": { status: 200, data: queuingJob },
+    }),
+  });
+
+  await h1.app.boot();
+
+  // 1. colab_api_not_enabled keeps OAuth banner hidden and renders clickable Google Cloud Console enable link
+  assert.equal(h1.$("google-first-banner").hidden, true, "colab_api_not_enabled must not misreport OAuth as disconnected");
+  assert.match(h1.$("account-pill").textContent, /Colab API/);
+  const noticeLink = h1.$("notice").querySelector("a.auth-link");
+  assert.ok(noticeLink, "must render clickable Google Cloud Console link in #notice");
+  assert.match(noticeLink.href, /colaboratory\.googleapis\.com\/overview\?project=proj-1/);
+
+  // 2. Active capacity queuing job renders the Colab Web UI auto-adopt shortcut banner in #drive-auth-slot
+  const webUiLink = h1.$("drive-auth-slot").querySelector("a.auth-link");
+  assert.ok(webUiLink, "must render Open Colab Web UI shortcut while queuing");
+  assert.equal(webUiLink.href, "https://colab.research.google.com/#create=true");
+
+  h1.app.destroy();
+});
+
 
 
 

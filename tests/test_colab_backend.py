@@ -1,5 +1,8 @@
-"""Behavior tests for colab_backend.py using boundary-only fakes (no real Google network)."""
+"""Behavior tests for colab_backend.py (Colab Public API v1beta) using boundary-only fakes."""
+import base64
+import json
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -7,6 +10,50 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import colab_backend as backend
+
+
+def _make_jwt(aud: str) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"ES256"}').decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(json.dumps({"aud": aud, "exp": 2000000000}).encode()).decode().rstrip("=")
+    return f"{hdr}.{payload}.sig"
+
+
+def _resp(status_code=200, *, json_data=None, text=None, reason="OK"):
+    r = MagicMock()
+    r.status_code = status_code
+    r.ok = 200 <= status_code < 400
+    r.reason = reason
+    if json_data is not None:
+        r.json.return_value = json_data
+        r.text = json.dumps(json_data) if text is None else text
+    else:
+        r.text = "" if text is None else text
+        r.json.side_effect = ValueError("not json")
+    return r
+
+
+def _fake_runtime_resource(
+    runtime_id="r-001",
+    *,
+    endpoint=None,
+    jwt_aud="gpu-l4-s-001",
+    acc="L4",
+    variant="VARIANT_GPU",
+    shape="SHAPE_STANDARD",
+    expire_time="2026-12-18T12:00:00.123456789Z",
+):
+    conn = {
+        "url": f"https://8080-{endpoint or jwt_aud}.prod.r.colab.dev",
+        "token": _make_jwt(jwt_aud),
+        "expireTime": expire_time,
+    }
+    if endpoint is not None:
+        conn["endpoint"] = endpoint
+    return {
+        "name": f"runtimes/{runtime_id}",
+        "runtimeSpec": {"variant": variant, "accelerator": acc, "shape": shape},
+        "connectionInfo": conn,
+    }
 
 
 class RedactionAndLoginTests(unittest.TestCase):
@@ -153,206 +200,329 @@ class ConnectivityAndAccountTests(unittest.TestCase):
         self.assertEqual(egress["ipv4"]["country_code"], "SG")
         self.assertEqual(egress["ipv4"]["colo"], "SIN")
 
-    def test_account_succeeds_via_tunnel_api_without_calling_disabled_v1beta(self):
-        session = MagicMock()
-        session.credentials.granted_scopes = list(backend.auth.PUBLIC_SCOPES)
-        user_resp = MagicMock(ok=True, status_code=200)
-        user_resp.json.return_value = {"sub": "user-123", "email": "me@example.com"}
-        session.get.return_value = user_resp
+    def test_account_succeeds_via_public_api_with_live_specs_subscription_and_runtimes(self):
+        backend.clear_credential_cache()
+        backend.set_persisted_quota_project("proj-colab-1")
+        try:
+            session = MagicMock()
+            session.credentials.granted_scopes = list(backend.auth.PUBLIC_SCOPES)
+            session.credentials.refresh_token = "rt-acc-1"
+            session.credentials.quota_project_id = None
 
-        fake_client = MagicMock()
-        fake_usage = MagicMock()
-        fake_usage.model_dump.return_value = {
-            "paid_compute_units_balance": 120.5,
-            "consumption_rate_hourly": 0.0,
-            "assignments_count": 1,
-        }
-        fake_client.get_consumption_user_info.return_value = fake_usage
-        fake_assignment = MagicMock()
-        fake_assignment.endpoint = "m-s-abc"
-        fake_assignment.accelerator.value = "L4"
-        fake_assignment.variant.name = "GPU"
-        fake_assignment.machine_shape.name = "STANDARD"
-        fake_assignment.runtime_proxy_info.url = "https://proxy.example"
-        fake_assignment.runtime_proxy_info.token = "tok"
-        fake_assignment.runtime_proxy_info.expires_at.return_value = backend.datetime(2026, 12, 9, tzinfo=backend.timezone.utc)
-        fake_client.list_assignments.return_value = [fake_assignment]
+            def fake_get(url, **kw):
+                if "userinfo" in url:
+                    return _resp(200, json_data={"sub": "user-123", "email": "me@example.com"})
+                if "/tun/m/ccu-info" in url:
+                    return _resp(
+                        200,
+                        text=")]}'\n" + json.dumps({"currentBalance": 120.5, "consumptionRateHourly": 2.5, "assignmentsCount": 1}),
+                    )
+                raise AssertionError(f"Unexpected GET {url}")
 
-        info = backend.account(session, client_factory=lambda s: fake_client)
-        self.assertTrue(info["connected"])
-        self.assertEqual(info["email"], "me@example.com")
-        self.assertEqual(info["specs_source"], "catalog")
-        self.assertTrue(any(s["key"]["accelerator"] == "L4" and s["eligible"] for s in info["specs"]))
-        self.assertTrue(any(s["key"]["accelerator"] == "H100" and s["eligible"] for s in info["specs"]))
-        self.assertEqual(info["warnings"], {})
-        self.assertEqual(info["usage"]["paid_compute_units_balance"], 120.5)
-        self.assertEqual(len(info["active_assignments"]), 1)
-        self.assertEqual(info["active_assignments"][0]["endpoint"], "m-s-abc")
-        self.assertIsNone(info["blocker"])
-        session.request.assert_not_called()
+            def fake_request(method, url, **kw):
+                self.assertEqual(kw["headers"]["X-Goog-User-Project"], "proj-colab-1")
+                if url.endswith("/v1beta/runtimespecs"):
+                    return _resp(
+                        200,
+                        json_data={
+                            "runtimeSpecs": [
+                                {"eligible": True, "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}},
+                                {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}},
+                                {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}},
+                                {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "B200", "shape": "SHAPE_STANDARD"}},
+                                {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "GPU_NEXT", "shape": "SHAPE_STANDARD"}},
+                            ]
+                        },
+                    )
+                if url.endswith("/v1beta/subscription"):
+                    return _resp(200, json_data={"name": "subscription", "tier": "SUBSCRIPTION_TIER_PRO_PLUS"})
+                if url.endswith("/v1beta/runtimes"):
+                    return _resp(200, json_data={"runtimes": [_fake_runtime_resource("r-live-1", jwt_aud="gpu-l4-s-live1", acc="L4")]})
+                raise AssertionError(f"Unexpected {method} {url}")
 
-    def test_account_surfaces_blocker_and_usage_warning_when_tunnel_api_fails(self):
-        session = MagicMock()
-        session.credentials.granted_scopes = list(backend.auth.PUBLIC_SCOPES)
-        user_resp = MagicMock(ok=True, status_code=200)
-        user_resp.json.return_value = {"sub": "user-123", "email": "me@example.com"}
-        session.get.return_value = user_resp
+            session.get.side_effect = fake_get
+            session.request.side_effect = fake_request
 
-        fake_client = MagicMock()
-        err_resp = MagicMock(status_code=401, reason="Unauthorized", text="expired")
-        fake_client.get_consumption_user_info.side_effect = backend.ColabRequestError("401", None, err_resp, "expired")
-        fake_client.list_assignments.side_effect = backend.ColabRequestError("401", None, err_resp, "expired")
+            info = backend.account(session)
+            self.assertTrue(info["connected"])
+            self.assertEqual(info["email"], "me@example.com")
+            self.assertEqual(info["tier"], "SUBSCRIPTION_TIER_PRO_PLUS")
+            self.assertEqual(info["specs_source"], "colab_live")
+            accs = [s["key"]["accelerator"] for s in info["specs"]]
+            self.assertIn("L4", accs)
+            self.assertIn("G4", accs)
+            self.assertIn("B200", accs)
+            self.assertIn("GPU_NEXT", accs)
+            self.assertEqual(info["usage"]["paid_compute_units_balance"], 120.5)
+            self.assertEqual(len(info["active_assignments"]), 1)
+            self.assertEqual(info["active_assignments"][0]["endpoint"], "gpu-l4-s-live1")
+            self.assertEqual(info["active_assignments"][0]["runtime_name"], "runtimes/r-live-1")
+            self.assertIsNone(info["blocker"])
+            self.assertTrue(backend.is_valid_gpu_accelerator("GPU_NEXT"))
+        finally:
+            backend.clear_credential_cache()
 
-        info = backend.account(session, client_factory=lambda s: fake_client)
-        self.assertFalse(info["connected"])
-        self.assertIn("usage", info["warnings"])
-        self.assertIn("assignments", info["warnings"])
-        self.assertIsNotNone(info["blocker"])
-        self.assertEqual(info["blocker"]["status"], 401)
+    def test_account_surfaces_colab_api_not_enabled_blocker_with_enable_url(self):
+        backend.clear_credential_cache()
+        try:
+            session = MagicMock()
+            session.credentials.granted_scopes = list(backend.auth.PUBLIC_SCOPES)
+            session.credentials.refresh_token = "rt-acc-disabled"
+            session.credentials.quota_project_id = None
+
+            def fake_get(url, **kw):
+                if "userinfo" in url:
+                    return _resp(200, json_data={"sub": "user-123", "email": "me@example.com"})
+                if "cloudresourcemanager" in url:
+                    return _resp(200, json_data={"projects": [{"projectId": "proj-disabled-1", "lifecycleState": "ACTIVE"}]})
+                raise AssertionError(f"Unexpected GET {url}")
+
+            disabled_body = {
+                "error": {
+                    "code": 403,
+                    "message": "Colab API has not been used in project proj-disabled-1 before or it is disabled.",
+                    "status": "PERMISSION_DENIED",
+                    "details": [{"reason": "SERVICE_DISABLED", "metadata": {"service": "colaboratory.googleapis.com"}}],
+                }
+            }
+            session.get.side_effect = fake_get
+            session.request.return_value = _resp(403, json_data=disabled_body, reason="Forbidden")
+
+            info = backend.account(session)
+            self.assertFalse(info["connected"])
+            self.assertIsNotNone(info["blocker"])
+            self.assertEqual(info["blocker"]["status"], 403)
+            self.assertEqual(info["blocker"]["code"], "colab_api_not_enabled")
+            self.assertIn("proj-disabled-1", info["blocker"]["detail"]["enable_url"])
+        finally:
+            backend.clear_credential_cache()
+
+    def test_public_api_auto_enables_colaboratory_service_and_persists_quota_project(self):
+        backend.clear_credential_cache()
+        saved_qps = []
+        backend.set_quota_project_callback(lambda pid: saved_qps.append(pid))
+        try:
+            session = MagicMock()
+            session.credentials.refresh_token = "rt-auto-enable"
+            session.credentials.quota_project_id = None
+            session.get.return_value = _resp(
+                200,
+                json_data={"projects": [{"projectId": "proj-auto-1", "lifecycleState": "ACTIVE"}]},
+            )
+            state = {"enabled": False}
+
+            def fake_request(method, url, **kw):
+                if ":enable" in url:
+                    state["enabled"] = True
+                    return _resp(200, json_data={"name": "operations/en-1", "done": True})
+                if "/v1beta/subscription" in url:
+                    if not state["enabled"]:
+                        return _resp(
+                            403,
+                            json_data={"error": {"code": 403, "message": "Colab API has not been used in project proj-auto-1", "details": [{"reason": "SERVICE_DISABLED"}]}},
+                        )
+                    return _resp(200, json_data={"name": "subscription", "tier": "SUBSCRIPTION_TIER_PRO"})
+                raise AssertionError(f"Unexpected {method} {url}")
+
+            session.request.side_effect = fake_request
+            with patch.object(backend.time, "sleep", return_value=None):
+                pid = backend.ensure_colab_quota_project(session)
+            self.assertEqual(pid, "proj-auto-1")
+            self.assertEqual(saved_qps, ["proj-auto-1"])
+            self.assertEqual(backend.get_persisted_quota_project(), "proj-auto-1")
+        finally:
+            backend.set_quota_project_callback(None)
+            backend.clear_credential_cache()
 
 
 class RuntimeControlTests(unittest.TestCase):
-    def _fake_assignment(self, endpoint="m-s-001", acc="L4", shape="STANDARD"):
-        item = MagicMock()
-        item.endpoint = endpoint
-        item.accelerator.value = acc
-        item.variant.name = "GPU"
-        item.machine_shape.name = shape
-        item.runtime_proxy_info.url = f"https://{endpoint}.colab.example"
-        item.runtime_proxy_info.token = "proxy-tok-1"
-        item.runtime_proxy_info.expires_at.return_value = backend.datetime(2026, 12, 9, 12, 0, tzinfo=backend.timezone.utc)
-        return item
+    def setUp(self):
+        backend.clear_credential_cache()
+        backend.set_persisted_quota_project("proj-test-1")
 
-    def test_assign_runtime_maps_spec_and_returns_connection_handle(self):
-        fake_client = MagicMock()
-        fake_client.assign.return_value = self._fake_assignment("m-s-a100", "A100", "HIGH_RAM")
+    def tearDown(self):
+        backend.clear_credential_cache()
+
+    def _session(self):
+        sess = MagicMock()
+        sess.credentials.refresh_token = "rt-test-1"
+        sess.credentials.quota_project_id = None
+        return sess
+
+    def test_assign_runtime_uses_public_api_lro_wait_and_returns_connection_handle(self):
+        sess = self._session()
+        rt_res = _fake_runtime_resource("r-a100-hm", jwt_aud="gpu-a100-hm-1", acc="A100", shape="SHAPE_HIGHMEM")
+        sess.request.side_effect = [
+            _resp(200, json_data={"name": "operations/op-1", "metadata": {"runtime": "runtimes/r-a100-hm"}}),
+            _resp(200, json_data={"name": "operations/op-1", "done": True, "response": rt_res}),
+        ]
         spec = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"}
 
-        handle = backend.assign_runtime(MagicMock(), spec, client_factory=lambda s: fake_client)
-        self.assertEqual(handle["endpoint"], "m-s-a100")
-        self.assertEqual(handle["url"], "https://m-s-a100.colab.example")
-        self.assertEqual(handle["token"], "proxy-tok-1")
+        handle = backend.assign_runtime(sess, spec)
+        self.assertEqual(handle["endpoint"], "gpu-a100-hm-1")
+        self.assertEqual(handle["runtime_name"], "runtimes/r-a100-hm")
+        self.assertEqual(handle["url"], "https://8080-gpu-a100-hm-1.prod.r.colab.dev")
         self.assertEqual(handle["spec"], spec)
-        _, kwargs = fake_client.assign.call_args
-        self.assertEqual(kwargs["variant"], backend.Variant.GPU)
-        self.assertEqual(kwargs["accelerator"], backend.Accelerator.A100)
-        self.assertEqual(kwargs["shape"], backend.Shape.HIGH_RAM)
+        self.assertEqual(sess.request.call_count, 2)
+        post_call = sess.request.call_args_list[0]
+        self.assertEqual(post_call.args[0], "POST")
+        self.assertTrue(post_call.args[1].endswith("/v1beta/runtimes"))
+        self.assertEqual(post_call.kwargs["json"], {"runtimeSpec": spec})
+        self.assertEqual(post_call.kwargs["headers"]["X-Goog-User-Project"], "proj-test-1")
+        wait_call = sess.request.call_args_list[1]
+        self.assertEqual(wait_call.args[0], "GET")
+        self.assertTrue(wait_call.args[1].endswith("/v1/operations/op-1:wait"))
 
-    def test_assign_runtime_maps_too_many_assignments_to_409(self):
-        fake_client = MagicMock()
-        fake_client.assign.side_effect = backend.TooManyAssignmentsError("limit reached")
-        spec = {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}
-
-        with self.assertRaises(backend.Problem) as exc:
-            backend.assign_runtime(MagicMock(), spec, client_factory=lambda s: fake_client)
-        self.assertEqual(exc.exception.status, 409)
-        self.assertEqual(exc.exception.code, "too_many_assignments")
+    def test_assign_runtime_maps_public_api_lro_errors(self):
+        cases = [
+            ("TOO_MANY_ACTIVE_RUNTIMES", 9, 409, "too_many_assignments"),
+            ("DENYLISTED", 7, 403, "account_denylisted"),
+            ("QUOTA_EXCEEDED_USAGE_TIME", 8, 429, "insufficient_quota"),
+            ("NO_RUNTIMES", 9, 503, "no_runtimes"),
+        ]
+        for reason, rpc_code, exp_status, exp_code in cases:
+            with self.subTest(reason=reason):
+                sess = self._session()
+                sess.request.return_value = _resp(
+                    200,
+                    json_data={
+                        "name": "operations/op-err",
+                        "done": True,
+                        "error": {
+                            "code": rpc_code,
+                            "message": f"CreateAssignment failed: {reason}",
+                            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}],
+                        },
+                    },
+                )
+                with self.assertRaises(backend.Problem) as exc:
+                    backend.assign_runtime(sess, {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"})
+                self.assertEqual(exc.exception.status, exp_status)
+                self.assertEqual(exc.exception.code, exp_code)
 
     def test_assign_runtime_rejects_invalid_accelerator_with_400(self):
         with self.assertRaises(backend.Problem) as exc:
             backend.assign_runtime(
-                MagicMock(),
+                self._session(),
                 {"variant": "VARIANT_GPU", "accelerator": "RTX9999", "shape": "SHAPE_STANDARD"},
-                client_factory=lambda s: MagicMock(),
             )
         self.assertEqual(exc.exception.status, 400)
 
-    def test_assign_runtime_timeout_returns_504_with_clear_timeout_hint_and_generous_default_timeout(self):
-        self.assertGreaterEqual(int(backend.os.environ.get("COLAB_CLI_REQUEST_TIMEOUT", "0")), 180)
-        fake_client = MagicMock()
-        fake_client.assign.side_effect = backend.requests.ReadTimeout("Read timed out. (read timeout=180.0)")
+    def test_assign_runtime_timeout_returns_504_when_reconcile_finds_no_runtime(self):
+        sess = self._session()
+        sess.request.side_effect = [
+            _resp(200, json_data={"name": "operations/op-slow", "metadata": {"runtime": "runtimes/r-slow"}}),
+            backend.requests.ReadTimeout("Read timed out"),
+            _resp(404, json_data={"error": {"code": 404, "message": "not found"}}),
+            backend.requests.ReadTimeout("still timed out"),
+        ]
         spec = {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}
         with self.assertRaises(backend.Problem) as exc:
-            backend.assign_runtime(MagicMock(), spec, client_factory=lambda s: fake_client)
+            backend.assign_runtime(sess, spec)
         self.assertEqual(exc.exception.status, 504)
         self.assertIn("超时", str(exc.exception))
 
-    def test_release_runtime_unassigns_and_verifies_absence(self):
-        fake_client = MagicMock()
-        fake_client.list_assignments.return_value = []
+    def test_assign_runtime_reconciles_uncertain_wait_timeout_without_leaking_orphan(self):
+        sess = self._session()
+        rt_res = _fake_runtime_resource("r-reconciled", jwt_aud="gpu-l4-reconciled", acc="L4")
+        sess.request.side_effect = [
+            _resp(200, json_data={"name": "operations/op-rec", "metadata": {"runtime": "runtimes/r-reconciled"}}),
+            backend.requests.ReadTimeout("timed out during wait"),
+            _resp(200, json_data=rt_res),
+        ]
+        handle = backend.assign_runtime(sess, {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"})
+        self.assertEqual(handle["endpoint"], "gpu-l4-reconciled")
+        self.assertEqual(handle["runtime_name"], "runtimes/r-reconciled")
 
-        backend.release_runtime(MagicMock(), "m-s-001", client_factory=lambda s: fake_client)
-        fake_client.unassign.assert_called_once_with("m-s-001")
-        fake_client.list_assignments.assert_called_once()
-
-    def test_release_runtime_raises_503_if_runtime_still_listed(self):
-        fake_client = MagicMock()
-        fake_client.list_assignments.return_value = [self._fake_assignment("m-s-001")]
-
+    def test_assign_runtime_cancels_promptly_and_cleans_up_pending_runtime(self):
+        sess = self._session()
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        sess.request.side_effect = [
+            _resp(200, json_data={"name": "operations/op-cancel", "metadata": {"runtime": "runtimes/r-cancel"}}),
+            _resp(200, json_data={}),
+        ]
         with self.assertRaises(backend.Problem) as exc:
-            backend.release_runtime(MagicMock(), "m-s-001", client_factory=lambda s: fake_client)
+            backend.assign_runtime(
+                sess,
+                {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"},
+                cancel_event=cancel_ev,
+            )
+        self.assertEqual(exc.exception.code, "cancelled")
+        self.assertEqual(sess.request.call_args_list[1].args[0], "DELETE")
+        self.assertIn("runtimes/r-cancel", sess.request.call_args_list[1].args[1])
+
+    def test_release_runtime_deletes_by_runtime_name_and_verifies_absence(self):
+        sess = self._session()
+        sess.request.side_effect = [
+            _resp(200, json_data={}),  # DELETE /v1beta/runtimes/r-001
+            _resp(200, json_data={"runtimes": []}),  # GET /v1beta/runtimes verify
+        ]
+        backend.release_runtime(sess, "gpu-l4-s-001", runtime_name="runtimes/r-001")
+        self.assertEqual(sess.request.call_args_list[0].args[0], "DELETE")
+        self.assertTrue(sess.request.call_args_list[0].args[1].endswith("/v1beta/runtimes/r-001"))
+        self.assertEqual(sess.request.call_args_list[1].args[0], "GET")
+
+    def test_release_runtime_resolves_runtime_name_by_endpoint_and_raises_503_if_still_listed(self):
+        sess = self._session()
+        rt_res = _fake_runtime_resource("r-stuck", jwt_aud="gpu-l4-stuck", acc="L4")
+        sess.request.side_effect = [
+            _resp(200, json_data={"runtimes": [rt_res]}),  # lookup by endpoint
+            _resp(200, json_data={}),  # DELETE
+            _resp(200, json_data={"runtimes": [rt_res]}),  # still listed!
+        ]
+        with self.assertRaises(backend.Problem) as exc:
+            backend.release_runtime(sess, "gpu-l4-stuck")
         self.assertEqual(exc.exception.status, 503)
         self.assertEqual(exc.exception.code, "release_unverified")
 
-    def test_refresh_runtime_connection_returns_fresh_token_or_404_when_gone(self):
-        fake_client = MagicMock()
-        fake_client.list_assignments.return_value = [self._fake_assignment("m-s-live")]
-
-        conn = backend.refresh_runtime_connection(MagicMock(), "m-s-live", client_factory=lambda s: fake_client)
-        self.assertEqual(conn["url"], "https://m-s-live.colab.example")
-        self.assertEqual(conn["token"], "proxy-tok-1")
+    def test_refresh_runtime_connection_uses_get_runtime_and_raises_404_when_gone(self):
+        sess = self._session()
+        rt_res = _fake_runtime_resource("r-live", jwt_aud="gpu-g4-live", acc="G4")
+        sess.request.side_effect = [
+            _resp(200, json_data=rt_res),
+            _resp(404, json_data={"error": {"code": 404, "message": "not found"}}),
+        ]
+        conn = backend.refresh_runtime_connection(sess, "gpu-g4-live", runtime_name="runtimes/r-live")
+        self.assertEqual(conn["endpoint"], "gpu-g4-live")
+        self.assertEqual(conn["runtime_name"], "runtimes/r-live")
+        self.assertEqual(conn["url"], "https://8080-gpu-g4-live.prod.r.colab.dev")
 
         with self.assertRaises(backend.Problem) as exc:
-            backend.refresh_runtime_connection(MagicMock(), "m-s-gone", client_factory=lambda s: fake_client)
+            backend.refresh_runtime_connection(sess, "gpu-g4-live", runtime_name="runtimes/r-live")
         self.assertEqual(exc.exception.status, 404)
         self.assertEqual(exc.exception.code, "runtime_not_found")
 
     def test_single_shape_gpus_omit_invalid_highmem_shape_and_map_to_standard(self):
         catalog = backend.standard_gpu_catalog()
-        for acc_name, acc_enum in (
-            ("L4", backend.Accelerator.L4),
-            ("H100", backend.Accelerator.H100),
-            ("G4", backend.Accelerator.G4),
-        ):
+        for acc_name in ("L4", "H100", "G4"):
             shapes = [s["key"]["shape"] for s in catalog if s["key"]["accelerator"] == acc_name]
             self.assertEqual(shapes, ["SHAPE_STANDARD"], f"{acc_name} must only expose SHAPE_STANDARD")
-            _variant, acc, shape = backend._parse_spec_to_tunnel(
+            norm = backend._normalize_public_spec(
                 {"variant": "VARIANT_GPU", "accelerator": acc_name, "shape": "SHAPE_HIGHMEM"}
             )
-            self.assertEqual(acc, acc_enum)
-            self.assertEqual(shape, backend.Shape.STANDARD)
+            self.assertEqual(norm, {"variant": "VARIANT_GPU", "accelerator": acc_name, "shape": "SHAPE_STANDARD"})
         for acc_name in ("T4", "A100"):
             shapes = [s["key"]["shape"] for s in catalog if s["key"]["accelerator"] == acc_name]
             self.assertEqual(shapes, ["SHAPE_STANDARD", "SHAPE_HIGHMEM"])
-
-    def test_assign_runtime_forwards_explicit_notebook_hash_for_retry_reconciliation(self):
-        from uuid import UUID
-
-        fixed = UUID("11111111-2222-4333-8444-555555555555")
-        fake_client = MagicMock()
-        proxy = MagicMock(url="https://rt.example", token="tok")
-        proxy.expires_at.return_value = MagicMock(isoformat=lambda: "2026-12-09T12:00:00+00:00")
-        fake_client.assign.return_value = MagicMock(endpoint="m-s-fixed", runtime_proxy_info=proxy)
-
-        res = backend.assign_runtime(
-            MagicMock(),
-            {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"},
-            client_factory=lambda s: fake_client,
-            notebook_hash=fixed,
-        )
-        self.assertEqual(res["endpoint"], "m-s-fixed")
-        self.assertEqual(fake_client.assign.call_args.args[0], fixed)
-
-    def test_assign_503_html_response_returns_clean_capacity_message_without_raw_html(self):
-        fake_client = MagicMock()
-        resp = MagicMock(
-            status_code=503,
-            reason="Service Unavailable",
-            text="<!DOCTYPE html><html><style>*{margin:0}</style><title>Error 503 (Service Unavailable)!!1</title><body>Temporarily unavailable</body></html>",
-        )
-        fake_client.assign.side_effect = backend.ColabRequestError("503", MagicMock(), resp, response_body=resp.text)
-        with self.assertRaises(backend.Problem) as exc:
-            backend.assign_runtime(
-                MagicMock(),
-                {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
-                client_factory=lambda s: fake_client,
+            norm = backend._normalize_public_spec(
+                {"variant": "VARIANT_GPU", "accelerator": acc_name, "shape": "SHAPE_HIGHMEM"}
             )
-        self.assertEqual(exc.exception.status, 503)
-        self.assertIn("503", str(exc.exception))
-        self.assertIn("繁忙", str(exc.exception))
-        self.assertNotIn("<style>", exc.exception.detail or "")
-        self.assertNotIn("<!DOCTYPE", exc.exception.detail or "")
-        self.assertIn("Error 503", exc.exception.detail or "")
+            self.assertEqual(norm["shape"], "SHAPE_HIGHMEM")
+
+    def test_list_runtimes_retries_once_on_transient_network_error(self):
+        sess = self._session()
+        rt_res = _fake_runtime_resource("r-t4-ok", jwt_aud="gpu-t4-ok", acc="T4")
+        sess.request.side_effect = [
+            backend.requests.ConnectionError("transient reset"),
+            _resp(200, json_data={"runtimes": [rt_res]}),
+        ]
+        with patch.object(backend.time, "sleep", return_value=None):
+            runtimes = backend.list_runtimes(sess)
+        self.assertEqual(len(runtimes), 1)
+        self.assertEqual(runtimes[0]["endpoint"], "gpu-t4-ok")
+        self.assertEqual(runtimes[0]["runtime_name"], "runtimes/r-t4-ok")
+        self.assertEqual(sess.request.call_count, 2)
 
     def test_identity_retries_transient_timeout_and_caches_per_refresh_token(self):
         backend.clear_credential_cache()
@@ -431,49 +601,6 @@ class DrivePropagationTests(unittest.TestCase):
         self.assertEqual(exc.exception.status, 403)
         self.assertEqual(exc.exception.code, "drive_propagation_failed")
 
-    def test_assign_runtime_reconciles_uncertain_timeout_without_leaking_orphan(self):
-        reconciled_proxy = MagicMock()
-        reconciled_proxy.url = "https://8080-m-s-reconciled.colab.example"
-        reconciled_proxy.token = "tok-reconciled"
-        reconciled_proxy.expires_at.return_value = MagicMock(isoformat=lambda: "2026-12-09T18:00:00+00:00")
-        reconciled_assignment = MagicMock(endpoint="gpu-l4-reconciled", runtime_proxy_info=reconciled_proxy)
-
-        fake_client = MagicMock()
-        fake_client.assign.side_effect = backend.requests.ReadTimeout("timed out after 30s")
-        fake_client._get_assignment.return_value = reconciled_assignment
-
-        handle = backend.assign_runtime(
-            MagicMock(),
-            {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
-            client_factory=lambda _sess: fake_client,
-        )
-        self.assertEqual(handle["endpoint"], "gpu-l4-reconciled")
-        self.assertEqual(handle["token"], "tok-reconciled")
-        fake_client._get_assignment.assert_called_once()
-
-    def test_list_runtimes_retries_once_on_transient_network_error(self):
-        proxy = MagicMock()
-        proxy.url = "https://8080-m-s-ok.colab.example"
-        proxy.token = "tok-ok"
-        proxy.expires_at.return_value = MagicMock(isoformat=lambda: "2026-12-09T18:00:00+00:00")
-        item = MagicMock(
-            endpoint="gpu-t4-ok",
-            variant=MagicMock(name="GPU"),
-            machine_shape=MagicMock(name="STANDARD"),
-            accelerator=MagicMock(value="T4"),
-            runtime_proxy_info=proxy,
-        )
-        item.variant.name = "GPU"
-        item.machine_shape.name = "STANDARD"
-
-        fake_client = MagicMock()
-        fake_client.list_assignments.side_effect = [backend.requests.ConnectionError("transient reset"), [item]]
-        with patch.object(backend.time, "sleep", return_value=None):
-            runtimes = backend.list_runtimes(MagicMock(), client_factory=lambda _sess: fake_client)
-        self.assertEqual(len(runtimes), 1)
-        self.assertEqual(runtimes[0]["endpoint"], "gpu-t4-ok")
-        self.assertEqual(fake_client.list_assignments.call_count, 2)
-
     def test_drive_api_credentials_discovers_quota_project_and_never_exposes_refresh_token(self):
         backend.clear_credential_cache()
         creds = MagicMock()
@@ -533,38 +660,6 @@ class DrivePropagationTests(unittest.TestCase):
             info2 = backend.drive_api_credentials(sess)
         self.assertEqual(info2["access_token"], "ya29.fresh_59m_token")
         self.assertEqual(creds.refresh.call_count, 1)
-        backend.clear_credential_cache()
-
-    def test_account_syncs_new_eligible_gpus_dynamically_from_colab_ccu_info(self):
-        backend.clear_credential_cache()
-        fake_client = MagicMock()
-        fake_client.colab_domain = "https://colab.research.google.com"
-        fake_client._issue_request.return_value = {
-            "currentBalance": 120.5,
-            "consumptionRateHourly": 0,
-            "assignmentsCount": 0,
-            "eligibleGpus": ["B200", "GPU_NEXT", "H100", "L4", "T4"],
-        }
-        fake_client.list_assignments.return_value = []
-        sess = MagicMock()
-        sess.credentials.granted_scopes = ["https://www.googleapis.com/auth/colaboratory"]
-
-        with patch.object(backend, "identity", return_value={"sub": "u1", "email": "u@example.com"}):
-            data = backend.account(sess, client_factory=lambda _s: fake_client)
-
-        self.assertEqual(data["specs_source"], "colab_live")
-        accs = [item["key"]["accelerator"] for item in data["specs"]]
-        self.assertIn("B200", accs)
-        self.assertIn("GPU_NEXT", accs)
-        b200_entry = next(item for item in data["specs"] if item["key"]["accelerator"] == "B200")
-        next_entry = next(item for item in data["specs"] if item["key"]["accelerator"] == "GPU_NEXT")
-        self.assertEqual(b200_entry["vram_gb"], 180)
-        self.assertIsNone(next_entry["vram_gb"])
-        self.assertTrue(backend.is_valid_gpu_accelerator("GPU_NEXT"))
-        variant, acc, shape = backend._parse_spec_to_tunnel({"variant": "VARIANT_GPU", "accelerator": "GPU_NEXT", "shape": "SHAPE_STANDARD"})
-        self.assertEqual(variant, backend.Variant.GPU)
-        self.assertEqual(acc.value, "GPU_NEXT")
-        self.assertEqual(shape, backend.Shape.STANDARD)
         backend.clear_credential_cache()
 
 

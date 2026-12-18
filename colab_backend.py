@@ -1,4 +1,5 @@
-"""Google OAuth, Colab Tunnel API control plane, optional v1beta metadata, Drive propagation, and connectivity."""
+"""Google OAuth, Colab Public API (v1beta) control plane, Drive propagation, and connectivity."""
+import base64
 import hashlib
 import json
 import logging
@@ -19,17 +20,6 @@ import keyring
 import requests
 from requests.adapters import HTTPAdapter
 from colab_cli import auth
-from colab_cli.client import (
-    Accelerator,
-    Client,
-    ColabRequestError,
-    HIGH_MEM_ONLY_ACCELERATORS,
-    Prod,
-    Shape,
-    TooManyAssignmentsError,
-    Variant,
-    resolve_assign_shape,
-)
 from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
@@ -37,10 +27,12 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 
 logger = logging.getLogger(__name__)
 
-COLAB_DOMAIN = Prod().domain
+COLAB_DOMAIN = "https://colab.research.google.com"
+COLAB_PUBLIC_API = "https://colaboratory.googleapis.com"
+COLAB_CLIENT_AGENT = "colab-cli"
 COST = "无法预估本次 CU。分配 GPU 运行时后开始计费，用完自动释放或按保活时间自动回收。"
-os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "180")
-os.environ.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
+PUBLIC_API_WAIT_TIMEOUT_SECONDS = 180.0
+PUBLIC_API_WAIT_STEP_SECONDS = 15
 KEYRING = "local-colab-panel-" + hashlib.sha256(str(Path(__file__).resolve().parent).encode()).hexdigest()[:12]
 SCOPES = list(auth.PUBLIC_SCOPES)
 REQUIRED_SCOPES = (
@@ -80,6 +72,7 @@ _CACHE_LOCK = threading.Lock()
 _CACHED_CREDS = None
 _CACHED_IDENTITY = None  # tuple[refresh_token, expires_monotonic, user_dict]
 _CACHED_QUOTA_PROJECT = None  # tuple[refresh_token, project_id]
+_CACHED_COLAB_QUOTA_PROJECT = None  # tuple[refresh_token, project_id]
 _PERSISTED_QUOTA_PROJECT = None  # str | None (loaded from studio-settings.json across restarts)
 _QUOTA_PROJECT_CALLBACK = None  # optional callable(project_id: str)
 _IDENTITY_TTL_SECONDS = 600.0
@@ -105,11 +98,12 @@ def set_quota_project_callback(cb):
 
 
 def clear_credential_cache():
-    global _CACHED_CREDS, _CACHED_IDENTITY, _CACHED_QUOTA_PROJECT, _PERSISTED_QUOTA_PROJECT, _LIVE_GPU_CATALOG
+    global _CACHED_CREDS, _CACHED_IDENTITY, _CACHED_QUOTA_PROJECT, _CACHED_COLAB_QUOTA_PROJECT, _PERSISTED_QUOTA_PROJECT, _LIVE_GPU_CATALOG
     with _CACHE_LOCK:
         _CACHED_CREDS = None
         _CACHED_IDENTITY = None
         _CACHED_QUOTA_PROJECT = None
+        _CACHED_COLAB_QUOTA_PROJECT = None
         _PERSISTED_QUOTA_PROJECT = None
         _LIVE_GPU_CATALOG = None
 
@@ -149,10 +143,9 @@ class _CachingAuthorizedSession(AuthorizedSession):
         super().__init__(credentials, auth_request=_RetryingAuthRequest(refresh_session))
 
     def request(self, method, url, *args, **kwargs):
-        # Cap non-assign tunnel/metadata requests (unassign, list_assignments, ccu-info) at 35s
-        # so COLAB_CLI_REQUEST_TIMEOUT=180 never stalls release/status checks for 3-6 minutes.
+        # Cap non-LRO requests (list, delete, status, metadata) at 35s so they never stall indefinitely.
         url_str = str(url or "")
-        if "/tun/m/assign" not in url_str:
+        if "/v1/operations/" not in url_str:
             cur_timeout = kwargs.get("timeout")
             if cur_timeout is None or (isinstance(cur_timeout, (int, float)) and cur_timeout > 35):
                 kwargs["timeout"] = (10, 35)
@@ -274,31 +267,10 @@ def identity(session):
     )
 
 
-_SINGLE_SHAPE_ACCELERATORS = HIGH_MEM_ONLY_ACCELERATORS | {Accelerator.H100, Accelerator.G4}
+_SINGLE_SHAPE_ACCELERATORS = frozenset({"L4", "H100", "G4"})
 _DUAL_SHAPE_GPU_NAMES = frozenset({"T4", "A100"})
 _SAFE_GPU_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_-]{0,23}$")
 _LIVE_GPU_CATALOG = None
-
-
-class _DynamicAccelerator:
-    """Accelerator shim for new Colab GPUs returned by /tun/m/ccu-info before google-colab-cli adds enum entries."""
-
-    def __init__(self, name):
-        clean = str(name or "").strip().upper()
-        self.value = clean
-        self.name = clean
-
-    def __str__(self):
-        return self.value
-
-    def __repr__(self):
-        return f"_DynamicAccelerator({self.value!r})"
-
-    def __eq__(self, other):
-        return getattr(other, "value", other) == self.value
-
-    def __hash__(self):
-        return hash(self.value)
 
 
 # Colab GPU VRAM capacities (GB) by (accelerator, shape); newly launched unknown GPUs return None so they are never hidden
@@ -406,10 +378,6 @@ def is_valid_gpu_accelerator(acc, *, allow_auto=False):
     return norm in valid_gpu_accelerators(include_auto=False)
 
 
-def _make_client(session, client_factory=None):
-    return client_factory(session) if client_factory else Client(Prod(), session)
-
-
 _HTML_STYLE_RE = re.compile(r"<(?:style|script)[^>]*>.*?</(?:style|script)>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -426,18 +394,41 @@ def _summarize_error_body(raw):
     return text[:400]
 
 
+def _extract_google_api_error(resp) -> dict:
+    """Parse standard Google OnePlatform error payload from a requests.Response."""
+    status = int(getattr(resp, "status_code", 0) or 502)
+    raw_text = getattr(resp, "text", "") or ""
+    message = ""
+    grpc_status = ""
+    reason = None
+    metadata = {}
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+        err = payload["error"]
+        message = str(err.get("message") or "").strip()
+        grpc_status = str(err.get("status") or "").strip()
+        for detail in err.get("details") or []:
+            if isinstance(detail, dict) and isinstance(detail.get("reason"), str) and detail["reason"]:
+                reason = detail["reason"]
+                if isinstance(detail.get("metadata"), dict):
+                    metadata = dict(detail["metadata"])
+                break
+    return {
+        "status": status,
+        "grpc_status": grpc_status,
+        "reason": reason,
+        "metadata": metadata,
+        "message": redact_secrets(message or _summarize_error_body(raw_text) or getattr(resp, "reason", "") or ""),
+        "raw": redact_secrets(_summarize_error_body(raw_text) or ""),
+    }
+
+
 def _colab_error_info(exc):
     if isinstance(exc, Problem):
         return exc.status, str(exc), exc.detail
-    if isinstance(exc, ColabRequestError):
-        status = getattr(exc.response, "status_code", None) or 502
-        raw_body = exc.response_body or getattr(exc.response, "text", "") or ""
-        body = _summarize_error_body(raw_body)
-        if status == 503:
-            msg = "Google Colab 当前所选 GPU 算力池繁忙或服务暂时不可用（HTTP 503），请稍后重试或切换其他 GPU 规格。"
-        else:
-            msg = redact_secrets(f"Colab HTTP {status} · {getattr(exc.response, 'reason', '') or str(exc)}".strip())
-        return status, msg, body
     if isinstance(exc, RefreshError):
         return 401, "Google 授权已失效，请重新关联 Google 账号。", redact_secrets(str(exc))
     if isinstance(exc, requests.Timeout):
@@ -447,21 +438,391 @@ def _colab_error_info(exc):
     return 502, redact_secrets(f"Colab 请求失败：{type(exc).__name__}: {exc}"), None
 
 
-def _assignment_summary(item):
-    variant_name = getattr(item.variant, "name", str(item.variant))
-    shape_name = getattr(item.machine_shape, "name", str(item.machine_shape))
-    acc_name = getattr(item.accelerator, "value", str(item.accelerator))
-    expires_at = None
-    proxy = getattr(item, "runtime_proxy_info", None)
-    if proxy is not None and hasattr(proxy, "expires_at"):
-        expires_at = proxy.expires_at().isoformat()
+def _jwt_aud(token: str | None) -> str | None:
+    """Extract the unverified `aud` claim (Colab tunnel endpoint id) from a runtime proxy JWT."""
+    if not isinstance(token, str) or token.count(".") < 2:
+        return None
+    parts = token.split(".")
+    seg = parts[1]
+    if not seg:
+        return None
+    try:
+        padded = seg + ("=" * (-len(seg) % 4))
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return None
+    aud = payload.get("aud") if isinstance(payload, dict) else None
+    if isinstance(aud, str) and aud.strip():
+        return aud.strip()
+    return None
+
+
+def _normalize_expire_time(raw_expire: str | None) -> str | None:
+    if not isinstance(raw_expire, str) or not raw_expire.strip():
+        return None
+    val = raw_expire.strip()
+    # Python 3.11+ handles RFC3339 'Z' directly; truncate sub-microsecond nanos if present
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$", val)
+    if m:
+        frac = (m.group(2) or "")[:6]
+        tz = "+00:00" if m.group(3) == "Z" else m.group(3)
+        norm = f"{m.group(1)}.{frac}{tz}" if frac else f"{m.group(1)}{tz}"
+        try:
+            return datetime.fromisoformat(norm).isoformat()
+        except ValueError:
+            pass
+    return val
+
+
+def _parse_public_runtime(raw: dict) -> dict:
+    """Convert a colaboratory.googleapis.com v1beta Runtime resource into Colab Studio's runtime dict."""
+    if not isinstance(raw, dict):
+        raise Problem(502, "Colab Public API 返回的运行时数据格式无效。", code="invalid_runtime_payload")
+    runtime_name = str(raw.get("name") or "").strip()
+    spec_in = raw.get("runtimeSpec") if isinstance(raw.get("runtimeSpec"), dict) else {}
+    conn = raw.get("connectionInfo") if isinstance(raw.get("connectionInfo"), dict) else {}
+
+    variant = str(spec_in.get("variant") or "VARIANT_GPU").strip().upper()
+    if variant not in ("VARIANT_GPU", "VARIANT_CPU", "VARIANT_TPU"):
+        variant = "VARIANT_GPU"
+    acc = str(spec_in.get("accelerator") or "").strip().upper()
+    if acc == "NONE":
+        acc = ""
+    shape = str(spec_in.get("shape") or "SHAPE_STANDARD").strip().upper()
+    if shape not in ("SHAPE_STANDARD", "SHAPE_HIGHMEM"):
+        shape = "SHAPE_STANDARD"
+
+    url = str(conn.get("url") or "").strip() or None
+    token = str(conn.get("token") or "").strip() or None
+    expires_at = _normalize_expire_time(conn.get("expireTime"))
+
+    endpoint = str(conn.get("endpoint") or "").strip()
+    if not endpoint:
+        endpoint = _jwt_aud(token) or ""
+    if not endpoint and runtime_name:
+        endpoint = runtime_name.removeprefix("runtimes/")
+
+    spec_dict = {"variant": variant, "accelerator": acc or "NONE", "shape": shape}
+    if variant == "VARIANT_GPU" and acc:
+        spec_dict = {"variant": "VARIANT_GPU", "accelerator": acc, "shape": shape}
+
     return {
-        "endpoint": item.endpoint,
-        "accelerator": acc_name,
-        "variant": "VARIANT_GPU" if variant_name == "GPU" else ("VARIANT_TPU" if variant_name == "TPU" else "VARIANT_CPU"),
-        "shape": "SHAPE_HIGHMEM" if shape_name == "HIGH_RAM" else "SHAPE_STANDARD",
+        "endpoint": endpoint,
+        "runtime_name": runtime_name or (f"runtimes/{endpoint}" if endpoint else None),
+        "accelerator": acc,
+        "variant": variant,
+        "shape": shape,
+        "spec": spec_dict,
+        "url": url,
+        "token": token,
         "expires_at": expires_at,
     }
+
+
+def _remember_quota_project(session, project_id: str) -> None:
+    clean = str(project_id or "").strip()
+    if not clean or not _SAFE_QUOTA_PROJECT_RE.fullmatch(clean):
+        return
+    creds = getattr(session, "credentials", None)
+    cache_key = getattr(creds, "refresh_token", None) or ""
+    cb = None
+    with _CACHE_LOCK:
+        global _CACHED_COLAB_QUOTA_PROJECT, _PERSISTED_QUOTA_PROJECT
+        if cache_key:
+            _CACHED_COLAB_QUOTA_PROJECT = (cache_key, clean)
+        _PERSISTED_QUOTA_PROJECT = clean
+        cb = _QUOTA_PROJECT_CALLBACK
+    if cb is not None:
+        try:
+            cb(clean)
+        except Exception:
+            pass
+
+
+def _session_with_quota_project(session, project_id: str):
+    """Return (active_session, should_close) ensuring credentials don't overwrite X-Goog-User-Project."""
+    creds = getattr(session, "credentials", None)
+    cur_qp = getattr(creds, "quota_project_id", None) if creds is not None else None
+    if isinstance(session, AuthorizedSession) and cur_qp and cur_qp != project_id and hasattr(creds, "with_quota_project"):
+        try:
+            scoped = AuthorizedSession(creds.with_quota_project(project_id))
+            scoped.trust_env = True
+            return scoped, True
+        except Exception:
+            pass
+    return session, False
+
+
+def _is_quota_or_disabled_403(err_info: dict) -> bool:
+    if err_info.get("status") != 403:
+        return False
+    reason = str(err_info.get("reason") or "").upper()
+    if reason in ("SERVICE_DISABLED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"):
+        return reason == "SERVICE_DISABLED"
+    msg_l = (err_info.get("message") or "").lower() + " " + (err_info.get("raw") or "").lower()
+    return (
+        "service_disabled" in msg_l
+        or "has not been used in project" in msg_l
+        or "requires a quota project" in msg_l
+        or "colab api has not been used" in msg_l
+    )
+
+
+def _list_active_gcp_projects(session) -> list[str]:
+    try:
+        proj_resp = _retry_transient(
+            lambda: session.get(
+                "https://cloudresourcemanager.googleapis.com/v1/projects",
+                params={"pageSize": 20},
+                timeout=(8, 25),
+            )
+        )
+    except (requests.RequestException, TransportError, RefreshError) as exc:
+        status, msg, detail = _colab_error_info(exc)
+        raise Problem(status, f"查询 Google Cloud 配额项目失败：{msg}", code="colab_network_error", detail=detail) from exc
+    if not getattr(proj_resp, "ok", False):
+        return []
+    try:
+        projects = proj_resp.json().get("projects") or []
+    except Exception:
+        return []
+    return [
+        str(p["projectId"]).strip()
+        for p in projects
+        if isinstance(p, dict)
+        and p.get("lifecycleState") == "ACTIVE"
+        and isinstance(p.get("projectId"), str)
+        and _SAFE_QUOTA_PROJECT_RE.fullmatch(p["projectId"].strip())
+    ]
+
+
+def _probe_colab_public_api_project(session, project_id: str) -> tuple[bool, dict]:
+    headers = {
+        "Accept": "application/json",
+        "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
+        "X-Goog-User-Project": project_id,
+    }
+    req_sess, should_close = _session_with_quota_project(session, project_id)
+    try:
+        resp = req_sess.request(
+            "GET",
+            f"{COLAB_PUBLIC_API}/v1beta/subscription",
+            headers=headers,
+            timeout=(8, 20),
+        )
+    finally:
+        if should_close:
+            req_sess.close()
+    if getattr(resp, "ok", False):
+        return True, {}
+    return False, _extract_google_api_error(resp)
+
+
+def _enable_colab_api_on_project(session, project_id: str) -> bool:
+    """Attempt to enable colaboratory.googleapis.com on project_id via official Service Usage API."""
+    enable_url = f"https://serviceusage.googleapis.com/v1/projects/{quote(project_id, safe='')}/services/colaboratory.googleapis.com:enable"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Goog-User-Project": project_id,
+    }
+    req_sess, should_close = _session_with_quota_project(session, project_id)
+    try:
+        resp = req_sess.request("POST", enable_url, headers=headers, json={}, timeout=(10, 30))
+        if not getattr(resp, "ok", False):
+            # Some projects require calling serviceusage without X-Goog-User-Project
+            resp = req_sess.request("POST", enable_url, headers={"Accept": "application/json", "Content-Type": "application/json"}, json={}, timeout=(10, 30))
+        if not getattr(resp, "ok", False):
+            return False
+        try:
+            op = resp.json()
+        except Exception:
+            op = {}
+        op_name = op.get("name") if isinstance(op, dict) else None
+        if op_name and not op.get("done"):
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                time.sleep(1.5)
+                op_resp = req_sess.request(
+                    "GET",
+                    f"https://serviceusage.googleapis.com/v1/{op_name.lstrip('/')}",
+                    headers={"Accept": "application/json"},
+                    timeout=(8, 15),
+                )
+                if getattr(op_resp, "ok", False):
+                    try:
+                        op_data = op_resp.json()
+                    except Exception:
+                        op_data = {}
+                    if op_data.get("done"):
+                        if op_data.get("error"):
+                            return False
+                        break
+    except (requests.RequestException, TransportError, RefreshError):
+        return False
+    finally:
+        if should_close:
+            req_sess.close()
+
+    # Wait briefly for newly enabled API propagation
+    for wait_s in (0.5, 1.5, 2.0, 2.5, 3.0):
+        time.sleep(wait_s)
+        try:
+            ok, _ = _probe_colab_public_api_project(session, project_id)
+            if ok:
+                return True
+        except (requests.RequestException, TransportError, RefreshError):
+            continue
+    return False
+
+
+def ensure_colab_quota_project(session, *, preferred_project: str | None = None, force_rediscover: bool = False) -> str:
+    """Resolve (and if needed auto-enable) a GCP quota project for colaboratory.googleapis.com."""
+    creds = getattr(session, "credentials", None)
+    cache_key = getattr(creds, "refresh_token", None) or ""
+    if not force_rediscover:
+        with _CACHE_LOCK:
+            if cache_key and _CACHED_COLAB_QUOTA_PROJECT and _CACHED_COLAB_QUOTA_PROJECT[0] == cache_key:
+                return _CACHED_COLAB_QUOTA_PROJECT[1]
+            if _PERSISTED_QUOTA_PROJECT:
+                return _PERSISTED_QUOTA_PROJECT
+
+    candidates: list[str] = []
+    for cand in (preferred_project, get_persisted_quota_project()):
+        if isinstance(cand, str) and cand.strip() and _SAFE_QUOTA_PROJECT_RE.fullmatch(cand.strip()):
+            if cand.strip() not in candidates:
+                candidates.append(cand.strip())
+    for pid in _list_active_gcp_projects(session):
+        if pid not in candidates:
+            candidates.append(pid)
+
+    if not candidates:
+        raise Problem(
+            403,
+            "当前 Google 账号尚未创建 Google Cloud 项目，无法调用新版 Colab API。请免费创建一个项目（无需绑定结算卡）并启用 Colab API 后重试。",
+            code="colab_api_project_required",
+            detail={"enable_url": "https://console.cloud.google.com/projectcreate"},
+        )
+
+    # First see if any active project already has Colab API enabled
+    for pid in candidates:
+        if force_rediscover and preferred_project and pid == preferred_project:
+            continue
+        try:
+            ok, _ = _probe_colab_public_api_project(session, pid)
+        except (requests.RequestException, TransportError, RefreshError):
+            continue
+        if ok:
+            _remember_quota_project(session, pid)
+            return pid
+
+    # Otherwise automatically enable colaboratory.googleapis.com on the preferred/first active project
+    target_pid = candidates[0]
+    logger.info("Auto-enabling colaboratory.googleapis.com on GCP quota project %s", target_pid)
+    if _enable_colab_api_on_project(session, target_pid):
+        _remember_quota_project(session, target_pid)
+        return target_pid
+
+    enable_url = f"https://console.developers.google.com/apis/api/colaboratory.googleapis.com/overview?project={target_pid}"
+    raise Problem(
+        403,
+        f"请在 Google Cloud 项目 {target_pid} 中启用免费的 Colab API（无需绑定结算卡），启用后等待约 1 分钟重试。",
+        code="colab_api_not_enabled",
+        detail={"project_id": target_pid, "projects": candidates, "enable_url": enable_url},
+    )
+
+
+def _public_api_request(
+    session,
+    method: str,
+    path: str,
+    *,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    timeout=(10, 35),
+    allow_404: bool = False,
+):
+    """Send an authenticated request to https://colaboratory.googleapis.com with quota project & error mapping."""
+    project_id = ensure_colab_quota_project(session)
+    url = f"{COLAB_PUBLIC_API}{path}" if path.startswith("/") else f"{COLAB_PUBLIC_API}/{path}"
+
+    def _send(pid: str):
+        headers = {
+            "Accept": "application/json",
+            "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
+            "X-Goog-User-Project": pid,
+        }
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+        req_sess, should_close = _session_with_quota_project(session, pid)
+        try:
+            kwargs = {"headers": headers, "timeout": timeout}
+            if params:
+                kwargs["params"] = params
+            if json_body is not None:
+                kwargs["json"] = json_body
+            return req_sess.request(method, url, **kwargs)
+        finally:
+            if should_close:
+                req_sess.close()
+
+    try:
+        resp = _send(project_id)
+    except RefreshError as exc:
+        clear_credential_cache()
+        raise Problem(401, "Google 授权已失效，请重新关联 Google 账号。", code="auth_expired", detail=redact_secrets(str(exc))) from exc
+    except requests.Timeout as exc:
+        raise Problem(504, "Colab Public API 响应超时，请稍后重试。", code="colab_timeout", detail=redact_secrets(f"{type(exc).__name__}: {exc}")) from exc
+    except (requests.RequestException, TransportError) as exc:
+        raise Problem(503, "无法连接 Google Colab Public API，请检查网络或代理设置后重试。", code="colab_network_error", detail=redact_secrets(f"{type(exc).__name__}: {exc}")) from exc
+
+    if resp.status_code == 403:
+        err_info = _extract_google_api_error(resp)
+        if _is_quota_or_disabled_403(err_info):
+            new_pid = ensure_colab_quota_project(session, preferred_project=project_id, force_rediscover=True)
+            try:
+                resp = _send(new_pid)
+            except RefreshError as exc:
+                clear_credential_cache()
+                raise Problem(401, "Google 授权已失效，请重新关联 Google 账号。", code="auth_expired", detail=redact_secrets(str(exc))) from exc
+            except requests.Timeout as exc:
+                raise Problem(504, "Colab Public API 响应超时，请稍后重试。", code="colab_timeout", detail=redact_secrets(f"{type(exc).__name__}: {exc}")) from exc
+            except (requests.RequestException, TransportError) as exc:
+                raise Problem(503, "无法连接 Google Colab Public API，请检查网络或代理设置后重试。", code="colab_network_error", detail=redact_secrets(f"{type(exc).__name__}: {exc}")) from exc
+
+    if allow_404 and resp.status_code == 404:
+        return None
+
+    if not getattr(resp, "ok", False):
+        err_info = _extract_google_api_error(resp)
+        st = err_info["status"]
+        msg = err_info["message"] or f"HTTP {st}"
+        if st == 401:
+            clear_credential_cache()
+            raise Problem(401, "Google 授权已失效，请重新关联 Google 账号。", code="auth_expired", detail=msg)
+        if st == 403:
+            if _is_quota_or_disabled_403(err_info):
+                enable_url = err_info["metadata"].get("activationUrl") or f"https://console.developers.google.com/apis/api/colaboratory.googleapis.com/overview?project={project_id}"
+                raise Problem(
+                    403,
+                    f"请在 Google Cloud 项目 {project_id} 中启用免费的 Colab API（无需绑定结算卡），启用后等待约 1 分钟重试。",
+                    code="colab_api_not_enabled",
+                    detail={"project_id": project_id, "enable_url": enable_url, "message": msg},
+                )
+            raise Problem(403, f"Colab Public API 权限不足：{msg}", code="permission_denied", detail=msg)
+        if st == 429:
+            raise Problem(429, f"Colab Public API 请求过于频繁或配额受限：{msg}", code="rate_limited", detail=msg)
+        if st in (502, 503, 504):
+            raise Problem(st, f"Google Colab 服务暂时繁忙（HTTP {st}）：{msg}", code="colab_unavailable", detail=msg)
+        raise Problem(st if st >= 400 else 502, f"Colab Public API 请求失败（HTTP {st}）：{msg}", code="colab_api_error", detail=msg)
+
+    _remember_quota_project(session, project_id)
+    if not getattr(resp, "text", "").strip():
+        return {}
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise Problem(502, "Colab Public API 返回了非 JSON 响应。", code="invalid_json", detail=redact_secrets(resp.text[:300])) from exc
 
 
 _COLAB_RESTRICTED_COUNTRIES = frozenset({"CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY"})
@@ -866,9 +1227,8 @@ def check_connectivity(session_factory=None, *, include_egress=None, stun_probe=
 def _is_transient_colab_error(exc):
     if isinstance(exc, (requests.RequestException, TransportError, ConnectionError, TimeoutError)):
         return True
-    if isinstance(exc, ColabRequestError):
-        status = getattr(exc.response, "status_code", None)
-        return status in (429, 502, 503, 504)
+    if isinstance(exc, Problem):
+        return exc.status in (502, 503, 504) and exc.code in ("colab_unavailable", "colab_network_error", "colab_timeout")
     return False
 
 
@@ -889,94 +1249,173 @@ def _retry_transient(fn, *, attempts=2, delay=0.4):
     raise last_exc
 
 
-def account(session, client_factory=None):
+def _parse_runtime_specs(raw_specs) -> list[dict]:
+    if not isinstance(raw_specs, list):
+        return []
+    seen = set()
+    parsed = []
+    for entry in raw_specs:
+        if not isinstance(entry, dict) or entry.get("eligible") is not True:
+            continue
+        key = entry.get("key")
+        if not isinstance(key, dict):
+            continue
+        variant = str(key.get("variant") or "").strip().upper()
+        acc = str(key.get("accelerator") or "").strip().upper()
+        shape = str(key.get("shape") or "SHAPE_STANDARD").strip().upper()
+        if variant != "VARIANT_GPU" or not acc or acc == "NONE" or not _SAFE_GPU_NAME_RE.fullmatch(acc):
+            continue
+        if shape not in ("SHAPE_STANDARD", "SHAPE_HIGHMEM"):
+            shape = "SHAPE_STANDARD"
+        if acc in _SINGLE_SHAPE_ACCELERATORS:
+            shape = "SHAPE_STANDARD"
+        dedup_key = (variant, acc, shape)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        norm_key = {"variant": variant, "accelerator": acc, "shape": shape}
+        parsed.append({
+            "key": norm_key,
+            "eligible": True,
+            "vram_gb": spec_vram_gb(norm_key),
+        })
+    parsed.sort(
+        key=lambda item: (
+            item["vram_gb"] if item["vram_gb"] is not None else 9999,
+            item["key"]["accelerator"],
+            0 if item["key"]["shape"] == "SHAPE_STANDARD" else 1,
+        )
+    )
+    return parsed
+
+
+def _fetch_optional_ccu_usage(session) -> dict | None:
+    """Best-effort read of numeric CU balance/burn-rate for top-bar display (Public API exposes tier only)."""
+    try:
+        resp = session.get(
+            f"{COLAB_DOMAIN}/tun/m/ccu-info",
+            params={"authuser": "0"},
+            headers={"Accept": "application/json", "X-Colab-Client-Agent": COLAB_CLIENT_AGENT},
+            timeout=(5, 10),
+        )
+        if not getattr(resp, "ok", False):
+            return None
+        data = _parse_propagation_json(resp)
+        if isinstance(data, dict) and "currentBalance" in data:
+            return {
+                "paid_compute_units_balance": float(data.get("currentBalance") or 0.0),
+                "consumption_rate_hourly": float(data.get("consumptionRateHourly") or 0.0),
+                "assignments_count": int(data.get("assignmentsCount") or 0),
+            }
+    except Exception as exc:
+        logger.debug("Optional CCU balance query skipped: %s", redact_secrets(exc))
+    return None
+
+
+def _problem_warning(exc) -> dict:
+    status, msg, detail = _colab_error_info(exc)
+    out = {"status": status, "error": msg, "detail": detail}
+    if isinstance(exc, Problem) and exc.code:
+        out["code"] = exc.code
+    return out
+
+
+def account(session):
     user = identity(session)
-    client = _make_client(session, client_factory)
     warnings = {}
     errors = {}
-
-    usage = None
-    usage_ok = False
-    eligible_gpus = None
-    try:
-        raw_ccu = None
-        if hasattr(client, "_issue_request") and isinstance(getattr(client, "colab_domain", None), str):
-            try:
-                from urllib.parse import urljoin as _urljoin
-                ccu_url = _urljoin(client.colab_domain, "/tun/m/ccu-info")
-                candidate = _retry_transient(lambda: client._issue_request(ccu_url, schema=dict))
-                if isinstance(candidate, dict):
-                    raw_ccu = candidate
-            except Exception:
-                raw_ccu = None
-        if isinstance(raw_ccu, dict) and ("currentBalance" in raw_ccu or "eligibleGpus" in raw_ccu):
-            usage = {
-                "paid_compute_units_balance": float(raw_ccu.get("currentBalance") or 0.0),
-                "consumption_rate_hourly": float(raw_ccu.get("consumptionRateHourly") or 0.0),
-                "assignments_count": int(raw_ccu.get("assignmentsCount") or 0),
-            }
-            if isinstance(raw_ccu.get("eligibleGpus"), list) and raw_ccu["eligibleGpus"]:
-                eligible_gpus = list(raw_ccu["eligibleGpus"])
-            usage_ok = True
-        else:
-            raw_info = _retry_transient(lambda: client.get_consumption_user_info())
-            usage = raw_info.model_dump() if hasattr(raw_info, "model_dump") else dict(raw_info)
-            if isinstance(getattr(raw_info, "eligible_gpus", None), list):
-                eligible_gpus = list(raw_info.eligible_gpus)
-            usage_ok = True
-    except Exception as exc:
-        status, msg, detail = _colab_error_info(exc)
-        logger.warning("Colab usage query failed (%s): %s", status, msg)
-        warnings["usage"] = {"status": status, "error": msg, "detail": detail}
-
-    active_assignments = []
-    assignments_ok = False
-    try:
-        raw_assignments = _retry_transient(lambda: client.list_assignments())
-        active_assignments = [_assignment_summary(item) for item in raw_assignments]
-        assignments_ok = True
-    except Exception as exc:
-        status, msg, detail = _colab_error_info(exc)
-        logger.warning("Colab assignments query failed (%s): %s", status, msg)
-        warnings["assignments"] = {"status": status, "error": msg, "detail": detail}
-
-    if eligible_gpus:
-        specs = build_gpu_catalog(eligible_gpus)
-        specs_source = "colab_live"
-        with _CACHE_LOCK:
-            global _LIVE_GPU_CATALOG
-            _LIVE_GPU_CATALOG = [
-                {"key": dict(item["key"]), "eligible": True, "vram_gb": item.get("vram_gb")}
-                for item in specs
-            ]
-    else:
-        specs = live_gpu_catalog()
-        specs_source = "catalog"
 
     scopes = getattr(session.credentials, "granted_scopes", None) or getattr(session.credentials, "scopes", None)
     if scopes and "https://www.googleapis.com/auth/colaboratory" not in scopes:
         errors["permission"] = {
             "status": 403,
+            "code": "missing_colab_scope",
             "error": "Google 已确认身份，但尚未授予 Colab 运行时权限。请重新关联并在 Google 同意页勾选 Colab 权限。",
         }
 
-    tunnel_ok = usage_ok or assignments_ok
-    connected = bool(tunnel_ok and "permission" not in errors)
+    # Resolve & verify Public API quota project once up front so sub-calls share it cleanly
+    setup_blocker = None
+    if "permission" not in errors:
+        try:
+            ensure_colab_quota_project(session)
+        except Problem as exc:
+            setup_blocker = _problem_warning(exc)
+
+    specs = []
+    specs_ok = False
+    tier = None
+    sub_ok = False
+    active_assignments = []
+    assignments_ok = False
+
+    if "permission" not in errors and setup_blocker is None:
+        try:
+            raw_specs = _retry_transient(lambda: _public_api_request(session, "GET", "/v1beta/runtimespecs"))
+            parsed_specs = _parse_runtime_specs((raw_specs or {}).get("runtimeSpecs"))
+            if parsed_specs:
+                specs = parsed_specs
+                with _CACHE_LOCK:
+                    global _LIVE_GPU_CATALOG
+                    _LIVE_GPU_CATALOG = [
+                        {"key": dict(item["key"]), "eligible": True, "vram_gb": item.get("vram_gb")}
+                        for item in specs
+                    ]
+            specs_ok = True
+        except Exception as exc:
+            w = _problem_warning(exc)
+            logger.warning("Colab Public API runtimespecs query failed (%s): %s", w["status"], w["error"])
+            warnings["specs"] = w
+
+        try:
+            raw_sub = _retry_transient(lambda: _public_api_request(session, "GET", "/v1beta/subscription"))
+            if isinstance(raw_sub, dict) and raw_sub.get("tier"):
+                tier = str(raw_sub["tier"])
+            sub_ok = True
+        except Exception as exc:
+            w = _problem_warning(exc)
+            logger.warning("Colab Public API subscription query failed (%s): %s", w["status"], w["error"])
+            warnings["subscription"] = w
+
+        try:
+            raw_runtimes = _retry_transient(lambda: _public_api_request(session, "GET", "/v1beta/runtimes"))
+            items = (raw_runtimes or {}).get("runtimes") or []
+            active_assignments = [_parse_public_runtime(item) for item in items if isinstance(item, dict)]
+            assignments_ok = True
+        except Exception as exc:
+            w = _problem_warning(exc)
+            logger.warning("Colab Public API runtimes query failed (%s): %s", w["status"], w["error"])
+            warnings["assignments"] = w
+
+    specs_source = "colab_live" if specs else "catalog"
+    if not specs:
+        specs = live_gpu_catalog()
+
+    public_ok = specs_ok or assignments_ok or sub_ok
+    connected = bool(public_ok and "permission" not in errors and setup_blocker is None)
+    usage = _fetch_optional_ccu_usage(session) if connected else None
+
     blocker = None
     if "permission" in errors:
         blocker = errors["permission"]
+    elif setup_blocker is not None:
+        blocker = setup_blocker
     elif not connected:
-        blocker = warnings.get("assignments") or warnings.get("usage") or {
-            "status": 503,
-            "error": "无法读取 Colab 账号状态，请检查授权或网络后重试。",
-        }
+        blocker = (
+            warnings.get("assignments")
+            or warnings.get("specs")
+            or warnings.get("subscription")
+            or {
+                "status": 503,
+                "error": "无法读取 Colab Public API 账号状态，请检查授权或网络后重试。",
+            }
+        )
 
     return {
         "connected": connected,
         "identity_verified": True,
         "owner": user["sub"],
         "email": user.get("email"),
-        "tier": None,
+        "tier": tier,
         "specs": specs,
         "specs_source": specs_source,
         "usage": usage,
@@ -988,118 +1427,260 @@ def account(session, client_factory=None):
     }
 
 
-def _parse_spec_to_tunnel(spec):
+def _normalize_public_spec(spec: dict) -> dict:
     if not isinstance(spec, dict):
         raise Problem(400, "GPU 规格格式无效。")
-    variant_raw = spec.get("variant")
+    variant_raw = str(spec.get("variant") or "").strip().upper()
     acc_raw = spec.get("accelerator")
-    shape_raw = spec.get("shape", "SHAPE_STANDARD")
+    shape_raw = str(spec.get("shape") or "SHAPE_STANDARD").strip().upper()
     if variant_raw == "VARIANT_GPU":
-        variant = Variant.GPU
         acc_clean = str(acc_raw or "").strip().upper()
-        try:
-            accelerator = Accelerator(acc_clean)
-        except ValueError:
-            if is_valid_gpu_accelerator(acc_clean, allow_auto=False):
-                accelerator = _DynamicAccelerator(acc_clean)
-            else:
-                raise Problem(400, f"不支持的 GPU 型号：{acc_raw}。") from None
-        if accelerator == Accelerator.NONE:
+        if not acc_clean or acc_clean == "NONE":
             raise Problem(400, "请选择有效的 GPU 型号。")
-    elif variant_raw == "VARIANT_CPU":
-        variant = Variant.DEFAULT
-        accelerator = Accelerator.NONE
-    elif variant_raw == "VARIANT_TPU":
-        variant = Variant.TPU
-        try:
-            accelerator = Accelerator(acc_raw)
-        except ValueError:
-            raise Problem(400, f"不支持的 TPU 型号：{acc_raw}。") from None
-    else:
-        raise Problem(400, f"不支持的计算类型：{variant_raw}。")
-    if isinstance(accelerator, _DynamicAccelerator):
-        shape = Shape.HIGH_RAM if (accelerator.value in _DUAL_SHAPE_GPU_NAMES and shape_raw == "SHAPE_HIGHMEM") else Shape.STANDARD
-    elif accelerator in _SINGLE_SHAPE_ACCELERATORS:
-        shape = Shape.STANDARD
-    else:
-        shape = resolve_assign_shape(accelerator, high_mem=(shape_raw == "SHAPE_HIGHMEM"))
-    return variant, accelerator, shape
+        if not is_valid_gpu_accelerator(acc_clean, allow_auto=False):
+            raise Problem(400, f"不支持的 GPU 型号：{acc_raw}。")
+        shape = "SHAPE_HIGHMEM" if (shape_raw == "SHAPE_HIGHMEM" and acc_clean not in _SINGLE_SHAPE_ACCELERATORS) else "SHAPE_STANDARD"
+        return {"variant": "VARIANT_GPU", "accelerator": acc_clean, "shape": shape}
+    if variant_raw == "VARIANT_CPU":
+        shape = "SHAPE_HIGHMEM" if shape_raw == "SHAPE_HIGHMEM" else "SHAPE_STANDARD"
+        return {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": shape}
+    if variant_raw == "VARIANT_TPU":
+        acc_clean = str(acc_raw or "").strip().upper()
+        if not acc_clean or acc_clean == "NONE" or not _SAFE_GPU_NAME_RE.fullmatch(acc_clean):
+            raise Problem(400, f"不支持的 TPU 型号：{acc_raw}。")
+        return {"variant": "VARIANT_TPU", "accelerator": acc_clean, "shape": "SHAPE_STANDARD"}
+    raise Problem(400, f"不支持的计算类型：{variant_raw}。")
 
 
-def assign_runtime(session, spec, client_factory=None, *, notebook_hash=None):
-    variant, accelerator, shape = _parse_spec_to_tunnel(spec)
-    client = _make_client(session, client_factory)
-    nbh = notebook_hash if notebook_hash is not None else uuid4()
-    assigned = None
-    try:
-        assigned = client.assign(nbh, variant=variant, accelerator=accelerator, shape=shape)
-    except TooManyAssignmentsError as exc:
+def _raise_operation_error(op_error: dict, *, accelerator: str = "") -> None:
+    """Map a colaboratory.googleapis.com LRO Operation.error into a structured Problem."""
+    code = op_error.get("code")
+    message = redact_secrets(str(op_error.get("message") or "").strip())
+    reason = None
+    for detail in op_error.get("details") or []:
+        if isinstance(detail, dict) and isinstance(detail.get("reason"), str) and detail["reason"]:
+            reason = detail["reason"].strip().upper()
+            break
+
+    acc_label = accelerator if accelerator and accelerator != "NONE" else "GPU"
+    if reason == "TOO_MANY_ACTIVE_RUNTIMES":
         raise Problem(
             409,
             "当前 Colab 账号的并发运行时数量已达上限。请先清理已有运行时后再试。",
             code="too_many_assignments",
-            detail=redact_secrets(str(exc)),
-        ) from exc
+            detail=message or reason,
+        )
+    if reason == "DENYLISTED":
+        raise Problem(
+            403,
+            "当前 Google 账号的 Colab 运行时访问已被官方临时限制（DENYLISTED），已停止申请。请前往 Colab 网页端查看说明或申诉。",
+            code="account_denylisted",
+            detail=message or reason,
+        )
+    if reason == "QUOTA_EXCEEDED_USAGE_TIME":
+        raise Problem(
+            429,
+            "当前 Colab 账号算力配额或使用时长不足（QUOTA_EXCEEDED_USAGE_TIME），已停止申请。",
+            code="insufficient_quota",
+            detail=message or reason,
+        )
+    if reason == "NO_RUNTIMES" or (code == 9 and accelerator and accelerator != "NONE"):
+        tag = reason or "NO_RUNTIMES"
+        raise Problem(
+            503,
+            f"Google Colab 当前 {acc_label} 算力池暂无空闲实例（{tag}）。",
+            code="no_runtimes",
+            detail=message or tag,
+        )
+    raise Problem(
+        502,
+        f"Colab GPU 运行时分配失败：{message or reason or f'RPC code {code}'}",
+        code="assign_failed",
+        detail=f"code={code} reason={reason or ''} {message}".strip(),
+    )
+
+
+def _try_reconcile_public_runtime(session, runtime_name: str | None) -> dict | None:
+    if not isinstance(runtime_name, str) or not runtime_name.startswith("runtimes/"):
+        return None
+    try:
+        raw = _public_api_request(session, "GET", f"/v1beta/{runtime_name}", timeout=(8, 20), allow_404=True)
+        if isinstance(raw, dict) and isinstance(raw.get("connectionInfo"), dict) and raw["connectionInfo"].get("url"):
+            parsed = _parse_public_runtime(raw)
+            if parsed.get("endpoint") and parsed.get("url") and parsed.get("token"):
+                return parsed
+    except Exception:
+        pass
+    return None
+
+
+def _best_effort_delete_public_runtime(session, runtime_name: str | None) -> None:
+    if not isinstance(runtime_name, str) or not runtime_name.startswith("runtimes/"):
+        return
+    try:
+        _public_api_request(
+            session,
+            "DELETE",
+            f"/v1beta/{runtime_name}",
+            params={"allowMissing": "true"},
+            timeout=(8, 20),
+        )
     except Exception as exc:
-        status, msg, detail = _colab_error_info(exc)
-        # Reconcile uncertain timeout/5xx once (read-only GET) so Colab-provisioned VMs never leak as orphans
-        if (
-            isinstance(exc, (requests.Timeout, ConnectionError)) or status in (502, 503, 504)
-        ) and callable(getattr(client, "_get_assignment", None)):
-            try:
-                reconciled = client._get_assignment(nbh, variant, accelerator, shape)
-                rec_ep = getattr(reconciled, "endpoint", None)
-                rec_proxy = getattr(reconciled, "runtime_proxy_info", None)
-                if (
-                    isinstance(rec_ep, str)
-                    and rec_ep
-                    and rec_proxy is not None
-                    and isinstance(getattr(rec_proxy, "url", None), str)
-                    and isinstance(getattr(rec_proxy, "token", None), str)
-                ):
-                    logger.info("Reconciled Colab assignment %s after uncertain %s", rec_ep, status)
-                    assigned = reconciled
-            except Exception:
-                pass
-        if assigned is None:
+        logger.debug("Best-effort cleanup of cancelled runtime %s skipped: %s", runtime_name, redact_secrets(exc))
+
+
+def assign_runtime(
+    session,
+    spec,
+    *,
+    request_id: str | None = None,
+    cancel_event=None,
+    wait_timeout: float = PUBLIC_API_WAIT_TIMEOUT_SECONDS,
+):
+    """Allocate a managed Colab runtime via the official Colab Public API (v1beta CreateRuntime LRO)."""
+    norm_spec = _normalize_public_spec(spec)
+    req_id = str(request_id).strip() if isinstance(request_id, str) and request_id.strip() else str(uuid4())
+
+    op = _public_api_request(
+        session,
+        "POST",
+        "/v1beta/runtimes",
+        params={"requestId": req_id},
+        json_body={"runtimeSpec": norm_spec},
+        timeout=(10, 30),
+    )
+    if not isinstance(op, dict):
+        raise Problem(502, "Colab Public API CreateRuntime 返回了无效响应。", code="assign_failed")
+
+    op_name = str(op.get("name") or "").strip()
+    meta_runtime = (op.get("metadata") or {}).get("runtime") if isinstance(op.get("metadata"), dict) else None
+    deadline = time.monotonic() + max(5.0, float(wait_timeout))
+
+    while not op.get("done"):
+        if cancel_event is not None and cancel_event.is_set():
+            _best_effort_delete_public_runtime(session, meta_runtime)
+            raise Problem(499, "已取消 Colab GPU 申请。", code="cancelled")
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            reconciled = _try_reconcile_public_runtime(session, meta_runtime)
+            if reconciled is not None:
+                logger.info("Reconciled Colab Public API runtime %s after wait timeout", reconciled["endpoint"])
+                return {
+                    "endpoint": reconciled["endpoint"],
+                    "runtime_name": reconciled["runtime_name"],
+                    "url": reconciled["url"],
+                    "token": reconciled["token"],
+                    "expires_at": reconciled["expires_at"],
+                    "spec": dict(norm_spec),
+                }
             raise Problem(
-                status,
-                f"Colab GPU 运行时分配失败：{msg}",
-                code="assign_failed",
-                detail=detail,
-            ) from exc
-    proxy = assigned.runtime_proxy_info
+                504,
+                "Colab 分配超时（GPU 冷启动或排队耗时较长），请稍后重试或切换其他 GPU 规格。",
+                code="assign_timeout",
+                detail=f"operation={op_name} timeout={wait_timeout:g}s",
+            )
+
+        if not op_name:
+            raise Problem(502, "Colab Public API 未返回操作 ID（operation.name）。", code="assign_failed")
+
+        step_s = max(5, min(PUBLIC_API_WAIT_STEP_SECONDS, int(remaining)))
+        try:
+            next_op = _public_api_request(
+                session,
+                "GET",
+                f"/v1/{op_name.lstrip('/')}:wait",
+                params={"timeout": f"{step_s}s"},
+                timeout=(10, step_s + 20),
+            )
+            if isinstance(next_op, dict):
+                op = next_op
+                if not meta_runtime and isinstance(op.get("metadata"), dict):
+                    meta_runtime = op["metadata"].get("runtime")
+        except Problem as exc:
+            if exc.status in (502, 503, 504):
+                reconciled = _try_reconcile_public_runtime(session, meta_runtime)
+                if reconciled is not None:
+                    logger.info("Reconciled Colab Public API runtime %s after transient %s", reconciled["endpoint"], exc.status)
+                    return {
+                        "endpoint": reconciled["endpoint"],
+                        "runtime_name": reconciled["runtime_name"],
+                        "url": reconciled["url"],
+                        "token": reconciled["token"],
+                        "expires_at": reconciled["expires_at"],
+                        "spec": dict(norm_spec),
+                    }
+                # Check operation status once before surfacing transport failure
+                try:
+                    polled = _public_api_request(session, "GET", f"/v1/{op_name.lstrip('/')}", timeout=(8, 20))
+                    if isinstance(polled, dict):
+                        op = polled
+                        continue
+                except Exception:
+                    pass
+            raise
+
+    if op.get("error"):
+        _raise_operation_error(op["error"], accelerator=norm_spec.get("accelerator") or "")
+
+    raw_runtime = op.get("response")
+    if not isinstance(raw_runtime, dict):
+        reconciled = _try_reconcile_public_runtime(session, meta_runtime)
+        if reconciled is None:
+            raise Problem(502, "Colab Public API 分配已完成但未返回运行时连接信息。", code="assign_failed")
+        parsed = reconciled
+    else:
+        parsed = _parse_public_runtime(raw_runtime)
+
+    if not parsed.get("endpoint") or not parsed.get("url") or not parsed.get("token"):
+        raise Problem(502, "Colab Public API 返回的运行时连接信息不完整。", code="assign_failed")
+
     return {
-        "endpoint": assigned.endpoint,
-        "url": proxy.url,
-        "token": proxy.token,
-        "expires_at": proxy.expires_at().isoformat(),
-        "spec": dict(spec),
+        "endpoint": parsed["endpoint"],
+        "runtime_name": parsed["runtime_name"],
+        "url": parsed["url"],
+        "token": parsed["token"],
+        "expires_at": parsed["expires_at"],
+        "spec": dict(norm_spec),
     }
 
 
-def list_runtimes(session, client_factory=None):
-    client = _make_client(session, client_factory)
+def list_runtimes(session):
     try:
-        items = _retry_transient(lambda: client.list_assignments())
+        data = _retry_transient(lambda: _public_api_request(session, "GET", "/v1beta/runtimes"))
+    except Problem as exc:
+        if exc.code in ("colab_api_not_enabled", "colab_api_project_required", "auth_expired"):
+            raise
+        raise Problem(exc.status, f"读取 Colab 活跃运行时失败：{exc}", code="list_runtimes_failed", detail=exc.detail) from exc
     except Exception as exc:
         status, msg, detail = _colab_error_info(exc)
         raise Problem(status, f"读取 Colab 活跃运行时失败：{msg}", code="list_runtimes_failed", detail=detail) from exc
-    result = []
-    for item in items:
-        summary = _assignment_summary(item)
-        summary["url"] = item.runtime_proxy_info.url
-        summary["token"] = item.runtime_proxy_info.token
-        result.append(summary)
-    return result
+    items = (data or {}).get("runtimes") if isinstance(data, dict) else []
+    return [_parse_public_runtime(item) for item in (items or []) if isinstance(item, dict)]
 
 
-def refresh_runtime_connection(session, endpoint, client_factory=None):
-    runtimes = list_runtimes(session, client_factory=client_factory)
+def refresh_runtime_connection(session, endpoint, *, runtime_name: str | None = None):
+    if isinstance(runtime_name, str) and runtime_name.startswith("runtimes/"):
+        raw = _retry_transient(
+            lambda: _public_api_request(session, "GET", f"/v1beta/{runtime_name}", allow_404=True)
+        )
+        if raw is None:
+            raise Problem(404, f"Colab 运行时 {endpoint} 已不存在或已被回收。", code="runtime_not_found")
+        parsed = _parse_public_runtime(raw)
+        return {
+            "endpoint": parsed["endpoint"] or endpoint,
+            "runtime_name": parsed["runtime_name"] or runtime_name,
+            "url": parsed["url"],
+            "token": parsed["token"],
+            "expires_at": parsed["expires_at"],
+        }
+
+    runtimes = list_runtimes(session)
     for item in runtimes:
-        if item["endpoint"] == endpoint:
+        if item["endpoint"] == endpoint or item.get("runtime_name") in (endpoint, f"runtimes/{endpoint}"):
             return {
                 "endpoint": item["endpoint"],
+                "runtime_name": item.get("runtime_name"),
                 "url": item["url"],
                 "token": item["token"],
                 "expires_at": item["expires_at"],
@@ -1116,10 +1697,10 @@ def keep_alive_runtime(session, endpoint, *, timeout=(5.0, 10.0)):
     ep = str(endpoint or "").strip()
     if not ep:
         return None
-    url = f"{Prod.domain.rstrip('/')}/tun/m/{quote(ep, safe='')}/keep-alive/"
+    url = f"{COLAB_DOMAIN.rstrip('/')}/tun/m/{quote(ep, safe='')}/keep-alive/"
     headers = {
         "X-Colab-Tunnel": "Google",
-        "X-Colab-Client-Agent": "colab-cli",
+        "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
         "Accept": "application/json",
     }
     try:
@@ -1139,20 +1720,30 @@ def keep_alive_runtime(session, endpoint, *, timeout=(5.0, 10.0)):
     return None
 
 
-def release_runtime(session, endpoint, client_factory=None):
-    client = _make_client(session, client_factory)
+def release_runtime(session, endpoint, *, runtime_name: str | None = None):
+    target_name = runtime_name if isinstance(runtime_name, str) and runtime_name.startswith("runtimes/") else None
+    if not target_name:
+        if isinstance(endpoint, str) and endpoint.startswith("runtimes/"):
+            target_name = endpoint
+        else:
+            current = list_runtimes(session)
+            for item in current:
+                if item["endpoint"] == endpoint or item.get("runtime_name") == f"runtimes/{endpoint}":
+                    target_name = item.get("runtime_name")
+                    break
+            if not target_name:
+                # Already absent on Colab Public API
+                return
+
     try:
-        _retry_transient(lambda: client.unassign(endpoint))
-    except ColabRequestError as exc:
-        status = getattr(exc.response, "status_code", None)
-        if status != 404:
-            err_status, msg, detail = _colab_error_info(exc)
-            raise Problem(
-                err_status if err_status >= 400 else 503,
-                f"释放 Colab 运行时 {endpoint} 失败：{msg}",
-                code="unassign_failed",
-                detail=detail,
-            ) from exc
+        _retry_transient(
+            lambda: _public_api_request(
+                session,
+                "DELETE",
+                f"/v1beta/{target_name}",
+                params={"allowMissing": "true"},
+            )
+        )
     except Exception as exc:
         err_status, msg, detail = _colab_error_info(exc)
         raise Problem(
@@ -1163,7 +1754,7 @@ def release_runtime(session, endpoint, client_factory=None):
         ) from exc
 
     try:
-        remaining = _retry_transient(lambda: client.list_assignments())
+        remaining = list_runtimes(session)
     except Exception as exc:
         err_status, msg, detail = _colab_error_info(exc)
         raise Problem(
@@ -1173,7 +1764,7 @@ def release_runtime(session, endpoint, client_factory=None):
             detail=detail,
         ) from exc
 
-    if any(item.endpoint == endpoint for item in remaining):
+    if any(item["endpoint"] == endpoint or item.get("runtime_name") == target_name for item in remaining):
         raise Problem(
             503,
             f"Colab 仍列出运行时 {endpoint}，释放尚未完成。",

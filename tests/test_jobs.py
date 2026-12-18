@@ -1619,7 +1619,7 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(jb["status"], "succeeded", jb.get("error"))
         self.assertEqual(jb["spec"]["accelerator"], "L4")
         self.assertEqual(tried, ["L4", "H100", "G4", "L4"])
-        self.assertTrue(any("412" in line and "G4" in line for line in jb["logs"]))
+        self.assertTrue(any(("concurrency quota" in line or "配额" in line) and "G4" in line for line in jb["logs"]))
 
         # 3. If ALL candidates return 412 (global account concurrency cap), fail cleanly with too_many_assignments
         def all_412(session, spec):
@@ -2170,6 +2170,153 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(row["endpoint"], "gpu-a100-console")
         self.assertEqual(self.backend.assign_calls, [], "must claim unassigned adopted A100 without allocating a second A100")
         self.assertEqual(self.queue.warm_runtimes["gpu-a100-console"]["notebook_id"], "nb-qwen4")
+
+    def test_queue_stops_after_max_assign_rounds_and_never_retries_denylisted_or_quota(self):
+        self.queue._max_assign_rounds = 3
+        attempts = {"n": 0}
+
+        def always_no_runtimes(session, spec):
+            attempts["n"] += 1
+            raise jobs.Problem(503, "暂无空闲算力", code="no_runtimes", detail="NO_RUNTIMES")
+
+        self.backend.assign_runtime = always_no_runtimes
+        stopped = self._wait(
+            self.queue.submit({
+                "model": "Qwen/Qwen3-8B",
+                "spec": self.spec,
+                "notebook_id": "nb-bounded",
+                "load_only": True,
+            })
+        )
+        self.assertEqual(stopped["status"], "failed")
+        self.assertEqual(stopped["error_code"], "no_runtimes")
+        self.assertEqual(attempts["n"], 3, "must cap retries at max_assign_rounds to prevent anti-abuse loops")
+        self.assertIn("3", stopped["error"])
+
+        for err_status, err_code in ((403, "account_denylisted"), (429, "insufficient_quota")):
+            with self.subTest(err_code=err_code):
+                calls = {"n": 0}
+
+                def hard_fail(session, spec, _st=err_status, _cd=err_code):
+                    calls["n"] += 1
+                    raise jobs.Problem(_st, f"hard stop {_cd}", code=_cd)
+
+                self.backend.assign_runtime = hard_fail
+                failed = self._wait(
+                    self.queue.submit({
+                        "model": "Qwen/Qwen3-8B",
+                        "spec": self.spec,
+                        "notebook_id": f"nb-{err_code}",
+                        "load_only": True,
+                    })
+                )
+                self.assertEqual(failed["status"], "failed")
+                self.assertEqual(failed["error_code"], err_code)
+                self.assertEqual(calls["n"], 1, f"{err_code} must fail immediately without retrying")
+
+    def test_queue_auto_adopts_live_web_ui_gpu_during_backoff_wait(self):
+        g4 = {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+        orig_account = self.backend.account
+        self.backend.account = lambda s: {**orig_account(s), "specs": [{"key": self.spec, "eligible": True}, {"key": g4, "eligible": True}]}
+        attempts = {"n": 0}
+        web_ui_gpu_ready = {"on": False}
+
+        def busy_assign(session, spec):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                web_ui_gpu_ready["on"] = True
+            raise jobs.Problem(503, "暂无空闲算力", code="no_runtimes")
+
+        orig_list = self.backend.list_runtimes
+
+        def list_with_web_ui_gpu(session):
+            items = list(orig_list(session))
+            if web_ui_gpu_ready["on"]:
+                items.append({
+                    "endpoint": "gpu-g4-webui-1",
+                    "runtime_name": "runtimes/r-webui-g4-1",
+                    "variant": "VARIANT_GPU",
+                    "accelerator": "G4",
+                    "shape": "SHAPE_STANDARD",
+                    "spec": dict(g4),
+                    "url": "https://8080-gpu-g4-webui-1.prod.r.colab.dev",
+                    "token": "tok-webui-g4",
+                    "expires_at": "2099-01-01T00:00:00+00:00",
+                })
+            return items
+
+        self.backend.assign_runtime = busy_assign
+        self.backend.list_runtimes = list_with_web_ui_gpu
+
+        row = self._wait(
+            self.queue.submit({
+                "model": "Qwen/Qwen3-8B",
+                "spec": g4,
+                "notebook_id": "nb-webui-adopt",
+                "load_only": True,
+            })
+        )
+        self.assertEqual(row["status"], "succeeded", row.get("error"))
+        self.assertEqual(row["endpoint"], "gpu-g4-webui-1")
+        self.assertEqual(row["runtime"], "runtimes/r-webui-g4-1")
+        self.assertEqual(attempts["n"], 1, "must immediately adopt Web UI GPU instead of retrying CreateRuntime again")
+        self.assertTrue(row["stages"]["allocate"].get("adopted_during_queue"))
+        self.assertEqual(self.queue.warm_runtimes["gpu-g4-webui-1"]["runtime_name"], "runtimes/r-webui-g4-1")
+        self.assertEqual(self.queue.warm_runtimes["gpu-g4-webui-1"]["notebook_id"], "nb-webui-adopt")
+
+    def test_public_api_runtime_name_persists_and_forwards_to_refresh_and_release(self):
+        seen_refresh = []
+        seen_release = []
+        orig_assign = self.backend.assign_runtime
+        orig_release = self.backend.release_runtime
+
+        def assign_with_rn(session, spec, *, cancel_event=None):
+            res = orig_assign(session, spec)
+            res["runtime_name"] = f"runtimes/r-pub-{res['endpoint']}"
+            return res
+
+        def refresh_with_rn(session, endpoint, *, runtime_name=None):
+            seen_refresh.append((endpoint, runtime_name))
+            return {
+                "endpoint": endpoint,
+                "runtime_name": runtime_name,
+                "url": f"https://{endpoint}.example",
+                "token": "tok-refreshed",
+                "expires_at": "2099-01-01T00:00:00+00:00",
+            }
+
+        def release_with_rn(session, endpoint, *, runtime_name=None):
+            seen_release.append((endpoint, runtime_name))
+            return orig_release(session, endpoint)
+
+        self.backend.assign_runtime = assign_with_rn
+        self.backend.refresh_runtime_connection = refresh_with_rn
+        self.backend.release_runtime = release_with_rn
+
+        started = self._wait(
+            self.queue.submit({
+                "model": "Qwen/Qwen3-8B",
+                "spec": self.spec,
+                "notebook_id": "nb-pub-rn",
+                "load_only": True,
+                "keep_alive_seconds": 600,
+            })
+        )
+        ep = started["endpoint"]
+        expected_rn = f"runtimes/r-pub-{ep}"
+        self.assertEqual(started["runtime"], expected_rn)
+        self.assertEqual(self.queue.warm_runtimes[ep]["runtime_name"], expected_rn)
+
+        # Force token expiry so next run triggers refresh_runtime_connection with runtime_name
+        with self.queue.changed:
+            self.queue.warm_runtimes[ep]["expires_at"] = "2000-01-01T00:00:00+00:00"
+        self._wait(self.queue.submit(self._body(notebook_id="nb-pub-rn", keep_alive_seconds=600)))
+        self.assertEqual(seen_refresh, [(ep, expected_rn)])
+
+        # Release forwards runtime_name to backend.release_runtime
+        rel = self.queue.release_active_runtime(endpoint=ep)
+        self.assertTrue(rel["released"])
+        self.assertEqual(seen_release, [(ep, expected_rn)])
 
 
 if __name__ == "__main__":
