@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.23"
+VERSION = "0.1.24"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -703,7 +703,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pi/status" and method == "GET":
             return self.send(200, pi.status())
         if path == "/api/pi/activity" and method == "GET":
-            return self.send(200, pi.get_activity())
+            req_nb_id = (query.get("notebook_id") or [None])[0]
+            return self.send(200, pi.get_activity(notebook_id=req_nb_id))
         if path == "/api/pi/steer" and method == "POST":
             body = self.body(MAX_INFER_BODY)
             studio_cfg = drive_mgr.get_settings()

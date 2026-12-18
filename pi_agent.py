@@ -220,6 +220,16 @@ def _parse_bridge_stdout(stdout: str) -> dict | None:
 _PI_EVENT_PREFIX = "PI_EVENT "
 _MAX_ACTIVITY_EVENTS = 80
 _MAX_PARTIAL_CHARS = 8000
+_MAX_TRACKED_SESSIONS = 32
+_GLOBAL_ACTIVITY_KEY = "__global__"
+
+
+def _session_key(target_id: str | None) -> str:
+    if isinstance(target_id, str):
+        clean = target_id.strip()
+        if clean and clean != "studio-global":
+            return clean
+    return _GLOBAL_ACTIVITY_KEY
 
 
 def _run_embedded_bridge(
@@ -799,12 +809,38 @@ class PiAssistant:
         self.timeout: float | None = _resolve_chat_timeout(timeout)
         self._activity_lock = threading.Lock()
         self._control_lock = threading.Lock()
-        self._active_control: dict | None = None
-        self._injected_messages: list[str] = []
+        self._session_locks_guard = threading.Lock()
+        self._session_locks: dict[str, threading.Lock] = {}
+        self._active_controls: dict[str, dict] = {}
+        self._injected_messages_by_key: dict[str, list[str]] = {}
         self._activity_locale: str = "en"
-        self._activity: dict = {
+        self._activities: dict[str, dict] = {}
+        self._last_activity_key: str | None = None
+
+    def _acquire_session_lock(self, key: str, locale: str = "en") -> threading.Lock:
+        with self._session_locks_guard:
+            lock = self._session_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[key] = lock
+        if not lock.acquire(blocking=False):
+            lang = normalize_locale(locale)
+            raise Problem(
+                409,
+                "当前会话的 Pi Agent 正在执行中，请直接在对话框插话或等待完成。"
+                if lang == "zh"
+                else "A Pi Agent run is already active for this session; steer mid-run or wait for it to finish.",
+                code="pi_session_busy",
+            )
+        return lock
+
+    @staticmethod
+    def _empty_activity(target_id: str | None = None) -> dict:
+        return {
             "running": False,
-            "target_id": None,
+            "can_steer": False,
+            "target_id": target_id,
+            "notebook_id": target_id,
             "label": "",
             "started_at": None,
             "finished_at": None,
@@ -813,31 +849,61 @@ class PiAssistant:
             "error": None,
         }
 
-    def get_activity(self) -> dict:
+    def get_activity(self, notebook_id: str | None = None) -> dict:
         with self._control_lock:
-            can_steer = self._active_control is not None
+            active_ctrl_keys = set(self._active_controls.keys())
         with self._activity_lock:
-            return {
-                "running": bool(self._activity["running"]),
-                "can_steer": can_steer,
-                "target_id": self._activity["target_id"],
-                "notebook_id": self._activity["target_id"],
-                "label": self._activity["label"],
-                "started_at": self._activity["started_at"],
-                "finished_at": self._activity["finished_at"],
-                "events": list(self._activity["events"]),
-                "partial_text": self._activity["partial_text"],
-                "error": self._activity["error"],
-            }
+            sessions_map: dict[str, dict] = {}
+            running_sessions: list[str] = []
+            for k, act in self._activities.items():
+                is_running = bool(act["running"])
+                snap = {
+                    "running": is_running,
+                    "can_steer": k in active_ctrl_keys,
+                    "target_id": act["target_id"],
+                    "notebook_id": act["target_id"],
+                    "label": act["label"],
+                    "started_at": act["started_at"],
+                    "finished_at": act["finished_at"],
+                    "events": list(act["events"]),
+                    "partial_text": act["partial_text"],
+                    "error": act["error"],
+                }
+                sessions_map[k] = snap
+                if is_running:
+                    running_sessions.append(k)
 
-    def _begin_activity(self, target_id: str | None, label: str, *, locale: str = "en") -> None:
+            if notebook_id is not None:
+                req_key = _session_key(notebook_id)
+                target_id = None if req_key == _GLOBAL_ACTIVITY_KEY else req_key
+                primary = dict(sessions_map.get(req_key) or self._empty_activity(target_id))
+            else:
+                primary_key = None
+                if self._last_activity_key and self._last_activity_key in running_sessions:
+                    primary_key = self._last_activity_key
+                elif running_sessions:
+                    primary_key = running_sessions[-1]
+                elif self._last_activity_key and self._last_activity_key in sessions_map:
+                    primary_key = self._last_activity_key
+                primary = dict(sessions_map[primary_key]) if primary_key else self._empty_activity(None)
+
+        primary["sessions"] = sessions_map
+        primary["running_sessions"] = running_sessions
+        primary["any_running"] = bool(running_sessions)
+        return primary
+
+    def _begin_activity(self, target_id: str | None, label: str, *, locale: str = "en") -> str:
+        key = _session_key(target_id)
+        norm_target = None if key == _GLOBAL_ACTIVITY_KEY else key
         now = datetime.now().strftime("%H:%M:%S")
         lang = normalize_locale(locale)
         with self._activity_lock:
             self._activity_locale = lang
-            self._activity = {
+            self._last_activity_key = key
+            self._activities[key] = {
                 "running": True,
-                "target_id": target_id,
+                "target_id": norm_target,
+                "locale": lang,
                 "label": _redact(label)[:120],
                 "started_at": now,
                 "finished_at": None,
@@ -845,28 +911,45 @@ class PiAssistant:
                 "partial_text": "",
                 "error": None,
             }
+            if len(self._activities) > _MAX_TRACKED_SESSIONS:
+                for old_k in list(self._activities.keys()):
+                    if old_k != key and not self._activities[old_k].get("running"):
+                        self._activities.pop(old_k, None)
+                        if len(self._activities) <= _MAX_TRACKED_SESSIONS:
+                            break
+        return key
 
-    def _push_activity(self, kind: str, text: str) -> None:
+    def _push_activity(self, key: str, kind: str, text: str) -> None:
         cleaned = _redact(str(text or "")).strip()
         if not cleaned:
             return
         now = datetime.now().strftime("%H:%M:%S")
         with self._activity_lock:
-            events = self._activity["events"]
+            act = self._activities.get(key)
+            if act is None:
+                return
+            events = act["events"]
             events.append({"kind": kind, "text": cleaned[:300], "time": now})
             if len(events) > _MAX_ACTIVITY_EVENTS:
                 del events[:-_MAX_ACTIVITY_EVENTS]
 
-    def _handle_bridge_event(self, ev: dict) -> None:
+    def _handle_bridge_event(self, key: str, ev: dict) -> None:
         etype = ev.get("type")
-        lang = self._activity_locale
+        with self._activity_lock:
+            act = self._activities.get(key)
+            if act is None:
+                return
+            lang = act.get("locale") or self._activity_locale
         if etype == "delta":
             chunk = str(ev.get("text") or "")
             if not chunk:
                 return
             with self._activity_lock:
-                combined = self._activity["partial_text"] + chunk
-                self._activity["partial_text"] = _redact(combined)[-_MAX_PARTIAL_CHARS:]
+                act = self._activities.get(key)
+                if act is None:
+                    return
+                combined = act["partial_text"] + chunk
+                act["partial_text"] = _redact(combined)[-_MAX_PARTIAL_CHARS:]
         elif etype == "tool_start":
             tool = str(ev.get("tool") or "")
             detail = str(ev.get("detail") or "").strip()
@@ -874,41 +957,44 @@ class PiAssistant:
                 msg = f"调用 {tool}：{detail}" if detail else f"调用 {tool}"
             else:
                 msg = f"Calling {tool}: {detail}" if detail else f"Calling {tool}"
-            self._push_activity("tool_start", msg)
+            self._push_activity(key, "tool_start", msg)
         elif etype == "tool_end":
             tool = str(ev.get("tool") or "")
             if ev.get("ok") is False:
                 err = str(ev.get("error") or ("失败" if lang == "zh" else "failed"))
                 msg = f"{tool} 失败：{err}" if lang == "zh" else f"{tool} failed: {err}"
-                self._push_activity("tool_error", msg)
+                self._push_activity(key, "tool_error", msg)
             else:
                 msg = f"{tool} 完成" if lang == "zh" else f"{tool} done"
-                self._push_activity("tool_end", msg)
+                self._push_activity(key, "tool_end", msg)
         elif etype == "status":
             code = ev.get("code")
             if code == "model_connected" and ev.get("model"):
                 model_ref = str(ev.get("model"))
                 msg = f"已连接模型 {model_ref}" if lang == "zh" else f"Connected to {model_ref}"
-                self._push_activity("status", msg)
+                self._push_activity(key, "status", msg)
             elif code == "retry" and ev.get("attempt") is not None:
                 att = ev.get("attempt")
                 mx = ev.get("max_attempts")
                 msg = f"请求重试 {att}/{mx}" if lang == "zh" else f"Retrying request {att}/{mx}"
-                self._push_activity("status", msg)
+                self._push_activity(key, "status", msg)
             else:
-                self._push_activity("status", str(ev.get("text") or ""))
+                self._push_activity(key, "status", str(ev.get("text") or ""))
 
-    def _end_activity(self, *, error: str | None = None) -> None:
+    def _end_activity(self, key: str, *, error: str | None = None) -> None:
         now = datetime.now().strftime("%H:%M:%S")
         with self._activity_lock:
-            lang = self._activity_locale
-            self._activity["running"] = False
-            self._activity["finished_at"] = now
+            act = self._activities.get(key)
+            if act is None:
+                return
+            lang = act.get("locale") or self._activity_locale
+            act["running"] = False
+            act["finished_at"] = now
             if error:
-                self._activity["error"] = _redact(error)[:400]
-                self._activity["events"].append({"kind": "error", "text": _redact(error)[:300], "time": now})
+                act["error"] = _redact(error)[:400]
+                act["events"].append({"kind": "error", "text": _redact(error)[:300], "time": now})
             else:
-                self._activity["events"].append({"kind": "done", "text": "完成" if lang == "zh" else "Done", "time": now})
+                act["events"].append({"kind": "done", "text": "完成" if lang == "zh" else "Done", "time": now})
 
     def _stored_chat_timeout(self) -> tuple[bool, float | None]:
         settings_path = self.agent_dir / "settings.json"
@@ -975,12 +1061,12 @@ class PiAssistant:
             _raise_bridge_error(res)
         return res
 
-    def _set_active_control(self, session_id: str, target_id: str | None, send_fn) -> None:
+    def _set_active_control(self, key: str, session_id: str, target_id: str | None, send_fn) -> None:
         with self._control_lock:
             if send_fn is None:
-                self._active_control = None
+                self._active_controls.pop(key, None)
             else:
-                self._active_control = {
+                self._active_controls[key] = {
                     "session_id": session_id,
                     "target_id": target_id,
                     "send": send_fn,
@@ -1009,22 +1095,44 @@ class PiAssistant:
 
         norm_mode = "follow_up" if str(mode or "").strip().lower() in ("follow_up", "followup", "queue") else "steer"
         with self._control_lock:
-            ctrl = self._active_control
-            if ctrl is None:
-                raise Problem(
-                    409,
-                    "当前没有正在执行的 Pi Agent 会话。" if lang == "zh" else "No active Pi Agent run to steer.",
-                    code="pi_not_running",
-                )
+            if notebook_id:
+                ctrl_key = _session_key(notebook_id)
+                ctrl = self._active_controls.get(ctrl_key)
+                if ctrl is None:
+                    if self._active_controls:
+                        raise Problem(
+                            409,
+                            "当前运行中的 Pi 会话属于另一个 Notebook。"
+                            if lang == "zh"
+                            else "The active Pi run belongs to a different Notebook.",
+                            code="pi_session_mismatch",
+                        )
+                    raise Problem(
+                        409,
+                        "当前没有正在执行的 Pi Agent 会话。" if lang == "zh" else "No active Pi Agent run to steer.",
+                        code="pi_not_running",
+                    )
+            else:
+                ctrl_key = _GLOBAL_ACTIVITY_KEY
+                ctrl = self._active_controls.get(ctrl_key)
+                if ctrl is None:
+                    if len(self._active_controls) == 1:
+                        ctrl_key, ctrl = next(iter(self._active_controls.items()))
+                    elif len(self._active_controls) > 1:
+                        raise Problem(
+                            400,
+                            "当前有多个正在运行的 Pi 会话，请指定目标 Notebook。"
+                            if lang == "zh"
+                            else "Multiple Pi sessions are active; specify notebook_id.",
+                            code="pi_notebook_required",
+                        )
+                    else:
+                        raise Problem(
+                            409,
+                            "当前没有正在执行的 Pi Agent 会话。" if lang == "zh" else "No active Pi Agent run to steer.",
+                            code="pi_not_running",
+                        )
             active_target = ctrl.get("target_id")
-            if notebook_id and active_target and notebook_id != active_target:
-                raise Problem(
-                    409,
-                    "当前运行中的 Pi 会话属于另一个 Notebook。"
-                    if lang == "zh"
-                    else "The active Pi run belongs to a different Notebook.",
-                    code="pi_session_mismatch",
-                )
             send_fn = ctrl["send"]
 
         full_text = (
@@ -1045,7 +1153,7 @@ class PiAssistant:
             f"[Attachments: {', '.join(attachment_names)}]\n{cleaned}" if attachment_names else cleaned
         )
         with self._control_lock:
-            self._injected_messages.append(history_entry)
+            self._injected_messages_by_key.setdefault(ctrl_key, []).append(history_entry)
         return {
             "ok": True,
             "queued": True,
@@ -1054,20 +1162,17 @@ class PiAssistant:
         }
 
     def abort(self, *, notebook_id: str | None = None, locale: str | None = None) -> dict:
-        lang = normalize_locale(locale or self._activity_locale)
+        ctrl_key = _session_key(notebook_id)
         with self._control_lock:
-            ctrl = self._active_control
+            ctrl = self._active_controls.get(ctrl_key)
             if ctrl is None:
-                return {"ok": True, "aborted": False, "running": False}
+                return {
+                    "ok": True,
+                    "aborted": False,
+                    "running": False,
+                    "notebook_id": None if ctrl_key == _GLOBAL_ACTIVITY_KEY else ctrl_key,
+                }
             active_target = ctrl.get("target_id")
-            if notebook_id and active_target and notebook_id != active_target:
-                raise Problem(
-                    409,
-                    "当前运行中的 Pi 会话属于另一个 Notebook。"
-                    if lang == "zh"
-                    else "The active Pi run belongs to a different Notebook.",
-                    code="pi_session_mismatch",
-                )
             send_fn = ctrl["send"]
         sent = send_fn({"cmd": "abort"})
         return {"ok": True, "aborted": bool(sent), "notebook_id": active_target}
@@ -1195,11 +1300,12 @@ class PiAssistant:
             }
 
         target_id = None if session_id == "studio-global" else session_id
+        act_key = _session_key(target_id)
         res = self._call_bridge(
             payload,
             timeout=_UNSET,
-            on_event=self._handle_bridge_event,
-            control_hook=lambda fn: self._set_active_control(session_id, target_id, fn),
+            on_event=lambda ev: self._handle_bridge_event(act_key, ev),
+            control_hook=lambda fn: self._set_active_control(act_key, session_id, target_id, fn),
         )
         text = str(res.get("text") or "").strip()
         if not text:
@@ -1239,30 +1345,38 @@ class PiAssistant:
         parts.append("User Message:\n" + cleaned_message)
         user_prompt = "\n\n".join(parts)
 
-        with self._control_lock:
-            self._injected_messages = []
-        self._begin_activity(
-            None,
-            f"Handling: {cleaned_message[:60]}" if lang == "en" else f"处理请求：{cleaned_message[:60]}",
-            locale=lang,
-        )
+        sess_lock = self._acquire_session_lock(_GLOBAL_ACTIVITY_KEY, lang)
         try:
-            raw_text, res = self._invoke_chat(
-                "studio-global",
-                _build_system_prompt(lang, allow_gpu_test=auto_gpu_test),
-                user_prompt,
-                provider=provider,
-                model=model,
-                thinking_level=thinking_level,
-                studio_api=studio_api,
-                images=images or None,
+            with self._control_lock:
+                self._injected_messages_by_key[_GLOBAL_ACTIVITY_KEY] = []
+            act_key = self._begin_activity(
+                None,
+                f"Handling: {cleaned_message[:60]}" if lang == "en" else f"处理请求：{cleaned_message[:60]}",
                 locale=lang,
-                allow_gpu_test=auto_gpu_test,
             )
-        except Exception as exc:
-            self._end_activity(error=str(exc))
-            raise
-        self._end_activity()
+            try:
+                raw_text, res = self._invoke_chat(
+                    "studio-global",
+                    _build_system_prompt(lang, allow_gpu_test=auto_gpu_test),
+                    user_prompt,
+                    provider=provider,
+                    model=model,
+                    thinking_level=thinking_level,
+                    studio_api=studio_api,
+                    images=images or None,
+                    locale=lang,
+                    allow_gpu_test=auto_gpu_test,
+                )
+            except Exception as exc:
+                self._end_activity(act_key, error=str(exc))
+                raise
+            finally:
+                with self._control_lock:
+                    self._active_controls.pop(act_key, None)
+                    self._injected_messages_by_key.pop(act_key, None)
+            self._end_activity(act_key)
+        finally:
+            sess_lock.release()
         created_ids = list(res.get("created_notebook_ids") or [])
         updated_ids = list(res.get("updated_notebook_ids") or [])
         deleted_ids = list(res.get("deleted_notebook_ids") or [])
@@ -1315,174 +1429,201 @@ class PiAssistant:
         if len(cleaned_message.encode("utf-8")) > _MAX_MESSAGE_BYTES:
             raise Problem(400, "对话内容不能超过 32 KiB。", code="message_too_large")
 
-        with self._control_lock:
-            self._injected_messages = []
         nb = self.store.get(nb_id)
-        self._begin_activity(
-            nb_id,
-            f"Processing: {cleaned_message[:60]}" if lang == "en" else f"处理：{cleaned_message[:60]}",
-            locale=lang,
-        )
+        act_key = _session_key(nb_id)
+        sess_lock = self._acquire_session_lock(act_key, lang)
         try:
-            resolved_docs = model_docs
-            doc_warning: str | None = None
-            if resolved_docs is None and self.doc_fetcher is not None:
-                hint = extract_hf_repo_hint(cleaned_message)
-                target = hint
-                if not target and fetch_model_docs:
-                    nb_model = str(nb.get("model") or "").strip()
-                    if nb_model and ("/" in nb_model or extract_hf_repo_hint(nb_model)):
-                        target = nb_model
-                if target:
-                    self._push_activity("status", f"Fetching model docs: {target}" if lang == "en" else f"拉取模型文档：{target}")
-                    try:
-                        resolved_docs = self.doc_fetcher(target)
-                        self._push_activity("status", "Model docs loaded" if lang == "en" else "模型文档已读取")
-                    except Exception as exc:
-                        doc_warning = (
-                            f"Failed to fetch model docs: {_redact(str(exc))}"
-                            if lang == "en"
-                            else f"模型文档拉取失败：{_redact(str(exc))}"
-                        )
-                        self._push_activity("status", doc_warning)
-
-            sys_prompt = _build_system_prompt(lang, allow_gpu_test=auto_gpu_test)
-            user_prompt = _build_user_prompt(
-                nb,
-                cleaned_message,
-                model_docs=resolved_docs,
-                doc_warning=doc_warning,
-                job_context=job_context,
-                attachment_blocks=attachment_blocks or None,
-            )
-
-            raw_text, res = self._invoke_chat(
+            with self._control_lock:
+                self._injected_messages_by_key[act_key] = []
+            self._begin_activity(
                 nb_id,
-                sys_prompt,
-                user_prompt,
-                provider=provider,
-                model=model,
-                thinking_level=thinking_level,
-                studio_api=studio_api,
-                images=images or None,
+                f"Processing: {cleaned_message[:60]}" if lang == "en" else f"处理：{cleaned_message[:60]}",
                 locale=lang,
-                allow_gpu_test=auto_gpu_test,
             )
             try:
-                assistant_msg, patch = extract_notebook_json(raw_text)
-                if patch is not None:
-                    self._push_activity("status", "Validating scripts & UI config" if lang == "en" else "校验脚本与 UI 配置")
-                    self.store.validate_patch(nb, patch)
-            except (ValueError, Problem) as first_err:
-                self._push_activity("status", f"Validation failed, retrying: {first_err}" if lang == "en" else f"校验未通过，自动修正：{first_err}")
-                err_detail = first_err.detail if isinstance(first_err, Problem) and first_err.detail else str(first_err)
-                repair_prompt = (
-                    "The generated notebook-json failed validation:\n"
-                    f"{first_err}\n"
-                    f"Detail: {err_detail}\n\n"
-                    "Please fix the error above and either output a valid ```notebook-json ... ``` block or call `update_notebook` directly."
+                resolved_docs = model_docs
+                doc_warning: str | None = None
+                if resolved_docs is None and self.doc_fetcher is not None:
+                    hint = extract_hf_repo_hint(cleaned_message)
+                    target = hint
+                    if not target and fetch_model_docs:
+                        nb_model = str(nb.get("model") or "").strip()
+                        if nb_model and ("/" in nb_model or extract_hf_repo_hint(nb_model)):
+                            target = nb_model
+                    if target:
+                        self._push_activity(
+                            act_key,
+                            "status",
+                            f"Fetching model docs: {target}" if lang == "en" else f"拉取模型文档：{target}",
+                        )
+                        try:
+                            resolved_docs = self.doc_fetcher(target)
+                            self._push_activity(act_key, "status", "Model docs loaded" if lang == "en" else "模型文档已读取")
+                        except Exception as exc:
+                            doc_warning = (
+                                f"Failed to fetch model docs: {_redact(str(exc))}"
+                                if lang == "en"
+                                else f"模型文档拉取失败：{_redact(str(exc))}"
+                            )
+                            self._push_activity(act_key, "status", doc_warning)
+
+                sys_prompt = _build_system_prompt(lang, allow_gpu_test=auto_gpu_test)
+                user_prompt = _build_user_prompt(
+                    nb,
+                    cleaned_message,
+                    model_docs=resolved_docs,
+                    doc_warning=doc_warning,
+                    job_context=job_context,
+                    attachment_blocks=attachment_blocks or None,
                 )
-                repair_text, res = self._invoke_chat(
+
+                raw_text, res = self._invoke_chat(
                     nb_id,
                     sys_prompt,
-                    repair_prompt,
+                    user_prompt,
                     provider=provider,
                     model=model,
                     thinking_level=thinking_level,
                     studio_api=studio_api,
+                    images=images or None,
                     locale=lang,
                     allow_gpu_test=auto_gpu_test,
                 )
                 try:
-                    assistant_msg, patch = extract_notebook_json(repair_text)
-                    tool_mutated = bool(res.get("created_notebook_ids") or res.get("updated_notebook_ids"))
-                    if patch is None and not tool_mutated:
-                        raise ValueError("修复回复中缺少 notebook-json 代码块。")
+                    assistant_msg, patch = extract_notebook_json(raw_text)
                     if patch is not None:
+                        self._push_activity(act_key, "status", "Validating scripts & UI config" if lang == "en" else "校验脚本与 UI 配置")
                         self.store.validate_patch(nb, patch)
-                except (ValueError, Problem) as second_err:
-                    detail = second_err.detail if isinstance(second_err, Problem) and second_err.detail else str(second_err)
-                    raise Problem(
-                        502,
-                        f"Pi Agent 生成的配置校验失败：{second_err}",
-                        code="pi_invalid_recipe",
-                        detail=_redact(detail),
-                    ) from second_err
-
-            created_ids = list(res.get("created_notebook_ids") or [])
-            updated_ids = list(res.get("updated_notebook_ids") or [])
-            deleted_ids = list(res.get("deleted_notebook_ids") or [])
-            tool_mutated = bool(created_ids or updated_ids or deleted_ids)
-            updated = (patch is not None) or tool_mutated
-            if patch is not None and nb_id not in deleted_ids:
-                self.store.update(nb_id, patch)
-                if not assistant_msg:
-                    assistant_msg = "Updated Notebook configuration." if lang == "en" else "已更新 Notebook 配置。"
-
-            if nb_id not in deleted_ids:
-                effective_nb_id = nb_id
-            elif created_ids:
-                effective_nb_id = created_ids[-1]
-            else:
-                effective_nb_id = None
-
-            if effective_nb_id and effective_nb_id != nb_id:
-                old_sess = self.agent_dir / "sessions" / f"{nb_id}.jsonl"
-                new_sess = self.agent_dir / "sessions" / f"{effective_nb_id}.jsonl"
-                if old_sess.is_file() and not new_sess.exists():
+                except (ValueError, Problem) as first_err:
+                    self._push_activity(
+                        act_key,
+                        "status",
+                        f"Validation failed, retrying: {first_err}" if lang == "en" else f"校验未通过，自动修正：{first_err}",
+                    )
+                    err_detail = first_err.detail if isinstance(first_err, Problem) and first_err.detail else str(first_err)
+                    repair_prompt = (
+                        "The generated notebook-json failed validation:\n"
+                        f"{first_err}\n"
+                        f"Detail: {err_detail}\n\n"
+                        "Please fix the error above and either output a valid ```notebook-json ... ``` block or call `update_notebook` directly."
+                    )
+                    repair_text, res = self._invoke_chat(
+                        nb_id,
+                        sys_prompt,
+                        repair_prompt,
+                        provider=provider,
+                        model=model,
+                        thinking_level=thinking_level,
+                        studio_api=studio_api,
+                        locale=lang,
+                        allow_gpu_test=auto_gpu_test,
+                    )
                     try:
-                        os.replace(old_sess, new_sess)
-                    except OSError:
-                        pass
+                        assistant_msg, patch = extract_notebook_json(repair_text)
+                        tool_mutated = bool(res.get("created_notebook_ids") or res.get("updated_notebook_ids"))
+                        if patch is None and not tool_mutated:
+                            raise ValueError("修复回复中缺少 notebook-json 代码块。")
+                        if patch is not None:
+                            self.store.validate_patch(nb, patch)
+                    except (ValueError, Problem) as second_err:
+                        detail = second_err.detail if isinstance(second_err, Problem) and second_err.detail else str(second_err)
+                        raise Problem(
+                            502,
+                            f"Pi Agent 生成的配置校验失败：{second_err}",
+                            code="pi_invalid_recipe",
+                            detail=_redact(detail),
+                        ) from second_err
 
-            if effective_nb_id:
-                try:
-                    history_user_text = (
-                        f"[Attachments: {', '.join(attachment_names)}]\n{cleaned_message}"
-                        if attachment_names
-                        else cleaned_message
-                    )
-                    self.store.append_chat(effective_nb_id, "user", history_user_text)
+                created_ids = list(res.get("created_notebook_ids") or [])
+                updated_ids = list(res.get("updated_notebook_ids") or [])
+                deleted_ids = list(res.get("deleted_notebook_ids") or [])
+                tool_mutated = bool(created_ids or updated_ids or deleted_ids)
+                updated = (patch is not None) or tool_mutated
+                if patch is not None and nb_id not in deleted_ids:
+                    self.store.update(nb_id, patch)
+                    if not assistant_msg:
+                        assistant_msg = "Updated Notebook configuration." if lang == "en" else "已更新 Notebook 配置。"
+
+                if nb_id not in deleted_ids:
+                    effective_nb_id = nb_id
+                elif created_ids:
+                    effective_nb_id = created_ids[-1]
+                else:
+                    effective_nb_id = None
+
+                if effective_nb_id and effective_nb_id != nb_id:
+                    old_sess = self.agent_dir / "sessions" / f"{nb_id}.jsonl"
+                    new_sess = self.agent_dir / "sessions" / f"{effective_nb_id}.jsonl"
+                    if old_sess.is_file() and not new_sess.exists():
+                        try:
+                            os.replace(old_sess, new_sess)
+                        except OSError:
+                            pass
+
+                if effective_nb_id:
+                    try:
+                        history_user_text = (
+                            f"[Attachments: {', '.join(attachment_names)}]\n{cleaned_message}"
+                            if attachment_names
+                            else cleaned_message
+                        )
+                        self.store.append_chat(effective_nb_id, "user", history_user_text)
+                        with self._control_lock:
+                            injected_copy = list(self._injected_messages_by_key.pop(act_key, []))
+                        for extra_user_msg in injected_copy:
+                            self.store.append_chat(effective_nb_id, "user", extra_user_msg)
+                        latest_nb = self.store.append_chat(
+                            effective_nb_id, "assistant", assistant_msg, updated_notebook=updated
+                        )
+                    except Problem:
+                        latest_nb = None
+                else:
                     with self._control_lock:
-                        injected_copy = list(self._injected_messages)
-                        self._injected_messages = []
-                    for extra_user_msg in injected_copy:
-                        self.store.append_chat(effective_nb_id, "user", extra_user_msg)
-                    latest_nb = self.store.append_chat(
-                        effective_nb_id, "assistant", assistant_msg, updated_notebook=updated
-                    )
-                except Problem:
+                        self._injected_messages_by_key.pop(act_key, None)
                     latest_nb = None
-            else:
-                with self._control_lock:
-                    self._injected_messages = []
-                latest_nb = None
 
-            self._end_activity()
-            active_id = created_ids[-1] if created_ids else effective_nb_id
-            return {
-                "assistant_message": assistant_msg,
-                "notebook": latest_nb,
-                "active_notebook_id": active_id,
-                "updated": updated,
-                "created_notebook_ids": created_ids,
-                "updated_notebook_ids": updated_ids,
-                "deleted_notebook_ids": deleted_ids,
-                "tool_calls": list(res.get("tool_calls") or []),
-                "chat_history": latest_nb["chat_history"] if latest_nb else [],
-                "session_file": res.get("session_file"),
-                "model": res.get("model"),
-                "provider": res.get("provider"),
-                "warning": doc_warning,
-            }
-        except Exception as exc:
-            self._end_activity(error=str(exc))
-            raise
+                self._end_activity(act_key)
+                active_id = created_ids[-1] if created_ids else effective_nb_id
+                return {
+                    "assistant_message": assistant_msg,
+                    "notebook": latest_nb,
+                    "active_notebook_id": active_id,
+                    "updated": updated,
+                    "created_notebook_ids": created_ids,
+                    "updated_notebook_ids": updated_ids,
+                    "deleted_notebook_ids": deleted_ids,
+                    "tool_calls": list(res.get("tool_calls") or []),
+                    "chat_history": latest_nb["chat_history"] if latest_nb else [],
+                    "session_file": res.get("session_file"),
+                    "model": res.get("model"),
+                    "provider": res.get("provider"),
+                    "warning": doc_warning,
+                }
+            except Exception as exc:
+                self._end_activity(act_key, error=str(exc))
+                raise
+            finally:
+                with self._control_lock:
+                    self._active_controls.pop(act_key, None)
+                    self._injected_messages_by_key.pop(act_key, None)
+        finally:
+            sess_lock.release()
 
     def reset_session(self, nb_id: str) -> dict:
         self.store.get(nb_id)
+        key = _session_key(nb_id)
+        with self._activity_lock:
+            is_running = bool((self._activities.get(key) or {}).get("running"))
+        if is_running:
+            raise Problem(
+                409,
+                "当前 Notebook 的 Pi 会话正在运行，请先停止该会话后再清空对话。",
+                code="pi_session_busy",
+            )
         self._call_bridge(
             {"cmd": "reset-session", "agent_dir": str(self.agent_dir), "session_id": nb_id},
             timeout=self._control_timeout(),
         )
+        with self._activity_lock:
+            self._activities.pop(key, None)
         return self.store.reset_chat(nb_id)

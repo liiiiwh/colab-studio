@@ -1487,18 +1487,12 @@
     let fileSeq = 0;
     let onFixWithPi = null;
     let piCatalog = null;
-    let chatBusy = false;
     let globalChatHistory = [];
     const piActivityByNb = new Map();
-    let activePiActivityKey = null;
-    let piDetachedSession = false;
+    const piRunsByKey = new Map();
     let pendingAdaptSession = null;
+    let viewingAdaptSession = false;
     let piActivityTimer = null;
-    let pendingChatPrompt = "";
-    let pendingChatKey = null;
-    let pendingSteeredMessages = [];
-    let piAborting = false;
-    let piSteering = false;
     const chatErrorsByNb = new Map();
     let chatAttachments = [];
     let quickAttachments = [];
@@ -3988,7 +3982,7 @@
       const rowModels = filtered.map((nb) => {
         const nbRt = getWarmRuntimeForNotebook(runtimeState, nb);
         const nbActiveJob = jobsList.find((j) => j.notebook_id === nb.id && isJobActive(j));
-        const isPiActiveHere = Boolean(chatBusy && activePiActivityKey === nb.id);
+        const isPiActiveHere = isSessionBusy(nb.id);
         const isStarting = Boolean(!nbRt && (nbActiveJob || startingNotebookIds.has(nb.id)));
         const gpuShort = nbRt ? formatGpuShortLabel(nbRt.gpu, nbRt.spec) : "";
         const gpuFull = nbRt ? formatGpuLabel(nbRt.gpu, nbRt.spec) : "";
@@ -6515,6 +6509,62 @@
       }
     }
 
+    function getCurrentChatSessionKey() {
+      if (viewingAdaptSession && pendingAdaptSession) {
+        return pendingAdaptSession.key;
+      }
+      return activeNotebook?.id || "__global__";
+    }
+
+    function getPiRun(key) {
+      return piRunsByKey.get(key) || null;
+    }
+
+    function isSessionBusy(key) {
+      return Boolean(piRunsByKey.get(key)?.running);
+    }
+
+    function hasAnyPiRun() {
+      for (const run of piRunsByKey.values()) {
+        if (run?.running) return true;
+      }
+      return false;
+    }
+
+    function getPiSessionTargetNotebookId(key) {
+      if (!key || key === "__global__") return null;
+      if (key === "__auto_adapt__") {
+        return piRunsByKey.get(key)?.resolvedNotebookId || null;
+      }
+      return key;
+    }
+
+    function extractPiActivitySessions(data) {
+      const map = new Map();
+      if (!data || typeof data !== "object") return map;
+      if (data.sessions && typeof data.sessions === "object" && !Array.isArray(data.sessions)) {
+        for (const [k, snap] of Object.entries(data.sessions)) {
+          if (snap && typeof snap === "object") {
+            const normKey = k === "studio-global" ? "__global__" : k;
+            map.set(normKey, snap);
+          }
+        }
+        return map;
+      }
+      // Legacy single-session response shape (e.g. older mocks)
+      const explicitId = data.notebook_id || data.target_id || null;
+      let fallbackKey = explicitId;
+      if (!fallbackKey) {
+        const activeKeys = [];
+        for (const [k, r] of piRunsByKey.entries()) {
+          if (r?.running) activeKeys.push(k);
+        }
+        fallbackKey = activeKeys.length === 1 ? activeKeys[0] : "__global__";
+      }
+      map.set(fallbackKey, data);
+      return map;
+    }
+
     function stopPiActivityPoll() {
       if (piActivityTimer !== null) {
         cancelTimeout(piActivityTimer);
@@ -6524,44 +6574,75 @@
 
     function schedulePiActivityPoll() {
       stopPiActivityPoll();
-      if (destroyed || !chatBusy) return;
+      if (destroyed || !hasAnyPiRun()) return;
       piActivityTimer = scheduleTimeout(async () => {
         piActivityTimer = null;
-        if (destroyed || !chatBusy) return;
+        if (destroyed || !hasAnyPiRun()) return;
         try {
           const data = await api("pi/activity");
           if (data && typeof data === "object") {
-            const isAdaptKey = Boolean(pendingAdaptSession && activePiActivityKey === pendingAdaptSession.key);
-            const resolvedKey = isAdaptKey
-              ? (data.running ? pendingAdaptSession.key : data.notebook_id || pendingAdaptSession.key)
-              : data.notebook_id || activePiActivityKey || activeNotebook?.id || "__global__";
-            if (isAdaptKey && !data.running && resolvedKey !== pendingAdaptSession.key) {
-              piActivityByNb.delete(pendingAdaptSession.key);
-            }
-            piActivityByNb.set(resolvedKey, data);
+            const sessionsMap = extractPiActivitySessions(data);
+            const adaptRun = piRunsByKey.get("__auto_adapt__") || null;
 
-            if (piDetachedSession && !data.running) {
-              const finishedNbId =
-                data.notebook_id ||
-                (resolvedKey !== "__global__" && resolvedKey !== "__auto_adapt__" ? resolvedKey : null);
-              const wasAdapt = Boolean(pendingAdaptSession);
-              piDetachedSession = false;
-              pendingAdaptSession = null;
-              activePiActivityKey = null;
-              pendingChatPrompt = "";
-              pendingChatKey = null;
-              pendingSteeredMessages = [];
-              piAborting = false;
-              piSteering = false;
-              if (data.error) {
-                chatErrorsByNb.set(resolvedKey, { message: String(data.error), code: "" });
+            for (const [sessKey, snap] of sessionsMap.entries()) {
+              piActivityByNb.set(sessKey, snap);
+              if (adaptRun && adaptRun.running) {
+                const knownNb = notebooks.some((n) => n.id === sessKey);
+                const matchesAdapt =
+                  sessKey === "__auto_adapt__" ||
+                  (adaptRun.resolvedNotebookId && sessKey === adaptRun.resolvedNotebookId) ||
+                  (snap.running && sessKey !== "__global__" && !knownNb && !piRunsByKey.has(sessKey));
+                if (matchesAdapt) {
+                  if (sessKey !== "__auto_adapt__" && sessKey !== "__global__") {
+                    adaptRun.resolvedNotebookId = sessKey;
+                  }
+                  piActivityByNb.set("__auto_adapt__", snap);
+                }
               }
-              setChatBusy(false);
+            }
+
+            // Finalize any detached sessions (restored after page refresh) whose backend run has completed
+            const completedDetached = [];
+            for (const [runKey, run] of Array.from(piRunsByKey.entries())) {
+              if (!run?.running || !run.detached) continue;
+              const lookupKey =
+                runKey === "__auto_adapt__" && run.resolvedNotebookId ? run.resolvedNotebookId : runKey;
+              const snap = sessionsMap.get(lookupKey) || sessionsMap.get(runKey) || null;
+              if (!snap || !snap.running) {
+                completedDetached.push({ runKey, lookupKey, snap });
+              }
+            }
+
+            if (completedDetached.length > 0) {
+              let shouldSelectAdaptNb = null;
+              for (const item of completedDetached) {
+                const wasAdapt = item.runKey === "__auto_adapt__";
+                const finishedNbId =
+                  item.snap?.notebook_id ||
+                  (item.lookupKey !== "__global__" && item.lookupKey !== "__auto_adapt__" ? item.lookupKey : null);
+                piRunsByKey.delete(item.runKey);
+                if (wasAdapt) {
+                  if (finishedNbId && finishedNbId !== "__auto_adapt__") {
+                    piActivityByNb.delete("__auto_adapt__");
+                    if (item.snap) piActivityByNb.set(finishedNbId, { ...item.snap, running: false });
+                    if (viewingAdaptSession) shouldSelectAdaptNb = finishedNbId;
+                  }
+                  pendingAdaptSession = null;
+                  viewingAdaptSession = false;
+                } else if (item.snap) {
+                  piActivityByNb.set(item.runKey, { ...item.snap, running: false });
+                }
+                if (item.snap?.error) {
+                  const errTarget = finishedNbId || item.runKey;
+                  chatErrorsByNb.set(errTarget, { message: String(item.snap.error), code: "" });
+                }
+              }
+              syncChatComposerState();
               try {
                 await Promise.all([refreshNotebooks(), refreshJobs(), refreshRuntime(false)]);
-                if (wasAdapt && finishedNbId && notebooks.some((n) => n.id === finishedNbId)) {
-                  await selectNotebook(finishedNbId, { fetchFresh: false });
-                } else if (finishedNbId && activeNotebook?.id === finishedNbId) {
+                if (shouldSelectAdaptNb && notebooks.some((n) => n.id === shouldSelectAdaptNb)) {
+                  await selectNotebook(shouldSelectAdaptNb, { fetchFresh: false });
+                } else if (activeNotebook && completedDetached.some((c) => c.lookupKey === activeNotebook.id)) {
                   renderActiveWorkbench({ preserveValues: true });
                 }
               } catch {
@@ -6569,22 +6650,24 @@
               }
               renderNotebookList();
               renderChatThread();
-              return;
+              syncChatComposerState();
+            } else {
+              renderNotebookList();
+              renderChatThread();
+              syncChatComposerState();
             }
-
-            renderChatThread();
           }
         } catch {
           // Ignore transient poll errors while Pi run is active
         }
-        if (chatBusy && !destroyed) {
+        if (hasAnyPiRun() && !destroyed) {
           schedulePiActivityPoll();
         }
       }, 400);
     }
 
     async function syncActivePiActivity() {
-      if (destroyed || chatBusy) return;
+      if (destroyed) return;
       let data;
       try {
         data = await api("pi/activity");
@@ -6592,95 +6675,121 @@
         return;
       }
       if (!data || typeof data !== "object") return;
-      const targetNbId = data.notebook_id || data.target_id || null;
-      if (data.running) {
-        const rawLabel = String(data.label || "").trim();
-        const runningNb = targetNbId ? notebooks.find((n) => n.id === targetNbId) : null;
-        const isAutoAdapt =
-          (!targetNbId && /(?:auto[- ]?adapt|自动适配|adapt)/i.test(rawLabel)) ||
-          Boolean(targetNbId && !runningNb);
-        const key = isAutoAdapt ? "__auto_adapt__" : targetNbId || "__global__";
-        piDetachedSession = true;
-        activePiActivityKey = key;
-        pendingChatKey = key;
-        pendingChatPrompt = "";
-        pendingSteeredMessages = [];
-        piAborting = false;
-        piSteering = false;
-        if (isAutoAdapt) {
-          pendingAdaptSession = {
-            key,
-            title:
-              rawLabel
-                .replace(/^(?:Processing:\s*|Auto-adapt:\s*|自动适配：)/i, "")
-                .slice(0, 60) || L("Auto Adapt", "自动适配"),
-            prompt: rawLabel,
-          };
-        } else {
-          pendingAdaptSession = null;
-          if (targetNbId && (!activeNotebook || activeNotebook.id !== targetNbId)) {
+      const sessionsMap = extractPiActivitySessions(data);
+      let restoredAny = false;
+      let autoFocusedNb = false;
+
+      for (const [sessKey, snap] of sessionsMap.entries()) {
+        const targetNbId = snap.notebook_id || snap.target_id || (sessKey !== "__global__" && sessKey !== "__auto_adapt__" ? sessKey : null);
+        if (snap.running) {
+          const rawLabel = String(snap.label || "").trim();
+          const runningNb = targetNbId ? notebooks.find((n) => n.id === targetNbId) : null;
+          const isAutoAdapt =
+            sessKey === "__auto_adapt__" ||
+            (!targetNbId && /(?:auto[- ]?adapt|自动适配|adapt)/i.test(rawLabel)) ||
+            Boolean(targetNbId && !runningNb);
+          const key = isAutoAdapt ? "__auto_adapt__" : targetNbId || "__global__";
+          if (!piRunsByKey.has(key)) {
+            piRunsByKey.set(key, {
+              running: true,
+              detached: true,
+              aborting: false,
+              steering: false,
+              pendingPrompt: "",
+              steeredMessages: [],
+              resolvedNotebookId: isAutoAdapt ? targetNbId : null,
+            });
+            restoredAny = true;
+          }
+          if (isAutoAdapt && !pendingAdaptSession) {
+            pendingAdaptSession = {
+              key,
+              title:
+                rawLabel
+                  .replace(/^(?:Processing:\s*|Auto-adapt:\s*|自动适配：)/i, "")
+                  .slice(0, 60) || L("Auto Adapt", "自动适配"),
+              prompt: rawLabel,
+            };
+            viewingAdaptSession = true;
+          } else if (!isAutoAdapt && !autoFocusedNb && targetNbId && (!activeNotebook || activeNotebook.id !== targetNbId)) {
             const savedId = localStore ? localStore.getItem("panelActiveNotebookId") : null;
-            const runningNb = notebooks.find((n) => n.id === targetNbId);
             if (runningNb && (!savedId || savedId === targetNbId)) {
               activeNotebook = runningNb;
               applyNotebookSpecOptions(activeNotebook);
               renderActiveWorkbench({ preserveValues: false });
+              autoFocusedNb = true;
             }
           }
+          piActivityByNb.set(key, snap);
+        } else if (Array.isArray(snap.events) && snap.events.length > 0 && targetNbId && !piActivityByNb.has(targetNbId)) {
+          piActivityByNb.set(targetNbId, { ...snap, running: false });
         }
-        piActivityByNb.set(key, data);
-        setChatBusy(true);
+      }
+
+      if (restoredAny || hasAnyPiRun()) {
+        syncChatComposerState();
         renderNotebookList();
         renderChatThread();
         schedulePiActivityPoll();
-        return;
-      }
-      if (Array.isArray(data.events) && data.events.length > 0 && targetNbId && !piActivityByNb.has(targetNbId)) {
-        piActivityByNb.set(targetNbId, { ...data, running: false });
+      } else {
         renderChatThread();
       }
     }
 
     function startPiActivity(promptLabel, sessionKey = null) {
       const key = sessionKey || activeNotebook?.id || "__global__";
-      piDetachedSession = false;
-      activePiActivityKey = key;
-      pendingChatKey = key;
-      pendingChatPrompt = String(promptLabel || "").trim();
-      pendingSteeredMessages = [];
-      piAborting = false;
-      piSteering = false;
+      const label = String(promptLabel || "").trim();
+      piRunsByKey.set(key, {
+        running: true,
+        detached: false,
+        aborting: false,
+        steering: false,
+        pendingPrompt: label,
+        steeredMessages: [],
+        resolvedNotebookId: null,
+      });
       piActivityByNb.set(key, {
         running: true,
-        notebook_id: key === "__global__" ? null : key,
-        label: pendingChatPrompt,
-        events: [{ kind: "status", text: pendingChatPrompt || L("Starting Pi Agent", "启动 Pi Agent"), time: "" }],
+        notebook_id: key === "__global__" || key === "__auto_adapt__" ? null : key,
+        label,
+        events: [{ kind: "status", text: label || L("Starting Pi Agent", "启动 Pi Agent"), time: "" }],
         partial_text: "",
       });
-      setChatBusy(true);
+      syncChatComposerState();
       renderNotebookList();
       renderChatThread();
       schedulePiActivityPoll();
     }
 
-    async function finishPiActivity(finalKey = null) {
-      stopPiActivityPoll();
-      const prevKey = activePiActivityKey || "__global__";
-      const targetKey = finalKey || prevKey;
-      piDetachedSession = false;
-      pendingChatPrompt = "";
-      pendingChatKey = null;
-      pendingSteeredMessages = [];
-      piAborting = false;
-      piSteering = false;
+    async function finishPiActivity(sessionKey, finalKey = null) {
+      const prevKey = sessionKey || getCurrentChatSessionKey() || "__global__";
+      const prevRun = piRunsByKey.get(prevKey);
+      const resolvedBeforeDelete = prevRun?.resolvedNotebookId || null;
+      const targetKey = finalKey || resolvedBeforeDelete || prevKey;
+      piRunsByKey.delete(prevKey);
+      if (!hasAnyPiRun()) {
+        stopPiActivityPoll();
+      }
       try {
-        const finalAct = await api("pi/activity");
-        if (finalAct && typeof finalAct === "object" && Array.isArray(finalAct.events) && finalAct.events.length > 0) {
-          const resolvedKey = finalKey || finalAct.notebook_id || prevKey;
+        const finalData = await api("pi/activity");
+        const sessionsMap = extractPiActivitySessions(finalData);
+        const snap =
+          sessionsMap.get(targetKey) ||
+          (resolvedBeforeDelete ? sessionsMap.get(resolvedBeforeDelete) : null) ||
+          sessionsMap.get(prevKey) ||
+          null;
+        if (snap && Array.isArray(snap.events) && snap.events.length > 0) {
+          const resolvedKey = finalKey || snap.notebook_id || targetKey;
           if (resolvedKey !== prevKey) {
             piActivityByNb.delete(prevKey);
           }
-          piActivityByNb.set(resolvedKey, { ...finalAct, running: false });
+          piActivityByNb.set(resolvedKey, { ...snap, running: false });
+        } else {
+          const existing = piActivityByNb.get(prevKey);
+          if (existing) {
+            if (targetKey !== prevKey) piActivityByNb.delete(prevKey);
+            piActivityByNb.set(targetKey, { ...existing, running: false });
+          }
         }
       } catch {
         const existing = piActivityByNb.get(prevKey);
@@ -6689,8 +6798,7 @@
           piActivityByNb.set(targetKey, { ...existing, running: false });
         }
       }
-      activePiActivityKey = null;
-      setChatBusy(false);
+      syncChatComposerState();
       renderNotebookList();
     }
 
@@ -6735,7 +6843,7 @@
     function renderChatThread() {
       const thread = $("chat-thread");
       const badge = $("pi-session-badge");
-      if (pendingAdaptSession) {
+      if (viewingAdaptSession && pendingAdaptSession) {
         const adaptKey = pendingAdaptSession.key;
         if (badge) {
           badge.textContent = L("New Session · Adapting", "新会话 · 自动适配中");
@@ -6746,15 +6854,16 @@
         }
         const nbActivity = piActivityByNb.get(adaptKey) || null;
         const errEntry = chatErrorsByNb.get(adaptKey) || null;
-        const isLiveHere = Boolean(chatBusy && activePiActivityKey === adaptKey);
+        const adaptRun = getPiRun(adaptKey);
+        const isLiveHere = Boolean(adaptRun?.running);
         const nodes = [];
         if (pendingAdaptSession.prompt) {
           const userPending = makeEl("div", "", "chat-msg chat-msg-user");
           userPending.append(makeEl("div", pendingAdaptSession.prompt));
           nodes.push(userPending);
         }
-        if (isLiveHere) {
-          for (const steeredText of pendingSteeredMessages) {
+        if (isLiveHere && Array.isArray(adaptRun.steeredMessages)) {
+          for (const steeredText of adaptRun.steeredMessages) {
             const steeredBubble = makeEl("div", "", "chat-msg chat-msg-user");
             steeredBubble.append(makeEl("div", steeredText));
             steeredBubble.append(makeEl("span", L("Steered", "已插话"), "chat-steered-tag"));
@@ -6800,7 +6909,8 @@
       const errKey = nb?.id || "__global__";
       const errEntry = chatErrorsByNb.get(errKey) || null;
       const nbActivity = piActivityByNb.get(errKey) || null;
-      const isLiveHere = Boolean(chatBusy && activePiActivityKey === errKey);
+      const runHere = getPiRun(errKey);
+      const isLiveHere = Boolean(runHere?.running);
       const showActivity = Boolean(nbActivity && (isLiveHere || (Array.isArray(nbActivity.events) && nbActivity.events.length > 0)));
 
       if (history.length === 0 && !errEntry && !isLiveHere && !showActivity) {
@@ -6826,14 +6936,16 @@
         nodes.push(bubble);
       }
 
-      if (isLiveHere && pendingChatPrompt && pendingChatKey === errKey) {
-        const last = history[history.length - 1];
-        if (!last || last.role !== "user" || last.content !== pendingChatPrompt) {
-          const userPending = makeEl("div", "", "chat-msg chat-msg-user");
-          userPending.append(makeEl("div", pendingChatPrompt));
-          nodes.push(userPending);
+      if (isLiveHere && runHere) {
+        if (runHere.pendingPrompt) {
+          const last = history[history.length - 1];
+          if (!last || last.role !== "user" || last.content !== runHere.pendingPrompt) {
+            const userPending = makeEl("div", "", "chat-msg chat-msg-user");
+            userPending.append(makeEl("div", runHere.pendingPrompt));
+            nodes.push(userPending);
+          }
         }
-        for (const steeredText of pendingSteeredMessages) {
+        for (const steeredText of runHere.steeredMessages || []) {
           const steeredBubble = makeEl("div", "", "chat-msg chat-msg-user");
           steeredBubble.append(makeEl("div", steeredText));
           steeredBubble.append(makeEl("span", L("Steered", "已插话"), "chat-steered-tag"));
@@ -6868,12 +6980,8 @@
     }
 
     function canSteerCurrentSession() {
-      if (!chatBusy) return false;
-      if (pendingAdaptSession) {
-        return activePiActivityKey === pendingAdaptSession.key;
-      }
-      const curKey = activeNotebook?.id || "__global__";
-      return Boolean(activePiActivityKey && activePiActivityKey === curKey);
+      const curKey = getCurrentChatSessionKey();
+      return Boolean(getPiRun(curKey)?.running);
     }
 
     function syncChatComposerState() {
@@ -6881,80 +6989,80 @@
       const stopBtn = $("btn-chat-stop");
       const inputEl = $("chat-input");
       const loadingEl = $("chat-loading");
-      const canSteer = canSteerCurrentSession();
+      const curKey = getCurrentChatSessionKey();
+      const curRun = getPiRun(curKey);
+      const busyHere = Boolean(curRun?.running);
+      const abortingHere = Boolean(curRun?.aborting);
+      const steeringHere = Boolean(curRun?.steering);
       if (loadingEl) {
-        loadingEl.hidden = !chatBusy;
-        loadingEl.textContent = piAborting
+        loadingEl.hidden = !busyHere;
+        loadingEl.textContent = abortingHere
           ? L("Stopping Pi Agent…", "正在停止 Pi Agent…")
           : L("Pi is working…", "Pi 处理中…");
       }
       if (sendBtn) {
-        if (chatBusy && canSteer) {
+        if (busyHere) {
           sendBtn.textContent = L("Steer", "插话");
-          sendBtn.disabled = piSteering || piAborting;
+          sendBtn.disabled = steeringHere || abortingHere;
           sendBtn.title = L(
             "Inject message mid-run to steer Pi Agent",
             "在当前执行中立即插入消息，引导 Pi Agent 调整方向"
           );
         } else {
           sendBtn.textContent = L("Send", "发送");
-          sendBtn.disabled = chatBusy;
+          sendBtn.disabled = false;
           sendBtn.title = "";
         }
       }
       if (stopBtn) {
-        stopBtn.hidden = !chatBusy;
-        stopBtn.disabled = !chatBusy || piAborting;
+        stopBtn.hidden = !busyHere;
+        stopBtn.disabled = !busyHere || abortingHere;
       }
       if (inputEl) {
-        inputEl.placeholder =
-          chatBusy && canSteer
-            ? L("Send a mid-run message to steer Pi…", "执行中可直接输入消息插话引导 Pi…")
-            : L("Ask Pi, or paste text/image/file…", "输入消息，或粘贴图片/文件…");
+        inputEl.placeholder = busyHere
+          ? L("Send a mid-run message to steer Pi…", "执行中可直接输入消息插话引导 Pi…")
+          : L("Ask Pi, or paste text/image/file…", "输入消息，或粘贴图片/文件…");
       }
       if ($("btn-chat-reset")) {
-        $("btn-chat-reset").disabled = chatBusy;
+        $("btn-chat-reset").disabled = busyHere;
       }
       if ($("chat-chips")) {
         for (const chip of $("chat-chips").querySelectorAll("button")) {
-          chip.disabled = chatBusy;
+          chip.disabled = busyHere;
         }
       }
-    }
-
-    function setChatBusy(busy) {
-      chatBusy = Boolean(busy);
-      syncChatComposerState();
     }
 
     async function steerChatMessage(rawMessage, { attachments = [], mode = "steer" } = {}) {
       const message = String(rawMessage || "").trim();
       const attList = Array.isArray(attachments) ? attachments : [];
-      if ((!message && attList.length === 0) || !chatBusy || piSteering) return false;
+      const curKey = getCurrentChatSessionKey();
+      const curRun = getPiRun(curKey);
+      if ((!message && attList.length === 0) || !curRun?.running || curRun.steering) return false;
       const attNames = attList.map((a) => a.name).filter(Boolean);
       const displayMsg = attNames.length > 0
         ? (message ? `${message}\n[Attachments: ${attNames.join(", ")}]` : `[Attachments: ${attNames.join(", ")}]`)
         : message;
-      piSteering = true;
+      curRun.steering = true;
       syncChatComposerState();
       try {
         const body = {
           message,
           mode,
           locale: getLocale(),
-          notebook_id: pendingAdaptSession ? null : activeNotebook?.id || null,
+          notebook_id: getPiSessionTargetNotebookId(curKey),
         };
         if (attList.length > 0) {
           body.attachments = attList.map(({ name, mime, base64 }) => ({ name, mime, base64 }));
         }
         await api("pi/steer", "POST", body);
-        pendingSteeredMessages.push(displayMsg);
+        curRun.steeredMessages.push(displayMsg);
         renderChatThread();
         notice(L("Injected message into active Pi run", "已向正在执行的 Pi 插入消息"));
         return true;
       } catch (err) {
-        if (err && err.code === "pi_not_running" && !chatBusy) {
-          piSteering = false;
+        if (err && err.code === "pi_not_running" && !isSessionBusy(curKey)) {
+          curRun.steering = false;
           syncChatComposerState();
           await sendChatMessage(message, { attachments: attList });
           return true;
@@ -6962,7 +7070,7 @@
         notice(L(`Failed to steer Pi: ${formatError(err)}`, `中途插话失败：${formatError(err)}`), true);
         return false;
       } finally {
-        piSteering = false;
+        curRun.steering = false;
         syncChatComposerState();
       }
     }
@@ -6973,16 +7081,21 @@
     ) {
       const message = String(rawMessage || "").trim();
       const attList = Array.isArray(attachments) ? attachments : [];
-      if ((!message && attList.length === 0) || chatBusy) return null;
-      pendingAdaptSession = null;
+      const targetId = notebookId !== undefined ? notebookId : activeNotebook?.id || null;
+      const errKey = targetId || "__global__";
+      if ((!message && attList.length === 0) || isSessionBusy(errKey)) return null;
+      if (notebookId === undefined) {
+        viewingAdaptSession = false;
+        if (!isSessionBusy("__auto_adapt__")) {
+          pendingAdaptSession = null;
+        }
+      }
 
       const attNames = attList.map((a) => a.name).filter(Boolean);
       const displayMsg = attNames.length > 0
         ? (message ? `${message}\n[Attachments: ${attNames.join(", ")}]` : `[Attachments: ${attNames.join(", ")}]`)
         : message;
 
-      const targetId = notebookId !== undefined ? notebookId : activeNotebook?.id || null;
-      const errKey = targetId || "__global__";
       chatErrorsByNb.delete(errKey);
       startPiActivity(displayMsg, errKey);
       try {
@@ -7036,8 +7149,20 @@
           upsertNotebook(res.notebook);
         }
 
-        await finishPiActivity(switchedId || errKey);
-        if (switchedId && notebooks.some((n) => n.id === switchedId) && (notebookId === undefined || activeNotebook?.id === switchedId)) {
+        await finishPiActivity(errKey, switchedId || errKey);
+        const stillViewingTarget =
+          (!targetId && !activeNotebook) ||
+          (targetId && activeNotebook?.id === targetId) ||
+          (switchedId && activeNotebook?.id === switchedId);
+        const createdNewFromCurrent =
+          Array.isArray(res?.created_notebook_ids) &&
+          res.created_notebook_ids.length > 0 &&
+          stillViewingTarget;
+        if (
+          switchedId &&
+          notebooks.some((n) => n.id === switchedId) &&
+          (createdNewFromCurrent || (activeNotebook?.id === switchedId))
+        ) {
           const prevId = activeNotebook?.id;
           const prevGpu = activeNotebook?.recommended_gpu;
           activeNotebook = notebooks.find((n) => n.id === switchedId) || activeNotebook;
@@ -7053,20 +7178,25 @@
           }
           renderNotebookList();
           renderChatThread();
+          syncChatComposerState();
         }
         return res;
       } catch (err) {
-        await finishPiActivity();
+        await finishPiActivity(errKey);
         chatErrorsByNb.set(errKey, {
           message: formatError(err),
           code: err.code || null,
         });
         renderChatThread();
+        syncChatComposerState();
         notice(formatError(err), true);
         return null;
       } finally {
-        stopPiActivityPoll();
-        if (chatBusy) setChatBusy(false);
+        if (isSessionBusy(errKey)) {
+          piRunsByKey.delete(errKey);
+        }
+        if (!hasAnyPiRun()) stopPiActivityPoll();
+        syncChatComposerState();
       }
     }
 
@@ -7083,7 +7213,7 @@
       const nbId = job.notebook_id;
       const nbTitle = targetNb?.title || job.model_label || job.model || nbId;
 
-      if (chatBusy) {
+      if (isSessionBusy(nbId)) {
         setPiAutofixBanner(nbId, {
           kind: "warn",
           text: L(
@@ -7173,10 +7303,12 @@
       renderJobArea();
       updateApiDrawer();
       renderChatThread();
+      syncChatComposerState();
     }
 
     async function selectNotebook(nbId, { fetchFresh = false } = {}) {
-      if (!chatBusy) {
+      viewingAdaptSession = false;
+      if (!isSessionBusy("__auto_adapt__")) {
         pendingAdaptSession = null;
       }
       const found = notebooks.find((item) => item.id === nbId) || null;
@@ -7921,10 +8053,10 @@
         showQuickStatus(L("Enter a model URL, prompt, or attach a file", "请输入模型地址、需求或粘贴附件"), true);
         return;
       }
-      if (chatBusy) return;
+      const adaptKey = "__auto_adapt__";
+      if (isSessionBusy(adaptKey)) return;
       const attNames = attList.map((a) => a.name).filter(Boolean);
       const labelTitle = rawInput || attNames.join(", ");
-      const adaptKey = "__auto_adapt__";
       chatErrorsByNb.delete(adaptKey);
       piActivityByNb.delete(adaptKey);
       pendingAdaptSession = {
@@ -7932,6 +8064,7 @@
         title: labelTitle,
         prompt: L(`Auto-adapt: ${labelTitle}`, `自动适配：${labelTitle}`),
       };
+      viewingAdaptSession = true;
       $("btn-auto-adapt").disabled = true;
       $("btn-new-blank").disabled = true;
       showQuickStatus(L("Adapting…", "适配中…"));
@@ -7946,8 +8079,10 @@
         const res = await api("notebooks", "POST", reqPayload);
         const nb = res?.notebook;
         if (!nb) throw new Error(L("No valid Notebook returned", "未返回有效 Notebook"));
-        await finishPiActivity(nb.id);
+        const wasViewingAdapt = viewingAdaptSession;
+        await finishPiActivity(adaptKey, nb.id);
         pendingAdaptSession = null;
+        viewingAdaptSession = false;
         if (res.cached) {
           piActivityByNb.delete(nb.id);
         }
@@ -7958,7 +8093,11 @@
         $("quick-input").value = "";
         quickAttachments = [];
         renderQuickAttachments();
-        await selectNotebook(nb.id, { fetchFresh: false });
+        if (wasViewingAdapt || !activeNotebook) {
+          await selectNotebook(nb.id, { fetchFresh: false });
+        } else {
+          renderNotebookList();
+        }
         if (res.cached) {
           showQuickStatus(L("Cache hit — reused existing Notebook", "已命中历史缓存，直接复用"));
           notice(L("Cache hit — reused existing Notebook", "已命中历史缓存，直接复用"));
@@ -7967,7 +8106,7 @@
           notice(L(`Created: ${nb.title || nb.id}`, `已创建：${nb.title || nb.id}`));
         }
       } catch (err) {
-        await finishPiActivity(adaptKey);
+        await finishPiActivity(adaptKey, adaptKey);
         const msg = formatError(err);
         showQuickStatus(msg, true);
         notice(L(`Auto-adapt failed: ${msg}`, `自动适配失败：${msg}`), true);
@@ -7977,8 +8116,11 @@
           await setPiConfigOpen(true);
         }
       } finally {
-        stopPiActivityPoll();
-        if (chatBusy) setChatBusy(false);
+        if (isSessionBusy(adaptKey)) {
+          piRunsByKey.delete(adaptKey);
+        }
+        if (!hasAnyPiRun()) stopPiActivityPoll();
+        syncChatComposerState();
         $("btn-auto-adapt").disabled = false;
         $("btn-new-blank").disabled = false;
       }
@@ -8928,8 +9070,8 @@
       const text = $("chat-input").value.trim();
       const attList = [...chatAttachments];
       if (!text && attList.length === 0) return;
-      if (chatBusy) {
-        if (!canSteerCurrentSession()) return;
+      const curKey = getCurrentChatSessionKey();
+      if (isSessionBusy(curKey)) {
         $("chat-input").value = "";
         chatAttachments = [];
         renderChatAttachments();
@@ -8944,18 +9086,17 @@
 
     if ($("btn-chat-stop")) {
       $("btn-chat-stop").addEventListener("click", async () => {
-        if (!chatBusy || piAborting) return;
-        piAborting = true;
+        const curKey = getCurrentChatSessionKey();
+        const curRun = getPiRun(curKey);
+        if (!curRun?.running || curRun.aborting) return;
+        curRun.aborting = true;
         syncChatComposerState();
         try {
-          const nbId =
-            activePiActivityKey && activePiActivityKey !== "__global__" && activePiActivityKey !== "__auto_adapt__"
-              ? activePiActivityKey
-              : null;
+          const nbId = getPiSessionTargetNotebookId(curKey);
           await api("pi/abort", "POST", { notebook_id: nbId, locale: getLocale() });
           notice(L("Stopping Pi Agent…", "正在停止 Pi Agent…"));
         } catch (err) {
-          piAborting = false;
+          curRun.aborting = false;
           syncChatComposerState();
           notice(L(`Failed to stop Pi: ${formatError(err)}`, `停止 Pi 失败：${formatError(err)}`), true);
         }
@@ -8975,10 +9116,10 @@
     });
 
     $("btn-chat-reset").addEventListener("click", async () => {
-      if (chatBusy) return;
-      const resetKey = activeNotebook?.id || "__global__";
+      const resetKey = getCurrentChatSessionKey();
+      if (isSessionBusy(resetKey)) return;
       piActivityByNb.delete(resetKey);
-      if (!activeNotebook?.id) {
+      if (!activeNotebook?.id || viewingAdaptSession) {
         globalChatHistory = [];
         chatErrorsByNb.delete("__global__");
         renderChatThread();
@@ -8986,7 +9127,8 @@
         return;
       }
       const targetId = activeNotebook.id;
-      setChatBusy(true);
+      const resetBtn = $("btn-chat-reset");
+      if (resetBtn) resetBtn.disabled = true;
       try {
         const res = await api(`notebooks/${encodeURIComponent(targetId)}/chat/reset`, "POST", {});
         chatErrorsByNb.delete(targetId);
@@ -8999,13 +9141,12 @@
           activeNotebook = { ...activeNotebook, chat_history: [] };
           upsertNotebook(activeNotebook);
         }
-        setChatBusy(false);
         renderChatThread();
         notice(L("Conversation cleared", "已清空对话"));
       } catch (err) {
         notice(L(`Failed to clear conversation: ${formatError(err)}`, `清空对话失败：${formatError(err)}`), true);
       } finally {
-        if (chatBusy) setChatBusy(false);
+        syncChatComposerState();
       }
     });
 

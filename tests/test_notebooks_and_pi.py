@@ -2149,6 +2149,99 @@ STATE["pipe"] = None
             self.assertEqual(payload["prompt"], "换一身泳衣")
             self.assertNotIn("spec", payload["parameters"])
 
+    def test_concurrent_pi_sessions_are_isolated_for_chat_activity_steer_and_abort(self):
+        import threading
+
+        nb_h3 = self.store.create({"title": "H3 Turbo"})
+        nb_other = self.store.create({"title": "Other Task"})
+        started = {nb_h3["id"]: threading.Event(), nb_other["id"]: threading.Event()}
+        releases = {nb_h3["id"]: threading.Event(), nb_other["id"]: threading.Event()}
+        controls = {nb_h3["id"]: [], nb_other["id"]: []}
+
+        def concurrent_bridge(payload, timeout=None, on_event=None, control_hook=None):
+            sid = payload["session_id"]
+
+            def _send(obj):
+                controls[sid].append(obj)
+                if obj.get("cmd") == "abort":
+                    releases[sid].set()
+                return True
+
+            if control_hook is not None:
+                control_hook(_send)
+            if on_event is not None:
+                on_event({"type": "status", "text": f"running {sid}"})
+                on_event({"type": "delta", "text": f"partial-{sid}"})
+            started[sid].set()
+            try:
+                releases[sid].wait(timeout=5.0)
+                return {"ok": True, "text": f"done-{sid}", "tool_calls": []}
+            finally:
+                if control_hook is not None:
+                    control_hook(None)
+
+        pi = pi_agent.PiAssistant(
+            self.store,
+            Path(self._tmp.name) / "pi-concurrent",
+            bridge_runner=concurrent_bridge,
+        )
+        results = {}
+
+        t_h3 = threading.Thread(
+            target=lambda: results.__setitem__("h3", pi.chat(nb_h3["id"], "Fix H3 video")),
+            daemon=True,
+        )
+        t_h3.start()
+        self.assertTrue(started[nb_h3["id"]].wait(timeout=2.0))
+
+        # Aborting an idle Notebook or global session must NEVER abort running H3
+        self.assertEqual(pi.abort(notebook_id=nb_other["id"])["aborted"], False)
+        self.assertEqual(pi.abort(notebook_id=None)["aborted"], False)
+        self.assertEqual(controls[nb_h3["id"]], [], "H3 must not receive abort from another session")
+
+        # Duplicate concurrent chat on the SAME Notebook is rejected cleanly
+        with self.assertRaises(Problem) as dup_ctx:
+            pi.chat(nb_h3["id"], "Duplicate on H3")
+        self.assertEqual(dup_ctx.exception.status, 409)
+        self.assertEqual(dup_ctx.exception.code, "pi_session_busy")
+
+        # Another Notebook runs concurrently in parallel without blocking!
+        t_other = threading.Thread(
+            target=lambda: results.__setitem__("other", pi.chat(nb_other["id"], "Build Qwen panel")),
+            daemon=True,
+        )
+        t_other.start()
+        self.assertTrue(started[nb_other["id"]].wait(timeout=2.0))
+
+        act_all = pi.get_activity()
+        self.assertEqual(set(act_all["running_sessions"]), {nb_h3["id"], nb_other["id"]})
+        self.assertEqual(pi.get_activity(notebook_id=nb_h3["id"])["partial_text"], f"partial-{nb_h3['id']}")
+        self.assertEqual(pi.get_activity(notebook_id=nb_other["id"])["partial_text"], f"partial-{nb_other['id']}")
+
+        # Steering nb_other only delivers to nb_other
+        pi.steer("Use dark theme", notebook_id=nb_other["id"])
+        self.assertEqual([c["cmd"] for c in controls[nb_other["id"]]], ["steer"])
+        self.assertEqual(controls[nb_h3["id"]], [])
+
+        # Aborting nb_other ONLY stops nb_other while H3 stays alive
+        ab_other = pi.abort(notebook_id=nb_other["id"])
+        self.assertTrue(ab_other["aborted"])
+        t_other.join(timeout=3.0)
+        self.assertFalse(t_other.is_alive())
+        self.assertTrue(t_h3.is_alive(), "aborting nb_other must leave nb_h3 running")
+        self.assertEqual(controls[nb_h3["id"]], [])
+        self.assertEqual(pi.get_activity()["running_sessions"], [nb_h3["id"]])
+
+        # Now let H3 finish cleanly
+        releases[nb_h3["id"]].set()
+        t_h3.join(timeout=3.0)
+        self.assertFalse(t_h3.is_alive())
+        self.assertEqual(pi.get_activity()["running_sessions"], [])
+        h3_users = [m["content"] for m in results["h3"]["chat_history"] if m["role"] == "user"]
+        other_users = [m["content"] for m in results["other"]["chat_history"] if m["role"] == "user"]
+        self.assertEqual(h3_users, ["Fix H3 video"])
+        self.assertEqual(other_users, ["Build Qwen panel", "Use dark theme"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6625,6 +6625,161 @@ test("Slice 53: colab_api_not_enabled shows clickable Cloud Console notice witho
   h1.app.destroy();
 });
 
+test("Slice 54: per-Notebook Pi concurrency — switching away from running H3 enables Send, hides Stop, supports parallel chat, and Stop only aborts active session", async () => {
+  const nbH3 = {
+    id: "nb-h3",
+    title: "H3 turbo短片台",
+    kind: "inference",
+    runner: "custom",
+    model_repo: "org/h3",
+    default_spec: { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" },
+    ui_schema: { inputs: [], output_type: "video" },
+    chat_history: [],
+  };
+  const nbOther = {
+    id: "nb-other",
+    title: "Qwen4 多会话台",
+    kind: "inference",
+    runner: "custom",
+    model_repo: "org/qwen4",
+    default_spec: { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" },
+    ui_schema: { inputs: [], output_type: "text" },
+    chat_history: [],
+  };
+
+  let resolveH3Chat = null;
+  let resolveOtherChat = null;
+  const abortCalls = [];
+  const chatCalls = [];
+  const runningSessions = new Set();
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nbH3, nbOther] } },
+      "GET /api/pi/activity": () => {
+        const sessions = {};
+        for (const id of runningSessions) {
+          sessions[id] = {
+            running: true,
+            can_steer: true,
+            notebook_id: id,
+            target_id: id,
+            label: `Working on ${id}`,
+            events: [{ kind: "status", text: `Running ${id}`, time: "02:45:00" }],
+            partial_text: `partial ${id}`,
+            error: null,
+          };
+        }
+        const firstRunning = Array.from(runningSessions)[0] || null;
+        return {
+          status: 200,
+          data: {
+            running: runningSessions.size > 0,
+            can_steer: runningSessions.size > 0,
+            notebook_id: firstRunning,
+            target_id: firstRunning,
+            events: firstRunning ? sessions[firstRunning].events : [],
+            partial_text: firstRunning ? sessions[firstRunning].partial_text : "",
+            error: null,
+            sessions,
+            running_sessions: Array.from(runningSessions),
+            any_running: runningSessions.size > 0,
+          },
+        };
+      },
+      "POST /api/notebooks/nb-h3/chat": (req) => {
+        chatCalls.push({ id: "nb-h3", message: req.body.message });
+        runningSessions.add("nb-h3");
+        return new Promise((resolve) => {
+          resolveH3Chat = () => {
+            runningSessions.delete("nb-h3");
+            resolve({
+              status: 200,
+              data: {
+                assistant_message: "H3 done",
+                notebook: { ...nbH3, chat_history: [{ role: "user", content: req.body.message }, { role: "assistant", content: "H3 done" }] },
+                notebooks: [nbH3, nbOther],
+                chat_history: [{ role: "user", content: req.body.message }, { role: "assistant", content: "H3 done" }],
+              },
+            });
+          };
+        });
+      },
+      "POST /api/notebooks/nb-other/chat": (req) => {
+        chatCalls.push({ id: "nb-other", message: req.body.message });
+        runningSessions.add("nb-other");
+        return new Promise((resolve) => {
+          resolveOtherChat = () => {
+            runningSessions.delete("nb-other");
+            resolve({
+              status: 200,
+              data: {
+                assistant_message: "Other stopped",
+                notebook: { ...nbOther, chat_history: [{ role: "user", content: req.body.message }, { role: "assistant", content: "Other stopped" }] },
+                notebooks: [nbH3, nbOther],
+                chat_history: [{ role: "user", content: req.body.message }, { role: "assistant", content: "Other stopped" }],
+              },
+            });
+          };
+        });
+      },
+      "POST /api/pi/abort": (req) => {
+        abortCalls.push(req.body);
+        if (req.body.notebook_id === "nb-other" && resolveOtherChat) {
+          resolveOtherChat();
+          resolveOtherChat = null;
+        }
+        return { status: 200, data: { ok: true, aborted: true, notebook_id: req.body.notebook_id } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  // 1. Start Pi Agent on nb-h3 (selected by default)
+  h.$("chat-input").value = "Fix H3 shader";
+  const h3SubmitPromise = h.$("chat-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.$("btn-chat-send").textContent, "Steer");
+  assert.equal(h.$("btn-chat-stop").hidden, false);
+
+  // 2. Switch to nb-other while nb-h3 is STILL running -> Send must be ENABLED and Stop must be HIDDEN
+  const otherItem = Array.from(h.$("nb-list").querySelectorAll("button")).find((el) => el.textContent.includes("Qwen4 多会话台"));
+  assert.ok(otherItem);
+  await otherItem.click();
+  assert.equal(h.$("btn-chat-send").textContent, "Send", "Idle notebook must show Send while another notebook runs Pi");
+  assert.equal(h.$("btn-chat-send").disabled, false, "Idle notebook Send button must stay enabled");
+  assert.equal(h.$("btn-chat-stop").hidden, true, "Idle notebook must NOT display Stop button for another notebook's Pi run");
+  assert.equal(h.$("chat-loading").hidden, true);
+
+  // 3. Send a concurrent message in nb-other while nb-h3 is still running
+  h.$("chat-input").value = "Adjust Qwen prompt";
+  const otherSubmitPromise = h.$("chat-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(chatCalls.length, 2, "Must allow concurrent Pi chat in another notebook");
+  assert.equal(h.$("btn-chat-stop").hidden, false);
+
+  // 4. Click Stop in nb-other -> must abort ONLY nb-other, NEVER nb-h3
+  await h.$("btn-chat-stop").click();
+  await otherSubmitPromise;
+  assert.equal(abortCalls.length, 1);
+  assert.equal(abortCalls[0].notebook_id, "nb-other", "Stop in nb-other must only abort nb-other");
+  assert.ok(runningSessions.has("nb-h3"), "nb-h3 must remain running after stopping nb-other");
+
+  // 5. Switch back to nb-h3 -> still live with Steer & Stop, then complete cleanly
+  const h3Item = Array.from(h.$("nb-list").querySelectorAll("button")).find((el) => el.textContent.includes("H3 turbo短片台"));
+  assert.ok(h3Item);
+  await h3Item.click();
+  assert.equal(h.$("btn-chat-send").textContent, "Steer");
+  assert.equal(h.$("btn-chat-stop").hidden, false);
+  resolveH3Chat();
+  await h3SubmitPromise;
+  assert.equal(h.$("btn-chat-send").textContent, "Send");
+  assert.equal(h.$("btn-chat-stop").hidden, true);
+
+  h.app.destroy();
+});
+
 
 
 
