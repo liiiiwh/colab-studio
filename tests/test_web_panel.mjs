@@ -922,15 +922,23 @@ function createStudioHarness({
   const fetch = async (url, options = {}) => {
     const method = (options.method || "GET").toUpperCase();
     const headers = options.headers || {};
-    const parsedBody = options.body ? JSON.parse(options.body) : undefined;
-    requests.push({ url, method, headers, body: parsedBody });
+    const parsedBody =
+      typeof options.body === "string"
+        ? JSON.parse(options.body)
+        : options.body !== undefined
+          ? options.body
+          : undefined;
+    requests.push({ url, method, headers, body: parsedBody, rawBody: options.body });
 
     const exactKey = `${method} ${url}`;
     const handler = routes[exactKey] ?? routes[url];
     if (!handler) {
       throw new Error(`Unexpected fetch in test: ${exactKey}`);
     }
-    const result = typeof handler === "function" ? await handler({ url, method, headers, body: parsedBody, signal: options.signal }) : handler;
+    const result =
+      typeof handler === "function"
+        ? await handler({ url, method, headers, body: parsedBody, rawBody: options.body, signal: options.signal })
+        : handler;
     if (result instanceof Error) throw result;
     if (result && result.rawResponse) return result.rawResponse;
     return jsonResponse(result.status ?? 200, result.data ?? result);
@@ -6883,6 +6891,186 @@ test("Slice 55: Reload Service pins reuse_endpoint to own live GPU, syncs dropdo
   assert.equal(startCalls[1].reuse_endpoint, undefined);
 
   h.app.destroy();
+});
+
+test("Slice 56: Preview sandbox bridges full-duplex WebSocket (text+binary) and binary fetch bodies with strict Notebook scoping", async () => {
+  const nb = {
+    id: "nb-voice-ws",
+    title: "Voice WS Studio",
+    kind: "inference",
+    runner: "custom",
+    model: "org/voice-ws",
+    recommended_gpu: "A100",
+    ui_schema: {
+      inputs: [],
+      hud: [],
+      output_type: "text",
+      hide_default_inputs: true,
+      preview_html: "<div>Voice UI</div>",
+    },
+    chat_history: [],
+  };
+  const a100Spec = { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_STANDARD" };
+  let warmList = [
+    {
+      endpoint: "gpu-a100-ws",
+      notebook_id: "nb-voice-ws",
+      model: "org/voice-ws",
+      gpu: "A100",
+      spec: a100Spec,
+      state: "idle",
+      always_on: true,
+      keep_alive_seconds: -1,
+      loaded_at: "2026-12-22T09:00:00.000+00:00",
+      service_port: 8011,
+      service_url: "http://127.0.0.1:8011",
+    },
+  ];
+  const createdSockets = [];
+  const fetchBinaryBodies = [];
+
+  class FakeHostWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.protocol = Array.isArray(protocols) && protocols[0] ? protocols[0] : "";
+      this.binaryType = "blob";
+      this.sent = [];
+      this.closedWith = null;
+      createdSockets.push(this);
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close(code = 1000, reason = "") {
+      this.readyState = 3;
+      this.closedWith = { code, reason };
+      if (typeof this.onclose === "function") {
+        this.onclose({ code, reason, wasClean: true });
+      }
+    }
+  }
+
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "GET /api/notebooks/nb-voice-ws": { status: 200, data: { notebook: nb } },
+      "GET /api/runtime": () => ({ status: 200, data: { warm: warmList[0] || null, runtimes: warmList } }),
+      "POST /api/notebooks/nb-voice-ws/service/v1/voice/audio": (req) => {
+        fetchBinaryBodies.push(req.rawBody);
+        return { status: 200, data: { ok: true } };
+      },
+    }),
+  });
+  const origGlobalWs = globalThis.WebSocket;
+  globalThis.WebSocket = FakeHostWebSocket;
+  try {
+    await h.app.boot();
+    const iframe = h.$("job-output-slot").querySelector("iframe.preview-frame");
+    assert.ok(iframe, "preview iframe must be mounted");
+    const frameId = iframe.src.split("#")[1];
+    assert.ok(frameId);
+    const postedToPreview = [];
+    iframe.contentWindow = { postMessage(m) { postedToPreview.push(m); } };
+    await h.env.window.dispatchEvent({ type: "message", source: iframe.contentWindow, data: { type: "colab-preview:ready", frameId } });
+
+    // 1. Cross-notebook WebSocket attempt must be rejected by host without opening a real socket
+    await h.env.window.dispatchEvent({
+      type: "message",
+      source: iframe.contentWindow,
+      data: {
+        type: "colab-preview:api-ws-open",
+        frameId,
+        wsId: "ws-bad",
+        path: "/ws/voice",
+        requestedNotebookId: "nb-other",
+      },
+    });
+    assert.equal(createdSockets.length, 0);
+    assert.ok(postedToPreview.some((m) => m.type === "colab-preview:ws-close" && m.wsId === "ws-bad" && m.code === 1008));
+
+    // 2. Scoped WebSocket open creates real ws://127.0.0.1:<port>/api/notebooks/nb-voice-ws/service/ws/voice?session=abc
+    await h.env.window.dispatchEvent({
+      type: "message",
+      source: iframe.contentWindow,
+      data: {
+        type: "colab-preview:api-ws-open",
+        frameId,
+        wsId: "ws-1",
+        path: "/ws/voice?session=abc",
+        protocols: ["voice.v1"],
+        requestedNotebookId: "nb-voice-ws",
+      },
+    });
+    assert.equal(createdSockets.length, 1);
+    const hostWs = createdSockets[0];
+    assert.match(hostWs.url, /^ws:\/\/127\.0\.0\.1:\d+\/api\/notebooks\/nb-voice-ws\/service\/ws\/voice\?session=abc$/);
+    assert.equal(hostWs.binaryType, "arraybuffer");
+
+    // Simulate open -> preview receives ws-open
+    hostWs.readyState = 1;
+    hostWs.onopen();
+    assert.ok(postedToPreview.some((m) => m.type === "colab-preview:ws-open" && m.wsId === "ws-1" && m.protocol === "voice.v1"));
+
+    // Preview sends text + binary PCM -> hostWs.send receives exact string and Uint8Array
+    const pcmOut = new Uint8Array([10, 20, 30, 40]);
+    await h.env.window.dispatchEvent({
+      type: "message",
+      source: iframe.contentWindow,
+      data: { type: "colab-preview:api-ws-send", frameId, wsId: "ws-1", kind: "text", data: '{"type":"text","text":"hi"}' },
+    });
+    await h.env.window.dispatchEvent({
+      type: "message",
+      source: iframe.contentWindow,
+      data: { type: "colab-preview:api-ws-send", frameId, wsId: "ws-1", kind: "bin", bytes: pcmOut },
+    });
+    assert.equal(hostWs.sent[0], '{"type":"text","text":"hi"}');
+    assert.ok(hostWs.sent[1] instanceof Uint8Array);
+    assert.deepEqual(Array.from(hostWs.sent[1]), [10, 20, 30, 40]);
+
+    // Host receives text + binary ArrayBuffer from VM -> preview receives ws-message
+    hostWs.onmessage({ data: '{"type":"ready"}' });
+    hostWs.onmessage({ data: new Uint8Array([99, 100]).buffer });
+    const txtMsg = postedToPreview.find((m) => m.type === "colab-preview:ws-message" && m.kind === "text");
+    const binMsg = postedToPreview.find((m) => m.type === "colab-preview:ws-message" && m.kind === "bin");
+    assert.equal(txtMsg?.data, '{"type":"ready"}');
+    assert.deepEqual(Array.from(binMsg?.bytes || []), [99, 100]);
+
+    // Preview sends close -> hostWs closes cleanly
+    await h.env.window.dispatchEvent({
+      type: "message",
+      source: iframe.contentWindow,
+      data: { type: "colab-preview:api-ws-close", frameId, wsId: "ws-1", code: 1000, reason: "done" },
+    });
+    assert.equal(hostWs.closedWith?.code, 1000);
+
+    // 3. Binary bodyBytes in api-service fetch passes raw Uint8Array (never JSON-stringified object)
+    const rawBin = new Uint8Array([1, 2, 3, 255]);
+    await h.env.window.dispatchEvent({
+      type: "message",
+      source: iframe.contentWindow,
+      data: {
+        type: "colab-preview:api-service",
+        frameId,
+        reqId: "svc-bin-1",
+        method: "POST",
+        path: "/v1/voice/audio",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: "",
+        bodyBytes: rawBin,
+        requestedNotebookId: "nb-voice-ws",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchBinaryBodies.length, 1);
+    assert.ok(fetchBinaryBodies[0] instanceof Uint8Array, "binary bodyBytes must stay Uint8Array, not JSON object");
+    assert.deepEqual(Array.from(fetchBinaryBodies[0]), [1, 2, 3, 255]);
+
+    h.app.destroy();
+  } finally {
+    globalThis.WebSocket = origGlobalWs;
+  }
 });
 
 

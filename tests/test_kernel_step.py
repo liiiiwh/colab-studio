@@ -2135,6 +2135,202 @@ class ErrorVisibilityTests(unittest.TestCase):
             )
         self.assertEqual(dead_ctx.exception.code, "service_unreachable")
 
+    def test_ws_framing_and_open_ws_service_full_duplex_over_comm_relay(self):
+        import queue
+        import socket
+        import types
+
+        # 1) Verify RFC 6455 accept calculation & frame roundtrip over socketpair
+        self.assertEqual(
+            kernel_step.ws_compute_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        )
+        s1, s2 = socket.socketpair()
+        try:
+            pongs = []
+            s1.sendall(kernel_step.ws_encode_frame(0x9, b"ping-data", masked=True))
+            s1.sendall(kernel_step.ws_encode_frame(0x1, "你好 WS".encode("utf-8"), masked=True))
+            s1.sendall(kernel_step.ws_encode_frame(0x2, b"\x00\x01\xff\xfe", masked=True))
+            s1.sendall(kernel_step.ws_encode_frame(0x8, b"\x03\xe8bye", masked=True))
+            m1 = kernel_step.ws_read_message(s2, expect_masked=True, on_ping=pongs.append)
+            m2 = kernel_step.ws_read_message(s2, expect_masked=True)
+            m3 = kernel_step.ws_read_message(s2, expect_masked=True)
+            self.assertEqual(pongs, [b"ping-data"])
+            self.assertEqual(m1, ("text", "你好 WS"))
+            self.assertEqual(m2, ("bin", b"\x00\x01\xff\xfe"))
+            self.assertEqual(m3, ("close", (1000, "bye")))
+        finally:
+            s1.close()
+            s2.close()
+
+        # 2) Spin up a real loopback RFC 6455 echo server and run the ACTUAL _build_ws_relay_script!
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(4)
+        ws_port = srv_sock.getsockname()[1]
+        srv_paths = []
+        srv_stop = threading.Event()
+
+        def _ws_echo_server():
+            srv_sock.settimeout(0.5)
+            while not srv_stop.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf:
+                        c = conn.recv(4096)
+                        if not c:
+                            break
+                        buf.extend(c)
+                    head = bytes(buf[: buf.index(b"\r\n\r\n")]).decode("latin-1")
+                    lines = head.split("\r\n")
+                    srv_paths.append(lines[0].split(" ")[1])
+                    hdrs = {k.strip().lower(): v.strip() for ln in lines[1:] if ":" in ln for k, v in [ln.split(":", 1)]}
+                    acc = kernel_step.ws_compute_accept(hdrs["sec-websocket-key"])
+                    conn.sendall(
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {acc}\r\n"
+                            "Sec-WebSocket-Protocol: voice.v1\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    conn.settimeout(2.0)
+                    while not srv_stop.is_set():
+                        m = kernel_step.ws_read_message(conn, expect_masked=True)
+                        if m is None or m[0] == "close":
+                            conn.sendall(kernel_step.ws_encode_frame(0x8, b"\x03\xe8ok", masked=False))
+                            break
+                        if m[0] == "text":
+                            conn.sendall(kernel_step.ws_encode_frame(0x1, ("ECHO:" + m[1]).encode("utf-8"), masked=False))
+                        elif m[0] == "bin":
+                            conn.sendall(kernel_step.ws_encode_frame(0x2, b"BIN:" + m[1], masked=False))
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        srv_t = threading.Thread(target=_ws_echo_server, daemon=True)
+        srv_t.start()
+
+        iopub_q = queue.Queue()
+        comm_registry = {}
+
+        class _FakeComm:
+            def __init__(self, target_name="", comm_id=""):
+                self.comm_id = comm_id
+                self._msg_cb = None
+                self._close_cb = None
+                comm_registry[comm_id] = self
+
+            def on_msg(self, cb):
+                self._msg_cb = cb
+
+            def on_close(self, cb):
+                self._close_cb = cb
+
+            def send(self, data):
+                iopub_q.put({"header": {"msg_type": "comm_msg"}, "content": {"comm_id": self.comm_id, "data": data}})
+
+            def close(self):
+                iopub_q.put({"header": {"msg_type": "comm_close"}, "content": {"comm_id": self.comm_id}})
+
+        class _FakeShellChannel:
+            def send(self, msg):
+                c = msg["content"]
+                comm = comm_registry.get(c["comm_id"])
+                if comm and comm._msg_cb:
+                    comm._msg_cb(msg)
+
+        class _FakeSession:
+            def msg(self, msg_type, content):
+                return {"header": {"msg_type": msg_type}, "content": content}
+
+        class _FakeWsClient:
+            def __init__(self):
+                self.session = _FakeSession()
+                self.shell_channel = _FakeShellChannel()
+                self.connection_ready = threading.Event()
+                self.connection_ready.set()
+
+            def get_iopub_msg(self, timeout=0.25):
+                return iopub_q.get(timeout=timeout)
+
+        class _ExecWsRelayRuntime:
+            def __init__(self, url, token, kernel_id=None):
+                self.kernel_id = kernel_id or "relay-ws-1"
+                self._ws = _FakeWsClient()
+                self._kernel_client = types.SimpleNamespace(_manager=types.SimpleNamespace(client=self._ws))
+
+            def connect(self):
+                pass
+
+            def execute_code(self, code, output_hook=None, timeout=None):
+                import io
+                from contextlib import redirect_stdout
+                fake_ipy = types.ModuleType("ipykernel")
+                fake_comm_mod = types.ModuleType("ipykernel.comm")
+                fake_comm_mod.Comm = _FakeComm
+                fake_ipy.comm = fake_comm_mod
+                buf = io.StringIO()
+                ns = {}
+                with patch.dict(sys.modules, {"ipykernel": fake_ipy, "ipykernel.comm": fake_comm_mod}):
+                    with redirect_stdout(buf):
+                        exec(compile(code, "<ws-relay>", "exec"), ns)
+                return [{"output_type": "stream", "name": "stdout", "text": buf.getvalue()}]
+
+            def stop(self):
+                pass
+
+        got_texts = []
+        got_bins = []
+        got_closes = []
+        got_all = threading.Event()
+
+        def _on_t(t):
+            got_texts.append(t)
+            if got_texts and got_bins:
+                got_all.set()
+
+        def _on_b(b):
+            got_bins.append(b)
+            if got_texts and got_bins:
+                got_all.set()
+
+        try:
+            bridge = kernel_step.open_ws_service(
+                _conn(),
+                port=ws_port,
+                path="/ws/voice?session=test1",
+                protocols=["voice.v1"],
+                on_text=_on_t,
+                on_bytes=_on_b,
+                on_close=lambda c, r: got_closes.append((c, r)),
+                runtime_factory=_ExecWsRelayRuntime,
+            )
+            self.assertEqual(bridge.protocol, "voice.v1")
+            self.assertEqual(srv_paths, ["/ws/voice?session=test1"])
+            self.assertTrue(bridge.send_text("hello-realtime"))
+            self.assertTrue(bridge.send_bytes(b"\x11\x22\x33"))
+            self.assertTrue(got_all.wait(5.0), f"timed out waiting for WS echo: texts={got_texts} bins={got_bins}")
+            self.assertEqual(got_texts, ["ECHO:hello-realtime"])
+            self.assertEqual(got_bins, [b"BIN:\x11\x22\x33"])
+            bridge.close(1000, "done")
+        finally:
+            srv_stop.set()
+            srv_sock.close()
+            srv_t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

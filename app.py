@@ -18,11 +18,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qsl, parse_qs, quote, urlencode, urlsplit
 
 import colab_backend
 import drive_state
 import hub
+import kernel_step
 import notebooks
 import pi_agent
 import runners
@@ -31,7 +32,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.26"
+VERSION = "0.1.27"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -383,6 +384,125 @@ class Handler(BaseHTTPRequestHandler):
                 return
             raise
 
+    def _is_ws_upgrade_request(self) -> bool:
+        upg = str(self.headers.get("Upgrade") or "").strip().lower()
+        conn = str(self.headers.get("Connection") or "").strip().lower()
+        key = str(self.headers.get("Sec-WebSocket-Key") or "").strip()
+        return upg == "websocket" and "upgrade" in conn and bool(key)
+
+    def _proxy_service_websocket(
+        self,
+        jobs_mgr,
+        *,
+        notebook_id: str,
+        subpath: str,
+        req_headers: dict | None = None,
+    ):
+        ws_key = str(self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not ws_key:
+            raise Problem(400, "缺少 Sec-WebSocket-Key 请求头。", code="invalid_websocket_handshake")
+        raw_protos = str(self.headers.get("Sec-WebSocket-Protocol") or "")
+        protocols = [p.strip() for p in raw_protos.split(",") if p.strip()][:8]
+        sock = self.connection
+        write_lock = Lock()
+        upgraded = Event()
+        early_frames: list[tuple[int, bytes]] = []
+        remote_closed = Event()
+
+        def _send_client_frame(opcode: int, payload: bytes):
+            frame = kernel_step.ws_encode_frame(opcode, payload, masked=False)
+            with write_lock:
+                if not upgraded.is_set():
+                    early_frames.append((opcode, payload))
+                    return
+                try:
+                    sock.sendall(frame)
+                except OSError:
+                    remote_closed.set()
+
+        def _on_text(text: str):
+            _send_client_frame(0x1, str(text).encode("utf-8"))
+
+        def _on_bytes(data: bytes):
+            _send_client_frame(0x2, bytes(data))
+
+        def _on_close(code: int, reason: str):
+            import struct as _struct
+            c = int(code or 1000)
+            if not (1000 <= c <= 4999) or c in (1005, 1006, 1015):
+                c = 1000
+            pl = _struct.pack("!H", c) + str(reason or "")[:120].encode("utf-8")
+            _send_client_frame(0x8, pl)
+            remote_closed.set()
+            try:
+                sock.shutdown(1)
+            except OSError:
+                pass
+
+        bridge = jobs_mgr.open_service_websocket(
+            notebook_id=notebook_id,
+            path=subpath,
+            headers=req_headers or {},
+            protocols=protocols,
+            on_text=_on_text,
+            on_bytes=_on_bytes,
+            on_close=_on_close,
+        )
+
+        accept_val = kernel_step.ws_compute_accept(ws_key)
+        resp_lines = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Accept: {accept_val}",
+        ]
+        if getattr(bridge, "protocol", ""):
+            resp_lines.append(f"Sec-WebSocket-Protocol: {bridge.protocol}")
+        handshake_bytes = ("\r\n".join(resp_lines) + "\r\n\r\n").encode("ascii")
+
+        self.close_connection = True
+        try:
+            with write_lock:
+                sock.sendall(handshake_bytes)
+                upgraded.set()
+                for op, pl in early_frames:
+                    sock.sendall(kernel_step.ws_encode_frame(op, pl, masked=False))
+                early_frames.clear()
+        except OSError:
+            bridge.close(1006, "Client disconnected during upgrade")
+            return
+
+        try:
+            sock.settimeout(1.0)
+        except OSError:
+            pass
+
+        def _reply_pong(ping_payload: bytes):
+            with write_lock:
+                try:
+                    sock.sendall(kernel_step.ws_encode_frame(0xA, ping_payload, masked=False))
+                except OSError:
+                    remote_closed.set()
+
+        try:
+            while not remote_closed.is_set():
+                msg = kernel_step.ws_read_message(sock, expect_masked=True, on_ping=_reply_pong)
+                if msg is None:
+                    break
+                kind, data = msg
+                if kind == "text":
+                    if not bridge.send_text(data):
+                        break
+                elif kind == "bin":
+                    if not bridge.send_bytes(data):
+                        break
+                elif kind == "close":
+                    c_code, c_reason = data
+                    bridge.close(c_code, c_reason)
+                    break
+        finally:
+            bridge.close(1000, "")
+
     def _cookie_session(self):
         raw = self.headers.get("Cookie")
         if not raw:
@@ -439,7 +559,9 @@ class Handler(BaseHTTPRequestHandler):
             if not asset_path.is_file():
                 raise Problem(404, "前端静态资源缺失。")
             page_csp = (
-                CSP.replace("frame-src 'self'", f"frame-src 'self' http://{preview_host}")
+                CSP.replace("frame-src 'self'", f"frame-src 'self' http://{preview_host}").replace(
+                    "connect-src 'self'", f"connect-src 'self' ws://{host}"
+                )
                 if path == "/"
                 else CSP
             )
@@ -516,6 +638,39 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
             art_path, mime = s.jobs.artifact_path(art_match.group(1), art_match.group(2))
             return self.send_file(art_path, mime)
+
+        # Full-duplex WebSocket proxy for /api/notebooks/<id>/service/<ws_path>:
+        # accepts Bearer key, HttpOnly panel_session cookie (used by Studio host bridge),
+        # or ?api_key=<key> (for external WS clients that cannot set custom headers; stripped before forwarding).
+        svc_ws_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})/service(/.*)?", path)
+        if svc_ws_match and method == "GET" and self._is_ws_upgrade_request():
+            q_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+            q_api_key = ""
+            fwd_pairs = []
+            for qk, qv in q_pairs:
+                if qk == "api_key" and not q_api_key:
+                    q_api_key = qv
+                else:
+                    fwd_pairs.append((qk, qv))
+            query_key_ok = bool(q_api_key) and hmac.compare_digest(q_api_key.encode(), s.key.encode())
+            if not (primary or role == "ui" or cookie_role == "ui" or query_key_ok):
+                raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
+            nb_id = svc_ws_match.group(1)
+            self._notebooks().get(nb_id)
+            subpath = svc_ws_match.group(2) or "/"
+            if fwd_pairs:
+                subpath = f"{subpath}?{urlencode(fwd_pairs)}"
+            req_h = {}
+            for hk in ("Accept-Language", "X-Request-Id", "User-Agent"):
+                hv = self.headers.get(hk)
+                if hv:
+                    req_h[hk] = hv
+            return self._proxy_service_websocket(
+                s.jobs,
+                notebook_id=nb_id,
+                subpath=subpath,
+                req_headers=req_h,
+            )
 
         ipynb_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})/export\.ipynb", path)
         if ipynb_match and method == "GET":

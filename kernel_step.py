@@ -5,13 +5,17 @@ import base64
 import binascii
 from collections import deque
 from contextlib import contextmanager
+import hashlib
 import inspect
 import json
 import logging
 import mimetypes
+import os
 import posixpath
 from pathlib import PurePosixPath
 import re
+import socket
+import struct
 import textwrap
 import threading
 import time
@@ -3158,3 +3162,659 @@ def stream_http_service(
                 except Exception:
                     pass
     raise colab_backend.Problem(502, "Colab 服务流式代理重试失败。", code="service_proxy_transport_error")
+
+
+_WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_WS_OPEN_PREFIX = "COLAB_WS_OPEN "
+_WS_ERR_PREFIX = "COLAB_WS_ERR "
+_WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+
+
+def ws_compute_accept(sec_websocket_key: str) -> str:
+    raw = (str(sec_websocket_key or "").strip() + _WS_MAGIC_GUID).encode("ascii")
+    return base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
+
+
+def ws_encode_frame(opcode: int, payload: bytes = b"", *, masked: bool = False) -> bytes:
+    data = bytes(payload or b"")
+    length = len(data)
+    b0 = 0x80 | (opcode & 0x0F)
+    mask_bit = 0x80 if masked else 0x00
+    if length < 126:
+        header = bytes([b0, mask_bit | length])
+    elif length < 65536:
+        header = struct.pack("!BBH", b0, mask_bit | 126, length)
+    else:
+        header = struct.pack("!BBQ", b0, mask_bit | 127, length)
+    if not masked:
+        return header + data
+    mask_key = os.urandom(4)
+    masked_data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+    return header + mask_key + masked_data
+
+
+def _ws_recv_exact(sock, n: int) -> bytes | None:
+    if n <= 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < n:
+        try:
+            chunk = sock.recv(n - len(buf))
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def ws_read_message(
+    sock,
+    *,
+    expect_masked: bool = True,
+    max_bytes: int = _WS_MAX_MESSAGE_BYTES,
+    on_ping=None,
+) -> tuple[str, bytes | str | tuple[int, str]] | None:
+    """Read one complete RFC 6455 WebSocket message from a TCP socket.
+
+    Returns:
+      - ('text', str)
+      - ('bin', bytes)
+      - ('close', (code: int, reason: str))
+      - None on EOF / socket error.
+    Automatically answers ping frames when ``on_ping`` is provided.
+    """
+    frag_op: int | None = None
+    frag_buf = bytearray()
+    while True:
+        hdr = _ws_recv_exact(sock, 2)
+        if hdr is None:
+            return None
+        b0, b1 = hdr[0], hdr[1]
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        is_masked = bool(b1 & 0x80)
+        if expect_masked and not is_masked:
+            return ("close", (1002, "Client frames must be masked"))
+        length = b1 & 0x7F
+        if length == 126:
+            ext = _ws_recv_exact(sock, 2)
+            if ext is None:
+                return None
+            length = struct.unpack("!H", ext)[0]
+        elif length == 127:
+            ext = _ws_recv_exact(sock, 8)
+            if ext is None:
+                return None
+            length = struct.unpack("!Q", ext)[0]
+        if length > max_bytes or (len(frag_buf) + length) > max_bytes:
+            return ("close", (1009, "Message too big"))
+        mask_key = _ws_recv_exact(sock, 4) if is_masked else None
+        if is_masked and mask_key is None:
+            return None
+        payload = _ws_recv_exact(sock, length)
+        if payload is None:
+            return None
+        if is_masked and mask_key:
+            payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+        if opcode == 0x8:  # Close
+            code = 1000
+            reason = ""
+            if len(payload) >= 2:
+                code = struct.unpack("!H", payload[:2])[0]
+                reason = payload[2:].decode("utf-8", errors="replace")[:120]
+            return ("close", (code, reason))
+        if opcode == 0x9:  # Ping
+            if callable(on_ping):
+                try:
+                    on_ping(payload)
+                except Exception:
+                    pass
+            continue
+        if opcode == 0xA:  # Pong
+            continue
+        if opcode in (0x1, 0x2):
+            if fin and frag_op is None:
+                if opcode == 0x1:
+                    return ("text", payload.decode("utf-8", errors="replace"))
+                return ("bin", payload)
+            frag_op = opcode
+            frag_buf = bytearray(payload)
+            if fin:
+                out = bytes(frag_buf)
+                op = frag_op
+                frag_op = None
+                frag_buf = bytearray()
+                return ("text", out.decode("utf-8", errors="replace")) if op == 0x1 else ("bin", out)
+        elif opcode == 0x0 and frag_op is not None:
+            frag_buf.extend(payload)
+            if fin:
+                out = bytes(frag_buf)
+                op = frag_op
+                frag_op = None
+                frag_buf = bytearray()
+                return ("text", out.decode("utf-8", errors="replace")) if op == 0x1 else ("bin", out)
+
+
+def _build_ws_relay_script(
+    port: int,
+    path: str,
+    comm_id: str,
+    headers: dict[str, str] | None = None,
+    protocols: list[str] | None = None,
+    connect_timeout: float = 15.0,
+) -> str:
+    safe_headers = {}
+    for k, v in (headers or {}).items():
+        lk = str(k or "").strip().lower()
+        if lk in ("accept-language", "x-request-id", "user-agent"):
+            sv = str(v or "").replace("\r", "").replace("\n", "").strip()
+            if sv:
+                safe_headers[str(k).strip()] = sv[:256]
+    clean_protos = [
+        str(p).replace("\r", "").replace("\n", "").strip()[:64]
+        for p in (protocols or [])
+        if isinstance(p, str) and p.strip()
+    ][:8]
+    ct = max(3.0, min(float(connect_timeout or 15.0), 60.0))
+    return (
+        "def _colab_ws_relay_start():\n"
+        "    import base64, hashlib, json, os, socket, struct, sys, threading\n"
+        "    from ipykernel.comm import Comm\n"
+        f"    _port = {int(port)}\n"
+        f"    _path = {path!r}\n"
+        f"    _cid = {comm_id!r}\n"
+        f"    _extra_h = {safe_headers!r}\n"
+        f"    _protos = {clean_protos!r}\n"
+        f"    _timeout = {ct!r}\n"
+        "    _MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'\n"
+        "    _MAX = 16 * 1024 * 1024\n"
+        "    def _send_frame(sock, lock, opcode, data=b''):\n"
+        "        data = bytes(data or b'')\n"
+        "        ln = len(data)\n"
+        "        b0 = 0x80 | (opcode & 0x0F)\n"
+        "        if ln < 126:\n"
+        "            hdr = bytes([b0, 0x80 | ln])\n"
+        "        elif ln < 65536:\n"
+        "            hdr = struct.pack('!BBH', b0, 0x80 | 126, ln)\n"
+        "        else:\n"
+        "            hdr = struct.pack('!BBQ', b0, 0x80 | 127, ln)\n"
+        "        mk = os.urandom(4)\n"
+        "        masked = bytes(b ^ mk[i & 3] for i, b in enumerate(data))\n"
+        "        with lock:\n"
+        "            sock.sendall(hdr + mk + masked)\n"
+        "    try:\n"
+        "        _sock = socket.create_connection(('127.0.0.1', _port), timeout=_timeout)\n"
+        "        _sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)\n"
+        "        _key = base64.b64encode(os.urandom(16)).decode('ascii')\n"
+        "        _lines = [\n"
+        "            f'GET {_path} HTTP/1.1',\n"
+        "            f'Host: 127.0.0.1:{_port}',\n"
+        "            'Upgrade: websocket',\n"
+        "            'Connection: Upgrade',\n"
+        "            f'Sec-WebSocket-Key: {_key}',\n"
+        "            'Sec-WebSocket-Version: 13',\n"
+        "        ]\n"
+        "        if _protos:\n"
+        "            _lines.append('Sec-WebSocket-Protocol: ' + ', '.join(_protos))\n"
+        "        for _hk, _hv in _extra_h.items():\n"
+        "            _lines.append(f'{_hk}: {_hv}')\n"
+        "        _sock.sendall(('\\r\\n'.join(_lines) + '\\r\\n\\r\\n').encode('utf-8'))\n"
+        "        _buf = bytearray()\n"
+        "        while b'\\r\\n\\r\\n' not in _buf:\n"
+        "            _c = _sock.recv(4096)\n"
+        "            if not _c:\n"
+        "                raise ConnectionError('VM service closed before WebSocket handshake completed')\n"
+        "            _buf.extend(_c)\n"
+        "            if len(_buf) > 65536:\n"
+        "                raise ValueError('WebSocket handshake response header too large')\n"
+        "        _sep = _buf.index(b'\\r\\n\\r\\n')\n"
+        "        _head_bytes = bytes(_buf[:_sep])\n"
+        "        _leftover = bytearray(_buf[_sep + 4:])\n"
+        "        _hlines = _head_bytes.decode('latin-1', errors='replace').split('\\r\\n')\n"
+        "        _status_parts = _hlines[0].split(' ', 2)\n"
+        "        _status = int(_status_parts[1]) if len(_status_parts) >= 2 and _status_parts[1].isdigit() else 502\n"
+        "        if _status != 101:\n"
+        "            _sock.close()\n"
+        "            sys.stdout.write('COLAB_WS_ERR ' + json.dumps({'status': _status, 'message': _hlines[0]}, ensure_ascii=False) + '\\n')\n"
+        "            sys.stdout.flush()\n"
+        "            return\n"
+        "        _resp_h = {}\n"
+        "        for _hl in _hlines[1:]:\n"
+        "            if ':' in _hl:\n"
+        "                _k, _v = _hl.split(':', 1)\n"
+        "                _resp_h[_k.strip().lower()] = _v.strip()\n"
+        "        _exp_acc = base64.b64encode(hashlib.sha1((_key + _MAGIC).encode('ascii')).digest()).decode('ascii')\n"
+        "        if _resp_h.get('sec-websocket-accept') != _exp_acc:\n"
+        "            _sock.close()\n"
+        "            sys.stdout.write('COLAB_WS_ERR ' + json.dumps({'status': 502, 'message': 'Invalid Sec-WebSocket-Accept from VM service'}, ensure_ascii=False) + '\\n')\n"
+        "            sys.stdout.flush()\n"
+        "            return\n"
+        "        _sock.settimeout(None)\n"
+        "    except Exception as _exc:\n"
+        "        sys.stdout.write('COLAB_WS_ERR ' + json.dumps({'status': 502, 'type': type(_exc).__name__, 'message': str(_exc)}, ensure_ascii=False) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        return\n"
+        "    _wlock = threading.Lock()\n"
+        "    _closed = {'v': False}\n"
+        "    _comm = Comm(target_name='colab_ws_relay', comm_id=_cid)\n"
+        "    _reg = globals().setdefault('_COLAB_WS_RELAYS', {})\n"
+        "    def _shutdown_sock():\n"
+        "        if _closed['v']:\n"
+        "            return\n"
+        "        _closed['v'] = True\n"
+        "        try:\n"
+        "            _sock.shutdown(socket.SHUT_RDWR)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        try:\n"
+        "            _sock.close()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        _reg.pop(_cid, None)\n"
+        "    def _on_comm_msg(_msg):\n"
+        "        _d = (_msg.get('content') or {}).get('data')\n"
+        "        if not isinstance(_d, dict) or _closed['v']:\n"
+        "            return\n"
+        "        _op = _d.get('op')\n"
+        "        try:\n"
+        "            if _op == 'text':\n"
+        "                _send_frame(_sock, _wlock, 0x1, str(_d.get('data') or '').encode('utf-8'))\n"
+        "            elif _op == 'bin':\n"
+        "                _raw = base64.b64decode(str(_d.get('b64') or ''))\n"
+        "                _send_frame(_sock, _wlock, 0x2, _raw)\n"
+        "            elif _op == 'close':\n"
+        "                _code = int(_d.get('code') or 1000)\n"
+        "                _reason = str(_d.get('reason') or '')[:120].encode('utf-8')\n"
+        "                try:\n"
+        "                    _send_frame(_sock, _wlock, 0x8, struct.pack('!H', _code) + _reason)\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "                _shutdown_sock()\n"
+        "        except Exception:\n"
+        "            _shutdown_sock()\n"
+        "    _comm.on_msg(_on_comm_msg)\n"
+        "    _comm.on_close(lambda _m: _shutdown_sock())\n"
+        "    def _recv_n(n):\n"
+        "        while len(_leftover) < n:\n"
+        "            _chunk = _sock.recv(max(4096, n - len(_leftover)))\n"
+        "            if not _chunk:\n"
+        "                return None\n"
+        "            _leftover.extend(_chunk)\n"
+        "        _out = bytes(_leftover[:n])\n"
+        "        del _leftover[:n]\n"
+        "        return _out\n"
+        "    def _reader():\n"
+        "        _fop = None\n"
+        "        _fbuf = bytearray()\n"
+        "        _close_code = 1000\n"
+        "        _close_reason = ''\n"
+        "        try:\n"
+        "            while not _closed['v']:\n"
+        "                _h = _recv_n(2)\n"
+        "                if _h is None:\n"
+        "                    break\n"
+        "                _fin = bool(_h[0] & 0x80)\n"
+        "                _op = _h[0] & 0x0F\n"
+        "                _msk = bool(_h[1] & 0x80)\n"
+        "                _ln = _h[1] & 0x7F\n"
+        "                if _ln == 126:\n"
+        "                    _e = _recv_n(2)\n"
+        "                    if _e is None: break\n"
+        "                    _ln = struct.unpack('!H', _e)[0]\n"
+        "                elif _ln == 127:\n"
+        "                    _e = _recv_n(8)\n"
+        "                    if _e is None: break\n"
+        "                    _ln = struct.unpack('!Q', _e)[0]\n"
+        "                if _ln > _MAX or (len(_fbuf) + _ln) > _MAX:\n"
+        "                    _close_code = 1009\n"
+        "                    _close_reason = 'Frame too large'\n"
+        "                    break\n"
+        "                _mk = _recv_n(4) if _msk else None\n"
+        "                if _msk and _mk is None: break\n"
+        "                _pl = _recv_n(_ln)\n"
+        "                if _pl is None: break\n"
+        "                if _msk and _mk:\n"
+        "                    _pl = bytes(b ^ _mk[i & 3] for i, b in enumerate(_pl))\n"
+        "                if _op == 0x8:\n"
+        "                    if len(_pl) >= 2:\n"
+        "                        _close_code = struct.unpack('!H', _pl[:2])[0]\n"
+        "                        _close_reason = _pl[2:].decode('utf-8', errors='replace')[:120]\n"
+        "                    try:\n"
+        "                        _send_frame(_sock, _wlock, 0x8, _pl[:2] if len(_pl) >= 2 else struct.pack('!H', 1000))\n"
+        "                    except Exception:\n"
+        "                        pass\n"
+        "                    break\n"
+        "                if _op == 0x9:\n"
+        "                    try:\n"
+        "                        _send_frame(_sock, _wlock, 0xA, _pl)\n"
+        "                    except Exception:\n"
+        "                        pass\n"
+        "                    continue\n"
+        "                if _op == 0xA:\n"
+        "                    continue\n"
+        "                if _op in (0x1, 0x2):\n"
+        "                    if _fin and _fop is None:\n"
+        "                        if _op == 0x1:\n"
+        "                            _comm.send({'op': 'text', 'data': _pl.decode('utf-8', errors='replace')})\n"
+        "                        else:\n"
+        "                            _comm.send({'op': 'bin', 'b64': base64.b64encode(_pl).decode('ascii')})\n"
+        "                    else:\n"
+        "                        _fop = _op\n"
+        "                        _fbuf = bytearray(_pl)\n"
+        "                        if _fin:\n"
+        "                            _full = bytes(_fbuf); _fbuf = bytearray(); _cur = _fop; _fop = None\n"
+        "                            if _cur == 0x1:\n"
+        "                                _comm.send({'op': 'text', 'data': _full.decode('utf-8', errors='replace')})\n"
+        "                            else:\n"
+        "                                _comm.send({'op': 'bin', 'b64': base64.b64encode(_full).decode('ascii')})\n"
+        "                elif _op == 0x0 and _fop is not None:\n"
+        "                    _fbuf.extend(_pl)\n"
+        "                    if _fin:\n"
+        "                        _full = bytes(_fbuf); _fbuf = bytearray(); _cur = _fop; _fop = None\n"
+        "                        if _cur == 0x1:\n"
+        "                            _comm.send({'op': 'text', 'data': _full.decode('utf-8', errors='replace')})\n"
+        "                        else:\n"
+        "                            _comm.send({'op': 'bin', 'b64': base64.b64encode(_full).decode('ascii')})\n"
+        "        except Exception as _re:\n"
+        "            _close_code = 1011\n"
+        "            _close_reason = str(_re)[:120]\n"
+        "        finally:\n"
+        "            _was_closed = _closed['v']\n"
+        "            _shutdown_sock()\n"
+        "            if not _was_closed:\n"
+        "                try:\n"
+        "                    _comm.send({'op': 'close', 'code': _close_code, 'reason': _close_reason})\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            try:\n"
+        "                _comm.close()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "    _t = threading.Thread(target=_reader, daemon=True)\n"
+        "    _reg[_cid] = (_comm, _sock, _t)\n"
+        "    _t.start()\n"
+        "    sys.stdout.write('COLAB_WS_OPEN ' + json.dumps({'comm_id': _cid, 'protocol': _resp_h.get('sec-websocket-protocol', '')}, ensure_ascii=False) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "_colab_ws_relay_start()\n"
+        "del _colab_ws_relay_start\n"
+    )
+
+
+class _RemoteWebSocketBridge:
+    """Full-duplex WebSocket bridge over a pooled Colab Jupyter relay kernel via ipykernel Comm."""
+
+    def __init__(
+        self,
+        *,
+        slot: _ServiceRelaySlot | None,
+        rt,
+        use_pool: bool,
+        comm_id: str,
+        protocol: str,
+        on_text,
+        on_bytes,
+        on_close,
+    ):
+        self._slot = slot
+        self._rt = rt
+        self._use_pool = use_pool
+        self.comm_id = comm_id
+        self.protocol = protocol or ""
+        self._on_text = on_text
+        self._on_bytes = on_bytes
+        self._on_close = on_close
+        self._send_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._healthy = True
+        self._done = threading.Event()
+        self._ws = getattr(getattr(getattr(rt, "_kernel_client", None), "_manager", None), "client", None)
+        self._reader = threading.Thread(target=self._pump_iopub, name=f"colab-ws-{comm_id[:8]}", daemon=True)
+        self._reader.start()
+
+    def _send_comm(self, data: dict) -> bool:
+        with self._send_lock:
+            if self._closed:
+                return False
+            ws = self._ws
+            if ws is None:
+                return False
+            try:
+                msg = ws.session.msg("comm_msg", {"comm_id": self.comm_id, "data": data})
+                ws.shell_channel.send(msg)
+                return True
+            except Exception:
+                self._healthy = False
+                return False
+
+    def send_text(self, text: str) -> bool:
+        return self._send_comm({"op": "text", "data": str(text)})
+
+    def send_bytes(self, data: bytes) -> bool:
+        return self._send_comm({"op": "bin", "b64": base64.b64encode(bytes(data)).decode("ascii")})
+
+    def _finish_slot(self) -> None:
+        slot = self._slot
+        rt = self._rt
+        self._slot = None
+        self._rt = None
+        if self._use_pool and slot is not None:
+            _SERVICE_RELAY_POOL.release(slot, healthy=self._healthy)
+        elif rt is not None:
+            try:
+                rt.stop()
+            except Exception:
+                pass
+
+    def _notify_close_once(self, code: int, reason: str, *, from_remote: bool) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._done.set()
+        if from_remote and callable(self._on_close):
+            try:
+                self._on_close(code, reason)
+            except Exception:
+                pass
+
+    def _pump_iopub(self) -> None:
+        ws = self._ws
+        close_code = 1000
+        close_reason = ""
+        try:
+            while not self._closed:
+                if ws is None:
+                    close_code, close_reason = 1011, "Relay kernel socket unavailable"
+                    self._healthy = False
+                    break
+                ready = getattr(ws, "connection_ready", None)
+                if ready is not None and callable(getattr(ready, "is_set", None)) and not ready.is_set():
+                    close_code, close_reason = 1011, "Colab tunnel disconnected"
+                    self._healthy = False
+                    break
+                try:
+                    msg = ws.get_iopub_msg(timeout=0.25)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = (msg.get("header") or {}).get("msg_type")
+                content = msg.get("content") or {}
+                if content.get("comm_id") != self.comm_id:
+                    continue
+                if mtype == "comm_close":
+                    break
+                if mtype != "comm_msg":
+                    continue
+                payload = content.get("data")
+                if not isinstance(payload, dict):
+                    continue
+                op = payload.get("op")
+                if op == "text":
+                    if callable(self._on_text):
+                        try:
+                            self._on_text(str(payload.get("data") or ""))
+                        except Exception:
+                            break
+                elif op == "bin":
+                    if callable(self._on_bytes):
+                        try:
+                            raw = base64.b64decode(str(payload.get("b64") or ""))
+                            self._on_bytes(raw)
+                        except Exception:
+                            break
+                elif op == "close":
+                    close_code = int(payload.get("code") or 1000)
+                    close_reason = str(payload.get("reason") or "")[:120]
+                    break
+        finally:
+            self._notify_close_once(close_code, close_reason, from_remote=True)
+            self._finish_slot()
+
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        already = False
+        with self._close_lock:
+            if self._closed:
+                already = True
+            else:
+                self._closed = True
+        if not already:
+            ws = self._ws
+            if ws is not None:
+                try:
+                    with self._send_lock:
+                        msg = ws.session.msg(
+                            "comm_msg",
+                            {"comm_id": self.comm_id, "data": {"op": "close", "code": int(code), "reason": str(reason)[:120]}},
+                        )
+                        ws.shell_channel.send(msg)
+                except Exception:
+                    self._healthy = False
+            self._done.set()
+            if self._reader.is_alive() and threading.current_thread() is not self._reader:
+                self._reader.join(timeout=1.5)
+            self._finish_slot()
+
+
+def open_ws_service(
+    connection: dict,
+    *,
+    port: int,
+    path: str,
+    headers: dict[str, str] | None = None,
+    protocols: list[str] | None = None,
+    on_text,
+    on_bytes,
+    on_close,
+    connect_timeout: float = 15.0,
+    runtime_factory=None,
+) -> _RemoteWebSocketBridge:
+    """Open a full-duplex WebSocket relay to ws://127.0.0.1:<port><path> inside a warm Colab VM."""
+    p, _m, clean_path = _validate_proxy_target(port, "GET", path)
+    eff_factory = ColabRuntime if runtime_factory is None else runtime_factory
+    use_pool = runtime_factory is None
+    extra_secrets = tuple(s for s in (connection.get("token"),) if isinstance(s, str) and len(s) >= 8)
+    max_attempts = 2 if use_pool else 1
+
+    for attempt in range(max_attempts):
+        comm_id = f"ws-{uuid4().hex[:16]}"
+        script = _build_ws_relay_script(
+            p,
+            clean_path,
+            comm_id,
+            headers=headers,
+            protocols=protocols,
+            connect_timeout=connect_timeout,
+        )
+        slot: _ServiceRelaySlot | None = None
+        rt = None
+        try:
+            if use_pool:
+                slot = _SERVICE_RELAY_POOL.acquire(connection, runtime_factory=eff_factory)
+                rt = slot.rt
+            else:
+                rt = eff_factory(connection["url"], connection["token"], kernel_id=None)
+                _ensure_runtime_connected(rt)
+
+            outputs = rt.execute_code(script, timeout=max(10.0, float(connect_timeout or 15.0) + 10.0))
+            for item in outputs or []:
+                if isinstance(item, dict) and item.get("output_type") == "error":
+                    raise _extract_error_problem(item, "ws_proxy", code="ws_proxy_error", extra_secrets=extra_secrets)
+
+            stdout_txt = "".join(
+                item.get("text", "")
+                for item in (outputs or [])
+                if isinstance(item, dict) and item.get("name") == "stdout" and isinstance(item.get("text"), str)
+            )
+            opened_meta = None
+            err_meta = None
+            for line in stdout_txt.splitlines():
+                if line.startswith(_WS_OPEN_PREFIX):
+                    try:
+                        opened_meta = json.loads(line[len(_WS_OPEN_PREFIX) :])
+                    except ValueError:
+                        opened_meta = {"comm_id": comm_id, "protocol": ""}
+                elif line.startswith(_WS_ERR_PREFIX):
+                    try:
+                        err_meta = json.loads(line[len(_WS_ERR_PREFIX) :])
+                    except ValueError:
+                        err_meta = {"status": 502, "message": line[len(_WS_ERR_PREFIX) :]}
+
+            if err_meta is not None:
+                st = int(err_meta.get("status") or 502)
+                msg = _redact(err_meta.get("message") or "WebSocket handshake failed", extra_secrets)
+                if use_pool and slot is not None:
+                    _SERVICE_RELAY_POOL.release(slot, healthy=True)
+                elif rt is not None:
+                    try:
+                        rt.stop()
+                    except Exception:
+                        pass
+                raise colab_backend.Problem(
+                    st if 400 <= st < 600 else 502,
+                    f"无法建立 Colab 内部 WebSocket 连接（127.0.0.1:{p}{clean_path}）：{msg}",
+                    code="ws_handshake_failed",
+                    detail=msg,
+                )
+
+            if opened_meta is None:
+                raise colab_backend.Problem(
+                    502,
+                    f"Colab 内部 WebSocket（127.0.0.1:{p}{clean_path}）未返回握手就绪信号。",
+                    code="ws_handshake_failed",
+                )
+
+            return _RemoteWebSocketBridge(
+                slot=slot,
+                rt=rt,
+                use_pool=use_pool,
+                comm_id=str(opened_meta.get("comm_id") or comm_id),
+                protocol=str(opened_meta.get("protocol") or ""),
+                on_text=on_text,
+                on_bytes=on_bytes,
+                on_close=on_close,
+            )
+        except colab_backend.Problem:
+            raise
+        except Exception as exc:
+            if use_pool and slot is not None:
+                _SERVICE_RELAY_POOL.release(slot, healthy=False)
+            elif rt is not None:
+                try:
+                    rt.stop()
+                except Exception:
+                    pass
+            if attempt + 1 < max_attempts:
+                continue
+            raise colab_backend.Problem(
+                502,
+                f"Colab WebSocket 代理建立失败：{type(exc).__name__}",
+                code="ws_proxy_transport_error",
+                detail=_redact(str(exc), extra_secrets),
+            ) from exc
+    raise colab_backend.Problem(502, "Colab WebSocket 代理重试失败。", code="ws_proxy_transport_error")

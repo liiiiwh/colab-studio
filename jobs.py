@@ -3627,21 +3627,13 @@ class Jobs:
                 return dict(candidates[0])
         return None
 
-    def stream_service_request(
+    def _resolve_service_target(
         self,
         *,
         notebook_id: str | None = None,
         model: str | None = None,
-        method: str = "GET",
-        path: str = "/health",
-        headers: dict | None = None,
-        body: bytes = b"",
-        on_head,
-        on_chunk,
-        cancel_event: Event | None = None,
-        timeout: float = 300.0,
-    ) -> dict:
-        """Stream an HTTP/SSE request to a Notebook's live local HTTP server inside its warm Colab VM."""
+    ) -> tuple[dict, int]:
+        """Resolve a warm Notebook VM's fresh connection info and local HTTP/WS service port."""
         loc = self._job_locale()
         target_ep = None
         rt_snapshot = None
@@ -3728,6 +3720,24 @@ class Jobs:
                     w_cur["expires_at"] = refreshed["expires_at"]
                     self._persist_runtime_state()
 
+        return conn, int(svc_port)
+
+    def stream_service_request(
+        self,
+        *,
+        notebook_id: str | None = None,
+        model: str | None = None,
+        method: str = "GET",
+        path: str = "/health",
+        headers: dict | None = None,
+        body: bytes = b"",
+        on_head,
+        on_chunk,
+        cancel_event: Event | None = None,
+        timeout: float = 300.0,
+    ) -> dict:
+        """Stream an HTTP/SSE request to a Notebook's live local HTTP server inside its warm Colab VM."""
+        conn, svc_port = self._resolve_service_target(notebook_id=notebook_id, model=model)
         executor = self._get_executor()
         stream_fn = getattr(executor, "stream_http_service", None)
         if not callable(stream_fn):
@@ -3735,7 +3745,7 @@ class Jobs:
 
         return stream_fn(
             conn,
-            port=int(svc_port),
+            port=svc_port,
             method=method,
             path=path,
             headers=headers or {},
@@ -3744,6 +3754,37 @@ class Jobs:
             on_chunk=on_chunk,
             cancel_event=cancel_event,
             timeout=timeout,
+        )
+
+    def open_service_websocket(
+        self,
+        *,
+        notebook_id: str,
+        path: str = "/ws",
+        headers: dict | None = None,
+        protocols: list[str] | None = None,
+        on_text,
+        on_bytes,
+        on_close,
+        connect_timeout: float = 15.0,
+    ):
+        """Open a full-duplex WebSocket tunnel to a Notebook's live local server inside its warm Colab VM."""
+        conn, svc_port = self._resolve_service_target(notebook_id=notebook_id)
+        executor = self._get_executor()
+        open_fn = getattr(executor, "open_ws_service", None)
+        if not callable(open_fn):
+            raise Problem(501, "当前执行器不支持 WebSocket 服务代理。", code="ws_proxy_unsupported")
+
+        return open_fn(
+            conn,
+            port=svc_port,
+            path=path,
+            headers=headers or {},
+            protocols=protocols or [],
+            on_text=on_text,
+            on_bytes=on_bytes,
+            on_close=on_close,
+            connect_timeout=connect_timeout,
         )
 
     def release_active_runtime(self, endpoint=None, *, notebook_id=None, all_runtimes=False):

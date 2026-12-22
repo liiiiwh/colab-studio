@@ -1473,6 +1473,19 @@
     const startingNotebookIds = new Set();
     const dirtyLoadParamNotebookIds = new Set();
     const previewServiceAborts = new Map();
+    const previewServiceSockets = new Map();
+
+    function closePreviewFrameSockets(frameId) {
+      const prefix = `${frameId}:`;
+      for (const [k, ws] of previewServiceSockets.entries()) {
+        if (!frameId || k.startsWith(prefix)) {
+          previewServiceSockets.delete(k);
+          try {
+            ws.close(1000, "Preview closed");
+          } catch {}
+        }
+      }
+    }
     let driveAuthRefreshInFlight = false;
     let pageReturnInFlight = false;
     let lastPageReturnAt = 0;
@@ -1743,10 +1756,23 @@
           if (token) hdrs.Authorization = "Bearer " + token;
           const init = { method, headers: hdrs };
           if (ctrl) init.signal = ctrl.signal;
-          if (method !== "GET" && method !== "HEAD" && typeof msg.body === "string" && msg.body.length > 0) {
-            init.body = msg.body;
-            if (!hdrs["Content-Type"] && !hdrs["content-type"]) {
-              hdrs["Content-Type"] = "application/json";
+          if (method !== "GET" && method !== "HEAD") {
+            if (msg.bodyBytes && (msg.bodyBytes instanceof ArrayBuffer || ArrayBuffer.isView(msg.bodyBytes))) {
+              const u8 =
+                msg.bodyBytes instanceof Uint8Array
+                  ? msg.bodyBytes
+                  : msg.bodyBytes instanceof ArrayBuffer
+                    ? new Uint8Array(msg.bodyBytes)
+                    : new Uint8Array(msg.bodyBytes.buffer, msg.bodyBytes.byteOffset, msg.bodyBytes.byteLength);
+              init.body = u8;
+              if (!hdrs["Content-Type"] && !hdrs["content-type"]) {
+                hdrs["Content-Type"] = "application/octet-stream";
+              }
+            } else if (typeof msg.body === "string" && msg.body.length > 0) {
+              init.body = msg.body;
+              if (!hdrs["Content-Type"] && !hdrs["content-type"]) {
+                hdrs["Content-Type"] = "application/json";
+              }
             }
           }
           return await fetch(url, init);
@@ -2232,6 +2258,167 @@
           previewServiceAborts.delete(abortKey);
           try {
             ctrl.abort();
+          } catch {}
+        }
+      } else if (msg.type === "colab-preview:api-ws-open") {
+        const wsId = String(msg.wsId || "").trim();
+        const wsKey = `${msg.frameId}:${wsId}`;
+        const nbId = entry.notebookId;
+        const requestedNb = String(msg.requestedNotebookId || "").trim();
+        const nb = notebooks.find((n) => n.id === nbId) || (activeNotebook?.id === nbId ? activeNotebook : null);
+        const failWs = (code, reason) => {
+          try {
+            targetWin.postMessage({ type: "colab-preview:ws-error", frameId: msg.frameId, wsId, message: reason }, "*");
+            targetWin.postMessage(
+              { type: "colab-preview:ws-close", frameId: msg.frameId, wsId, code, reason, wasClean: false },
+              "*"
+            );
+          } catch {}
+        };
+        if (!nbId || !wsId || (requestedNb && requestedNb !== nbId)) {
+          failWs(1008, "Preview may only access its own Notebook service.");
+          return;
+        }
+        const matchedWarm = nb ? getWarmRuntimeForNotebook(runtimeState, nb) : null;
+        const warmReady = Boolean(
+          matchedWarm &&
+            !matchedWarm.needs_kernel_restart &&
+            (matchedWarm.loaded_at ||
+              matchedWarm.model ||
+              (matchedWarm.loaded_at === undefined && matchedWarm.model === undefined))
+        );
+        if (!warmReady) {
+          failWs(
+            1008,
+            L(
+              "Service is not started yet. Click Start Service first — interactive previews never auto-start GPUs.",
+              "服务尚未启动就绪，请先点击「启动服务」启动 GPU；交互预览不会自动启动服务。"
+            )
+          );
+          return;
+        }
+        const WsCtor = window.WebSocket || globalThis.WebSocket;
+        if (typeof WsCtor !== "function") {
+          failWs(1011, "WebSocket is unavailable in this host environment.");
+          return;
+        }
+        let subpath = String(msg.path || "/").trim();
+        if (!subpath.startsWith("/")) subpath = "/" + subpath;
+        const wsOrigin = String(location.origin || "http://127.0.0.1:8870").replace(/^http/i, "ws");
+        const wsUrl = `${wsOrigin}/api/notebooks/${encodeURIComponent(nbId)}/service${subpath}`;
+        const protos = Array.isArray(msg.protocols) ? msg.protocols.filter((p) => typeof p === "string" && p.trim()) : [];
+        let ws;
+        try {
+          ws = protos.length > 0 ? new WsCtor(wsUrl, protos) : new WsCtor(wsUrl);
+          ws.binaryType = "arraybuffer";
+        } catch (err) {
+          failWs(1011, formatError(err));
+          return;
+        }
+        previewServiceSockets.set(wsKey, ws);
+        ws.onopen = () => {
+          try {
+            targetWin.postMessage(
+              { type: "colab-preview:ws-open", frameId: msg.frameId, wsId, protocol: ws.protocol || "" },
+              "*"
+            );
+          } catch {
+            try {
+              ws.close(1000, "Preview detached");
+            } catch {}
+          }
+        };
+        ws.onmessage = (wev) => {
+          const data = wev?.data;
+          try {
+            if (typeof data === "string") {
+              targetWin.postMessage(
+                { type: "colab-preview:ws-message", frameId: msg.frameId, wsId, kind: "text", data },
+                "*"
+              );
+            } else if (data instanceof ArrayBuffer) {
+              targetWin.postMessage(
+                { type: "colab-preview:ws-message", frameId: msg.frameId, wsId, kind: "bin", bytes: new Uint8Array(data) },
+                "*"
+              );
+            } else if (data && ArrayBuffer.isView(data)) {
+              targetWin.postMessage(
+                {
+                  type: "colab-preview:ws-message",
+                  frameId: msg.frameId,
+                  wsId,
+                  kind: "bin",
+                  bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+                },
+                "*"
+              );
+            } else if (data && typeof data.arrayBuffer === "function") {
+              data.arrayBuffer().then((ab) => {
+                try {
+                  targetWin.postMessage(
+                    { type: "colab-preview:ws-message", frameId: msg.frameId, wsId, kind: "bin", bytes: new Uint8Array(ab) },
+                    "*"
+                  );
+                } catch {}
+              }).catch(() => {});
+            }
+          } catch {
+            try {
+              ws.close(1000, "Preview detached");
+            } catch {}
+          }
+        };
+        ws.onerror = () => {
+          try {
+            targetWin.postMessage(
+              { type: "colab-preview:ws-error", frameId: msg.frameId, wsId, message: "WebSocket connection failed" },
+              "*"
+            );
+          } catch {}
+        };
+        ws.onclose = (cev) => {
+          previewServiceSockets.delete(wsKey);
+          try {
+            targetWin.postMessage(
+              {
+                type: "colab-preview:ws-close",
+                frameId: msg.frameId,
+                wsId,
+                code: Number(cev?.code || 1000),
+                reason: String(cev?.reason || ""),
+                wasClean: Boolean(cev?.wasClean),
+              },
+              "*"
+            );
+          } catch {}
+        };
+      } else if (msg.type === "colab-preview:api-ws-send") {
+        const wsKey = `${msg.frameId}:${msg.wsId || ""}`;
+        const ws = previewServiceSockets.get(wsKey);
+        if (ws && ws.readyState === 1) {
+          try {
+            if (msg.kind === "bin" && msg.bytes) {
+              const u8 =
+                msg.bytes instanceof Uint8Array
+                  ? msg.bytes
+                  : msg.bytes instanceof ArrayBuffer
+                    ? new Uint8Array(msg.bytes)
+                    : ArrayBuffer.isView(msg.bytes)
+                      ? new Uint8Array(msg.bytes.buffer, msg.bytes.byteOffset, msg.bytes.byteLength)
+                      : new Uint8Array(msg.bytes);
+              ws.send(u8);
+            } else {
+              ws.send(String(msg.data ?? ""));
+            }
+          } catch {}
+        }
+      } else if (msg.type === "colab-preview:api-ws-close") {
+        const wsKey = `${msg.frameId}:${msg.wsId || ""}`;
+        const ws = previewServiceSockets.get(wsKey);
+        previewServiceSockets.delete(wsKey);
+        if (ws) {
+          try {
+            ws.close(Number(msg.code || 1000), String(msg.reason || ""));
           } catch {}
         }
       } else if (
@@ -5846,12 +6033,16 @@
 
         for (const [k, ent] of previewFrames.entries()) {
           if (ent.isStandalone) {
-            if (ent.win?.closed) previewFrames.delete(k);
+            if (ent.win?.closed) {
+              closePreviewFrameSockets(k);
+              previewFrames.delete(k);
+            }
             continue;
           }
           if (canReuseCustomPreview && k === activeCustomPreviewFrameId) {
             continue;
           }
+          closePreviewFrameSockets(k);
           previewFrames.delete(k);
         }
 
@@ -9298,6 +9489,7 @@
         } catch {}
       }
       previewServiceAborts.clear();
+      closePreviewFrameSockets("");
       previewFrames.clear();
       stopJobPoll();
       stopNetPoll();

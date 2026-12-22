@@ -1665,6 +1665,158 @@ class AppHttpIntegrationTests(unittest.TestCase):
         finally:
             self.fake_backend.account = orig_account
 
+    def test_notebook_service_websocket_proxy_full_duplex_auth_and_query_key_stripping(self):
+        import base64
+        import os
+        import socket
+        import drive_state
+        import kernel_step
+        import notebooks
+        import pi_agent
+
+        nb_dir = Path(self.tmp.name) / "notebooks-ws"
+        pi_dir = Path(self.tmp.name) / "pi-ws"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        self.server.drive_state.sync_best_effort = lambda backend, fn: {"ok": True, "skipped": True}
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+
+        # Verify "/" page CSP permits host ws://127.0.0.1:<port> while /preview-sandbox stays strictly https-only
+        st_idx, hdr_idx, _ = self._req("/")
+        self.assertEqual(st_idx, 200)
+        self.assertIn(f"ws://127.0.0.1:{self.server.server_port}", hdr_idx.get("Content-Security-Policy", ""))
+        st_sb, hdr_sb, _ = self._req("/preview-sandbox")
+        self.assertEqual(st_sb, 200)
+        self.assertIn("connect-src data: blob: https:", hdr_sb.get("Content-Security-Policy", ""))
+
+        st, _, raw_nb = self._req(
+            "/api/notebooks",
+            method="POST",
+            headers=auth,
+            body={
+                "title": "Voice WS",
+                "model": "org/voice-ws",
+                "runner": "custom",
+                "recommended_gpu": "A100",
+                "load_code": "STATE['service_url'] = 'http://127.0.0.1:8011'\n",
+                "run_code": "RESULT = {'ok': True}\n",
+            },
+        )
+        self.assertEqual(st, 201, raw_nb.decode())
+        nb_id = json.loads(raw_nb)["notebook"]["id"]
+
+        with self.server.jobs.changed:
+            self.server.jobs.warm_runtimes["gpu-a100-ws"] = {
+                "endpoint": "gpu-a100-ws",
+                "url": "https://8080-gpu-a100-ws.example",
+                "token": "tok-ws",
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "spec": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"},
+                "owner": "u-1",
+                "notebook_id": nb_id,
+                "kernel_id": "k-ws",
+                "loaded_runner": "custom",
+                "loaded_model": "org/voice-ws",
+                "loaded_at": "2026-12-22T00:00:00+00:00",
+                "gpu": "A100",
+                "state": "idle",
+                "keep_alive_seconds": -1,
+                "service_port": 8011,
+                "service_url": "http://127.0.0.1:8011",
+            }
+
+        seen_open = []
+        seen_from_client = []
+        closed_evt = threading.Event()
+
+        class _FakeWsBridge:
+            def __init__(self, on_text, on_bytes, on_close):
+                self.protocol = "voice.v1"
+                self._on_text = on_text
+                self._on_bytes = on_bytes
+                self._on_close = on_close
+
+            def send_text(self, text):
+                seen_from_client.append(("text", text))
+                self._on_text(f"echo:{text}")
+                return True
+
+            def send_bytes(self, data):
+                seen_from_client.append(("bin", data))
+                self._on_bytes(b"PCM:" + data)
+                return True
+
+            def close(self, code=1000, reason=""):
+                closed_evt.set()
+
+        def fake_open_ws(conn, *, port, path, headers=None, protocols=None, on_text, on_bytes, on_close, connect_timeout=15.0):
+            seen_open.append({"port": port, "path": path, "protocols": protocols})
+            return _FakeWsBridge(on_text, on_bytes, on_close)
+
+        self.fake_executor.open_ws_service = fake_open_ws
+        try:
+            # 1) Unauthenticated WS upgrade must be rejected with 401
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as s_unauth:
+                req = (
+                    f"GET /api/notebooks/{nb_id}/service/ws/voice?session=s1 HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.server.server_port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                s_unauth.sendall(req)
+                head = s_unauth.recv(4096).decode("latin-1", errors="replace")
+                self.assertIn("401", head.splitlines()[0])
+
+            # 2) Authenticated WS upgrade via ?api_key= upgrades to 101, strips api_key, and relays text+binary full-duplex!
+            ws_key2 = base64.b64encode(os.urandom(16)).decode("ascii")
+            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as s_ok:
+                req2 = (
+                    f"GET /api/notebooks/{nb_id}/service/ws/voice?session=s1&api_key={self.server.key} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.server.server_port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key2}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n"
+                    "Sec-WebSocket-Protocol: voice.v1\r\n\r\n"
+                ).encode("ascii")
+                s_ok.sendall(req2)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    chunk = s_ok.recv(4096)
+                    self.assertTrue(chunk)
+                    buf.extend(chunk)
+                head_txt = bytes(buf[: buf.index(b"\r\n\r\n")]).decode("latin-1")
+                self.assertIn("101 Switching Protocols", head_txt.splitlines()[0])
+                self.assertIn(kernel_step.ws_compute_accept(ws_key2), head_txt)
+                self.assertIn("Sec-WebSocket-Protocol: voice.v1", head_txt)
+                self.assertEqual(seen_open[0]["port"], 8011)
+                self.assertEqual(seen_open[0]["path"], "/ws/voice?session=s1")
+                self.assertNotIn(self.server.key, seen_open[0]["path"], "api_key must be stripped before forwarding to VM")
+
+                # Send masked text frame & read unmasked echo
+                s_ok.sendall(kernel_step.ws_encode_frame(0x1, b"hello-ws", masked=True))
+                m1 = kernel_step.ws_read_message(s_ok, expect_masked=False)
+                self.assertEqual(m1, ("text", "echo:hello-ws"))
+
+                # Send masked binary PCM frame & read unmasked binary echo
+                pcm = b"\x01\x02\x03\x04\xff\xfe"
+                s_ok.sendall(kernel_step.ws_encode_frame(0x2, pcm, masked=True))
+                m2 = kernel_step.ws_read_message(s_ok, expect_masked=False)
+                self.assertEqual(m2, ("bin", b"PCM:" + pcm))
+
+                # Send close frame
+                s_ok.sendall(kernel_step.ws_encode_frame(0x8, b"\x03\xe8bye", masked=True))
+            self.assertTrue(closed_evt.wait(3.0))
+            self.assertEqual(seen_from_client, [("text", "hello-ws"), ("bin", pcm)])
+        finally:
+            delattr(self.fake_executor, "open_ws_service")
+            with self.server.jobs.changed:
+                self.server.jobs.warm_runtimes.pop("gpu-a100-ws", None)
+
 
 if __name__ == "__main__":
     unittest.main()
