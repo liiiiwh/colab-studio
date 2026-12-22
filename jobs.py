@@ -34,7 +34,7 @@ DEFAULT_KEEP_ALIVE_SECONDS = -1
 MAX_KEEP_ALIVE_SECONDS = 86400
 DEFAULT_MAX_CONCURRENT_RUNTIMES = 5
 _ASSIGN_RETRY_DELAYS = (15.0, 30.0, 45.0, 60.0, 90.0)
-DEFAULT_MAX_ASSIGN_ROUNDS = 6
+DEFAULT_MAX_ASSIGN_ROUNDS = None
 _QUEUE_ADOPT_POLL_INTERVAL = 5.0
 
 
@@ -402,7 +402,7 @@ class Jobs:
         self._kernel_pinger = kernel_pinger
         self._kernel_toucher = kernel_toucher
         self._assign_retry_delays = tuple(float(d) for d in assign_retry_delays) or (15.0,)
-        self._max_assign_rounds = max(1, int(max_assign_rounds)) if max_assign_rounds is not None else DEFAULT_MAX_ASSIGN_ROUNDS
+        self._max_assign_rounds = max(1, int(max_assign_rounds)) if max_assign_rounds is not None else None
         self._desktop_notifier = _default_desktop_notify if desktop_notifier is None else desktop_notifier
         self._last_ui_poll_monotonic = 0.0
         self.max_concurrent_runtimes = max(1, int(max_concurrent_runtimes))
@@ -2003,14 +2003,14 @@ class Jobs:
                         )
                     else:
                         completed_round = round_num
-                        if completed_round >= self._max_assign_rounds:
+                        if self._max_assign_rounds is not None and completed_round >= self._max_assign_rounds:
                             self.update(row, resource_state="not_acquired")
                             raise Problem(
                                 503,
                                 _loc(
                                     job_loc,
-                                    f"Colab {acc_label} has no free capacity after {completed_round} rounds ({exc.code or exc.status}). Stopped automatic retries to avoid triggering Google anti-abuse limits. Retry later, pick another GPU, or open Colab Web UI to allocate a GPU and let Colab Studio adopt it.",
-                                    f"已尝试 {completed_round} 轮仍无空闲 {acc_label} 算力（{exc.code or f'HTTP {exc.status}'}）。为避免高频重试触发 Google 账号风控，已自动暂停排队。你可稍后重试、切换其他型号 GPU，或在 Colab 网页端申请 GPU 后由本面板直接接管。",
+                                    f"Colab {acc_label} has no free capacity after {completed_round} rounds ({exc.code or exc.status}). Stopped automatic retries. Retry later, pick another GPU, or open Colab Web UI to allocate a GPU and let Colab Studio adopt it.",
+                                    f"已尝试 {completed_round} 轮仍无空闲 {acc_label} 算力（{exc.code or f'HTTP {exc.status}'}），已停止排队。你可稍后重试、切换其他型号 GPU，或在 Colab 网页端申请 GPU 后由本面板直接接管。",
                                 ),
                                 code=exc.code or "no_runtimes",
                                 detail=exc.detail,
@@ -2020,13 +2020,14 @@ class Jobs:
                         next_label = self._format_spec_short(candidates[cand_idx])
                         raw_delay = self._assign_retry_delays[min(completed_round - 1, len(self._assign_retry_delays) - 1)]
                         delay = self._jitter_delay(raw_delay)
+                        round_suffix = f"/{self._max_assign_rounds}" if self._max_assign_rounds is not None else ""
                         if multi_gpu:
                             self.append_log(
                                 row,
                                 _loc(
                                     job_loc,
-                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); round {completed_round}/{self._max_assign_rounds} full, retrying {next_label} in {delay:g}s…",
-                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {completed_round}/{self._max_assign_rounds} 轮均暂无空闲，{delay:g} 秒后继续轮询 {next_label}…",
+                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); round {completed_round}{round_suffix} full, retrying {next_label} in {delay:g}s…",
+                                    f"Colab {acc_label} 算力池繁忙（HTTP {exc.status}），第 {completed_round}{round_suffix} 轮均暂无空闲，{delay:g} 秒后继续轮询 {next_label}…",
                                 ),
                             )
                             self.update_hud(
@@ -2034,8 +2035,8 @@ class Jobs:
                                 {
                                     "stage": _loc(
                                         job_loc,
-                                        f"Round {completed_round}/{self._max_assign_rounds} · next {next_label}",
-                                        f"第 {completed_round}/{self._max_assign_rounds} 轮排队 · 下一个 {next_label}",
+                                        f"Round {completed_round}{round_suffix} · next {next_label}",
+                                        f"第 {completed_round}{round_suffix} 轮排队 · 下一个 {next_label}",
                                     )
                                 },
                             )
@@ -2044,8 +2045,8 @@ class Jobs:
                                 row,
                                 _loc(
                                     job_loc,
-                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); queue retry #{attempt}/{self._max_assign_rounds} in {delay:g}s…",
-                                    f"Colab {acc_label} 算力池暂无空闲（HTTP {exc.status}），第 {attempt}/{self._max_assign_rounds} 次排队等待，{delay:g} 秒后继续申请…",
+                                    f"Colab {acc_label} pool busy (HTTP {exc.status}); queue retry #{attempt}{round_suffix} in {delay:g}s…",
+                                    f"Colab {acc_label} 算力池暂无空闲（HTTP {exc.status}），第 {attempt}{round_suffix} 次排队等待，{delay:g} 秒后继续申请…",
                                 ),
                             )
                             self.update_hud(
@@ -2053,8 +2054,8 @@ class Jobs:
                                 {
                                     "stage": _loc(
                                         job_loc,
-                                        f"Queued {acc_label} (#{attempt}/{self._max_assign_rounds})",
-                                        f"排队申请 {acc_label} (#{attempt}/{self._max_assign_rounds})",
+                                        f"Queued {acc_label} (#{attempt}{round_suffix})",
+                                        f"排队申请 {acc_label} (#{attempt}{round_suffix})",
                                     )
                                 },
                             )
@@ -2906,42 +2907,77 @@ class Jobs:
         return resp.status_code
 
     def _touch_warm_kernel_activity(self, conn, kernel_id):
-        """Execute a zero-VRAM no-op (`pass`) on an idle kernel to refresh Jupyter last_activity
-        and Colab kernel_manager_proxy connection liveness so Always-On runtimes aren't idle-reaped at 20m."""
+        """Ping Colab runtime proxy resources and execute a zero-VRAM no-op (`pass`) on an idle kernel
+        to refresh Jupyter last_activity and proxy liveness so Always-On runtimes aren't idle-reaped —
+        even when the runtime was adopted from Colab Web UI or retained after a failed/cancelled load."""
         if callable(self._kernel_toucher):
             return bool(self._kernel_toucher(conn, kernel_id))
-        # Only run live WebSocket no-op when using the real kernel_step executor (never in fake unit tests)
+        # Only run live HTTP/WebSocket keep-alive when using the real kernel_step executor (never in fake unit tests)
         if self._executor is not None:
             return False
         base = str(conn.get("url") or "").rstrip("/")
         token = str(conn.get("token") or "")
-        if not base or not token or not kernel_id:
+        if not base or not token:
             return False
+        headers = {"X-Colab-Runtime-Proxy-Token": token}
         try:
             import requests as _requests
-            kr = _requests.get(
-                f"{base}/api/kernels/{kernel_id}",
-                headers={"X-Colab-Runtime-Proxy-Token": token},
-                timeout=(5, 8),
-            )
-            if kr.status_code != 200:
-                return False
-            kstate = str((kr.json() or {}).get("execution_state") or "").lower()
-            if kstate != "idle":
-                return False
-            # Also exercise Colab's resources endpoint (same ping colab-vscode uses)
+            proxy_ok = False
+            # Always exercise Colab's resources endpoint (same keep-alive signal colab-vscode uses)
             try:
-                _requests.get(
+                res_r = _requests.get(
                     f"{base}/api/colab/resources",
-                    headers={"X-Colab-Runtime-Proxy-Token": token},
+                    headers=headers,
                     timeout=(5, 8),
                 )
+                proxy_ok = 200 <= res_r.status_code < 300
             except Exception:
-                pass
+                proxy_ok = False
+
+            target_kid = kernel_id
+            if target_kid:
+                kr = _requests.get(
+                    f"{base}/api/kernels/{target_kid}",
+                    headers=headers,
+                    timeout=(5, 8),
+                )
+                if kr.status_code != 200:
+                    return proxy_ok
+                kstate = str((kr.json() or {}).get("execution_state") or "").lower()
+                if kstate != "idle":
+                    return proxy_ok
+            else:
+                # No tracked kernel (e.g. adopted Web UI GPU or retained after failed/cancelled load):
+                # discover an idle kernel on the VM or start a zero-VRAM idle python3 kernel to refresh last_activity.
+                kl = _requests.get(
+                    f"{base}/api/kernels",
+                    headers=headers,
+                    timeout=(5, 8),
+                )
+                if kl.status_code != 200:
+                    return proxy_ok
+                kernels = kl.json() if isinstance(kl.json(), list) else []
+                if any(str(k.get("execution_state") or "").lower() in ("busy", "starting") for k in kernels if isinstance(k, dict)):
+                    return proxy_ok
+                idle_k = next(
+                    (
+                        k.get("id")
+                        for k in kernels
+                        if isinstance(k, dict) and k.get("id") and str(k.get("execution_state") or "").lower() == "idle"
+                    ),
+                    None,
+                )
+                if idle_k:
+                    target_kid = idle_k
+                elif kernels:
+                    return proxy_ok
+
             executor = self._get_executor()
             if callable(getattr(executor, "probe_kernel", None)):
-                _kid, res = executor.probe_kernel(conn, "pass", kernel_id=kernel_id, timeout=10.0)
-                return bool(isinstance(res, dict) and res.get("ok"))
+                _kid, res = executor.probe_kernel(conn, "pass", kernel_id=target_kid, timeout=10.0)
+                if isinstance(res, dict) and res.get("ok"):
+                    return True
+            return proxy_ok
         except Exception as exc:
             logger.debug("Warm kernel no-op touch skipped: %s", redact_secrets(exc))
         return False
@@ -2997,6 +3033,7 @@ class Jobs:
                                 w_rt["runtime_name"] = refreshed["runtime_name"]
                             self._persist_runtime_state()
                     touched = False
+                    status_code = None
                     if kernel_id:
                         try:
                             status_code = self._ping_warm_kernel(refreshed["url"], refreshed["token"], kernel_id)
@@ -3008,17 +3045,21 @@ class Jobs:
                                         w_rt["kernel_id"] = None
                                         w_rt["loaded_fingerprint"] = None
                                         self._persist_runtime_state()
-                            elif status_code == 200 and not needs_restart:
-                                with self.changed:
-                                    still_idle = (
-                                        not self.waiting
-                                        and endpoint in self.warm_runtimes
-                                        and self.warm_runtimes[endpoint].get("state") == "idle"
-                                    )
-                                if still_idle:
-                                    touched = self._touch_warm_kernel_activity(refreshed, kernel_id)
+                                kernel_id = None
                         except Exception as ping_exc:
                             logger.debug("Warm kernel heartbeat ping ignored for %s: %s", endpoint, redact_secrets(ping_exc))
+                    with self.changed:
+                        still_idle = (
+                            not self.waiting
+                            and endpoint in self.warm_runtimes
+                            and self.warm_runtimes[endpoint].get("state") == "idle"
+                        )
+                    if still_idle:
+                        touch_kid = kernel_id if (kernel_id and status_code == 200 and not needs_restart) else None
+                        try:
+                            touched = self._touch_warm_kernel_activity(refreshed, touch_kid)
+                        except Exception as touch_exc:
+                            logger.debug("Warm kernel activity touch ignored for %s: %s", endpoint, redact_secrets(touch_exc))
                     logger.info(
                         "Keep-alive heartbeat for %s (tfe=%s, kernel_touch=%s)",
                         endpoint,

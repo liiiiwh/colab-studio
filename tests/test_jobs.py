@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -2173,7 +2174,125 @@ class JobLifecycleSliceTests(unittest.TestCase):
         self.assertEqual(self.backend.assign_calls, [], "must claim unassigned adopted A100 without allocating a second A100")
         self.assertEqual(self.queue.warm_runtimes["gpu-a100-console"]["notebook_id"], "nb-qwen4")
 
-    def test_queue_stops_after_max_assign_rounds_and_never_retries_denylisted_or_quota(self):
+    def test_heartbeat_touches_proxy_and_idle_kernel_even_when_kernel_id_is_none(self):
+        tfe_calls = []
+        touched_calls = []
+
+        self.backend.keep_alive_runtime = lambda sess, ep: (tfe_calls.append(ep) or True)
+        self.backend.active["gpu-g4-adopted-idle"] = {
+            "endpoint": "gpu-g4-adopted-idle",
+            "url": "https://8080-gpu-g4-adopted-idle.prod.r.colab.dev",
+            "token": "tok-g4-idle",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+            "spec": {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"},
+        }
+        self.queue._kernel_toucher = lambda conn, kid: (touched_calls.append((conn["endpoint"], kid)) or True)
+        self.queue.heartbeat_interval = 3600.0
+
+        # Simulate an adopted Web UI GPU or failed-load GPU with kernel_id=None and needs_kernel_restart=True
+        self.queue.reconcile_live_assignments(
+            [
+                {
+                    "endpoint": "gpu-g4-adopted-idle",
+                    "runtime_name": "runtimes/gpu-g4-adopted-idle",
+                    "url": "https://8080-gpu-g4-adopted-idle.prod.r.colab.dev",
+                    "token": "tok-g4-idle",
+                    "expires_at": "2099-01-01T00:00:00+00:00",
+                    "variant": "VARIANT_GPU",
+                    "accelerator": "G4",
+                    "shape": "SHAPE_STANDARD",
+                }
+            ],
+            owner="user-1",
+            adopt_unmanaged=True,
+            keep_alive_seconds=-1,
+            prune_missing=False,
+        )
+        self.assertIsNone(self.queue.warm_runtimes["gpu-g4-adopted-idle"]["kernel_id"])
+        self.assertTrue(self.queue.warm_runtimes["gpu-g4-adopted-idle"]["needs_kernel_restart"])
+
+        self.queue.heartbeat_interval = 0.01
+        self.queue._last_heartbeat_monotonic = 0.0
+        self.queue._heartbeat_warm_runtime()
+
+        self.assertEqual(tfe_calls, ["gpu-g4-adopted-idle"])
+        self.assertEqual(touched_calls, [("gpu-g4-adopted-idle", None)])
+        # Heartbeat must never clear needs_kernel_restart on an adopted/failed runtime
+        self.assertTrue(self.queue.warm_runtimes["gpu-g4-adopted-idle"]["needs_kernel_restart"])
+
+        # Also exercise the real _touch_warm_kernel_activity HTTP/probe path when kernel_id is None
+        seen_urls = []
+        probed = []
+
+        class _FakeResp:
+            def __init__(self, status, data):
+                self.status_code = status
+                self._data = data
+
+            def json(self):
+                return self._data
+
+        def fake_get(url, headers=None, timeout=None):
+            seen_urls.append(url)
+            if url.endswith("/api/colab/resources"):
+                return _FakeResp(200, {"ram": {}})
+            if url.endswith("/api/kernels"):
+                return _FakeResp(200, [{"id": "k-idle-1", "execution_state": "idle"}])
+            return _FakeResp(404, {})
+
+        class _FakeProbeExec:
+            def probe_kernel(self, conn, code, kernel_id=None, timeout=10.0):
+                probed.append((code, kernel_id))
+                return kernel_id, {"ok": True}
+
+        orig_exec = self.queue._executor
+        orig_get_exec = self.queue._get_executor
+        self.queue._kernel_toucher = None
+        self.queue._executor = None
+        self.queue._get_executor = lambda: _FakeProbeExec()
+        try:
+            with mock.patch("requests.get", side_effect=fake_get):
+                ok = self.queue._touch_warm_kernel_activity(
+                    {"url": "https://8080-gpu-g4-adopted-idle.prod.r.colab.dev", "token": "tok-g4-idle"},
+                    None,
+                )
+        finally:
+            self.queue._executor = orig_exec
+            self.queue._get_executor = orig_get_exec
+
+        self.assertTrue(ok)
+        self.assertTrue(any(u.endswith("/api/colab/resources") for u in seen_urls))
+        self.assertTrue(any(u.endswith("/api/kernels") for u in seen_urls))
+        self.assertEqual(probed, [("pass", "k-idle-1")])
+
+    def test_queue_unlimited_by_default_still_supports_explicit_cap_and_never_retries_denylisted_or_quota(self):
+        self.assertIsNone(self.queue._max_assign_rounds, "default queue must have no 6-round cap")
+        orig_assign = self.backend.assign_runtime
+        attempts_unbounded = {"n": 0}
+
+        def succeed_on_eighth(session, spec):
+            attempts_unbounded["n"] += 1
+            if attempts_unbounded["n"] < 8:
+                raise jobs.Problem(503, "暂无空闲算力", code="no_runtimes", detail="NO_RUNTIMES")
+            return orig_assign(session, spec)
+
+        self.backend.assign_runtime = succeed_on_eighth
+        ok_row = self._wait(
+            self.queue.submit({
+                "model": "Qwen/Qwen3-8B",
+                "spec": self.spec,
+                "notebook_id": "nb-unbounded",
+                "load_only": True,
+            })
+        )
+        self.assertEqual(ok_row["status"], "succeeded", ok_row.get("error"))
+        self.assertEqual(attempts_unbounded["n"], 8, "default unbounded queue must continue past 6 retries")
+        self.assertTrue(
+            any("#7" in line and "/6" not in line for line in ok_row["logs"]),
+            f"expected unbounded attempt numbering without '/6', got: {ok_row['logs']}",
+        )
+
+        # Explicit cap remains supported when configured
         self.queue._max_assign_rounds = 3
         attempts = {"n": 0}
 
@@ -2192,8 +2311,9 @@ class JobLifecycleSliceTests(unittest.TestCase):
         )
         self.assertEqual(stopped["status"], "failed")
         self.assertEqual(stopped["error_code"], "no_runtimes")
-        self.assertEqual(attempts["n"], 3, "must cap retries at max_assign_rounds to prevent anti-abuse loops")
+        self.assertEqual(attempts["n"], 3, "explicit max_assign_rounds must cap retries when configured")
         self.assertIn("3", stopped["error"])
+        self.queue._max_assign_rounds = None
 
         for err_status, err_code in ((403, "account_denylisted"), (429, "insufficient_quota")):
             with self.subTest(err_code=err_code):
