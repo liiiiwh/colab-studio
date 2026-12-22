@@ -163,8 +163,11 @@ def _check_spec_vram(nb: dict, spec: dict, *, reuse_endpoint: str | None = None,
     if min_vram <= 0 or not isinstance(spec, dict):
         return
     if reuse_endpoint:
-        # Unassigned live Colab console GPUs explicitly chosen by the user should never be blocked
-        if isinstance(reuse_runtime, dict) and reuse_runtime.get("adopted") and not reuse_runtime.get("notebook_id"):
+        # Unassigned live Colab console GPUs or this Notebook's own already-bound GPU should never be blocked on reload
+        if isinstance(reuse_runtime, dict) and (
+            (reuse_runtime.get("adopted") and not reuse_runtime.get("notebook_id"))
+            or (reuse_runtime.get("notebook_id") and reuse_runtime.get("notebook_id") == nb.get("id"))
+        ):
             return
         # Prefer actual probed hardware VRAM (e.g. "NVIDIA A100-SXM4-80GB") over static shape table
         rt_vram = None

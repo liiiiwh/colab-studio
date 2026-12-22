@@ -1117,6 +1117,14 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
                   "No warm Colab GPU runtime exists for this Notebook. Pi Agent never allocates new GPUs automatically — complete zero-CU verification via verify_notebook and let the user start or reuse a GPU via Start Service.",
               };
             }
+            if (matchedWarm.state && matchedWarm.state !== "idle") {
+              return {
+                ok: false,
+                code: "runtime_busy",
+                error:
+                  "The warm GPU runtime for this Notebook is currently busy executing a task. Wait until it is idle before calling test_notebook.",
+              };
+            }
             if (mode === "run" && (matchedWarm.needs_kernel_restart || (!matchedWarm.loaded_at && !matchedWarm.model))) {
               return {
                 ok: false,
@@ -1125,7 +1133,11 @@ function buildStudioTools(studioApi, tracker, { allowGpuTest = true } = {}) {
                   "The warm GPU runtime for this Notebook has not finished Start Service yet. Do not call test_notebook(mode='run') before the service is loaded and ready.",
               };
             }
+            // Pin strictly to this Notebook's existing warm GPU endpoint & spec so Pi Agent
+            // NEVER triggers a spec switch or releases a live GPU (e.g. A100 when recommended_gpu is G4).
             const body = { async: true };
+            if (matchedWarm.endpoint) body.reuse_endpoint = matchedWarm.endpoint;
+            if (matchedWarm.spec && typeof matchedWarm.spec === "object") body.spec = matchedWarm.spec;
             if (params.prompt !== undefined) body.prompt = params.prompt;
             if (params.values && typeof params.values === "object") body.values = params.values;
             const sub = await callStudioApi(

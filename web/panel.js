@@ -1454,6 +1454,7 @@
     let accountQuietInFlight = false;
     let lastWarmEndpoint = "";
     let lastWarmReuseSig = "";
+    let lastActiveNbWarmKey = "";
     let lastObservedJobPhase = "";
     let allAvailableSpecs = DEFAULT_GPU_SPECS;
     let currentCandidateSpecs = [];
@@ -3647,6 +3648,12 @@
         const activeSpec = getActiveSpecForNotebook(activeNotebook);
         const keepSpec = activeSpec?.mode === "auto" ? activeSpec.spec : activeSpec;
         populateSpecOptions(null, { minVramGb, keepSpec });
+        const ownWarm = getWarmRuntimeForNotebook(state, activeNotebook);
+        const ownWarmKey = activeNotebook?.id ? `${activeNotebook.id}:${ownWarm?.endpoint || ""}` : "";
+        if (ownWarm?.spec?.accelerator && ownWarmKey !== lastActiveNbWarmKey) {
+          selectRecommendedSpec(ownWarm.spec.accelerator, ownWarm.spec.shape);
+        }
+        lastActiveNbWarmKey = ownWarmKey;
       }
       renderServiceStatus();
       updateApiDrawer();
@@ -8381,6 +8388,30 @@
       const reuseEp = getSelectedReuseEndpoint();
       const reuseRt = reuseEp ? getSelectedReuseRuntime() : null;
       const spec = getCurrentSpec();
+      const matchedWarm = getWarmRuntimeForNotebook(runtimeState, activeNotebook);
+      const sameSpecAsWarm = matchedWarm
+        ? reuseEp
+          ? false
+          : autoMode
+            ? currentCandidateSpecs.some((cand) => isSameSpec(cand, matchedWarm.spec))
+            : isSameSpec(spec, matchedWarm.spec)
+        : false;
+      if (matchedWarm && !reuseEp && !sameSpecAsWarm && typeof window.confirm === "function") {
+        const curGpuLabel = formatGpuLabel(matchedWarm.gpu, matchedWarm.spec);
+        const targetGpuLabel = autoMode
+          ? L("Auto-rotate GPU", "自动轮询 GPU")
+          : formatGpuLabel(spec?.accelerator, spec);
+        if (
+          !window.confirm(
+            L(
+              `Switch GPU from ${curGpuLabel} to ${targetGpuLabel}? This will release your current ${curGpuLabel} runtime immediately and allocate a new GPU (which may need to queue).`,
+              `确认将当前运行的 ${curGpuLabel} 切换为 ${targetGpuLabel}？切换会先立即释放现有 ${curGpuLabel} 运行时，并重新申请新 GPU（可能需要排队）。`
+            )
+          )
+        ) {
+          return;
+        }
+      }
       const kaRaw = $("keep-alive").value;
       const kaVal = kaRaw === "" ? -1 : Number(kaRaw);
       const payload = {
@@ -8393,6 +8424,10 @@
       if (reuseEp) {
         payload.reuse_endpoint = reuseEp;
         if (reuseRt?.spec) payload.spec = reuseRt.spec;
+      } else if (matchedWarm && sameSpecAsWarm && matchedWarm.endpoint && matchedWarm.state === "idle") {
+        // Reload Service pins strictly to this Notebook's existing live GPU endpoint
+        payload.reuse_endpoint = matchedWarm.endpoint;
+        if (matchedWarm.spec) payload.spec = matchedWarm.spec;
       } else if (autoMode) {
         payload.auto_gpu = true;
         if (currentCandidateSpecs.length > 0) {

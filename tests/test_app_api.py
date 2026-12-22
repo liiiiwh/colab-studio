@@ -1584,6 +1584,87 @@ class AppHttpIntegrationTests(unittest.TestCase):
             with self.server.jobs.changed:
                 self.server.jobs.warm_runtimes.pop("gpu-g4-svc", None)
 
+    def test_notebook_start_without_spec_inherits_own_warm_runtime_instead_of_releasing_and_switching(self):
+        import drive_state
+        import notebooks
+        import pi_agent
+
+        nb_dir = Path(self.tmp.name) / "notebooks-inherit-start"
+        pi_dir = Path(self.tmp.name) / "pi-inherit-start"
+        self.server.notebooks = notebooks.NotebookStore(nb_dir)
+        self.server.pi = pi_agent.PiAssistant(self.server.notebooks, pi_dir)
+        self.server.drive_state = drive_state.DriveStateManager(Path(self.tmp.name), pi_dir, nb_dir)
+        self.server.drive_state.sync_best_effort = lambda backend, fn: {"ok": True, "skipped": True}
+        auth = {"Authorization": f"Bearer {self.server.key}"}
+
+        spec_a100 = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+        spec_g4 = {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+        orig_account = self.fake_backend.account
+        self.fake_backend.account = lambda s: {
+            **orig_account(s),
+            "specs": [
+                {"key": spec_a100, "eligible": True},
+                {"key": spec_g4, "eligible": True},
+            ],
+        }
+        try:
+            # Notebook recommends G4, but user started it on an A100
+            st, _, raw_nb = self._req(
+                "/api/notebooks",
+                method="POST",
+                headers=auth,
+                body={
+                    "title": "Voice Trio",
+                    "model": "org/voice-trio",
+                    "runner": "custom",
+                    "recommended_gpu": "G4",
+                    "min_vram_gb": 32,
+                    "load_code": "STATE['v'] = 1\n",
+                    "run_code": "RESULT = STATE['v']\n",
+                },
+            )
+            self.assertEqual(st, 201, raw_nb.decode())
+            nb_id = json.loads(raw_nb)["notebook"]["id"]
+
+            st1, _, start1 = self._req(
+                f"/api/notebooks/{nb_id}/start",
+                method="POST",
+                headers=auth,
+                body={"spec": spec_a100, "keep_alive_seconds": -1, "use_drive_cache": False},
+            )
+            self.assertEqual(st1, 200, start1.decode())
+            st_rt0, _, rt_raw0 = self._req("/api/runtime", headers=auth)
+            self.assertEqual(st_rt0, 200)
+            a100_ep = json.loads(rt_raw0)["runtimes"][0]["endpoint"]
+            self.assertEqual(len(self.fake_backend.release_calls), 0)
+            self.assertEqual(len(self.fake_backend.assign_calls), 1)
+
+            # Now Pi Agent / API calls POST /api/notebooks/{id}/start with NO spec and NO reuse_endpoint
+            st2, _, start2 = self._req(
+                f"/api/notebooks/{nb_id}/start",
+                method="POST",
+                headers=auth,
+                body={"use_drive_cache": False},
+            )
+            self.assertEqual(st2, 200, start2.decode())
+            self.assertEqual(
+                self.fake_backend.release_calls,
+                [],
+                "POST /start without spec must NEVER release the Notebook's live A100 to switch to recommended_gpu G4",
+            )
+            self.assertEqual(
+                len(self.fake_backend.assign_calls),
+                1,
+                "POST /start without spec must reuse the Notebook's live A100 without allocating a new GPU",
+            )
+            st_rt1, _, rt_raw1 = self._req("/api/runtime", headers=auth)
+            rts1 = json.loads(rt_raw1)["runtimes"]
+            self.assertEqual(len(rts1), 1)
+            self.assertEqual(rts1[0]["endpoint"], a100_ep)
+            self.assertEqual(rts1[0]["spec"]["accelerator"], "A100")
+        finally:
+            self.fake_backend.account = orig_account
+
 
 if __name__ == "__main__":
     unittest.main()

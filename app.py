@@ -31,7 +31,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.25"
+VERSION = "0.1.26"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -1157,12 +1157,12 @@ class Handler(BaseHTTPRequestHandler):
                 req_body = self.optional_body(MAX_INFER_BODY)
                 studio_cfg = drive_mgr.get_settings()
                 merged_req = dict(req_body)
+                rt_status = s.jobs.runtime_status(live=False)
+                rt_list = rt_status.get("runtimes")
+                if not isinstance(rt_list, list):
+                    rt_list = [rt_status["warm"]] if rt_status.get("warm") else []
                 reuse_ep = str(merged_req.get("reuse_endpoint") or "").strip()
                 if reuse_ep:
-                    rt_status = s.jobs.runtime_status(live=False)
-                    rt_list = rt_status.get("runtimes")
-                    if not isinstance(rt_list, list):
-                        rt_list = [rt_status["warm"]] if rt_status.get("warm") else []
                     target_rt = next((r for r in rt_list if isinstance(r, dict) and r.get("endpoint") == reuse_ep), None)
                     if target_rt is None:
                         raise Problem(
@@ -1183,20 +1183,40 @@ class Handler(BaseHTTPRequestHandler):
                     merged_req.pop("auto_gpu", None)
                     merged_req.pop("candidate_specs", None)
                 if not merged_req.get("auto_gpu") and not merged_req.get("candidate_specs") and ("spec" not in merged_req or merged_req["spec"] is None):
-                    rec_gpu = nb.get("recommended_gpu") or studio_cfg["default_gpu"]
-                    if str(rec_gpu).upper() == "AUTO":
-                        merged_req["auto_gpu"] = True
-                    else:
-                        rec_shape = (
-                            "SHAPE_STANDARD"
-                            if str(rec_gpu).upper() in ("L4", "H100", "G4")
-                            else (nb.get("recommended_shape") or studio_cfg["default_shape"])
+                    # Inherit this Notebook's already-warm runtime first (e.g., Pi Agent or API reload
+                    # when running on an A100 while recommended_gpu is G4) so we NEVER release and switch GPUs!
+                    own_warm = next((r for r in rt_list if isinstance(r, dict) and r.get("notebook_id") == nb_id), None)
+                    if own_warm is None and nb.get("model"):
+                        own_warm = next(
+                            (
+                                r for r in rt_list
+                                if isinstance(r, dict)
+                                and not r.get("notebook_id")
+                                and r.get("model")
+                                and str(r.get("model")).lower() == str(nb.get("model")).lower()
+                            ),
+                            None,
                         )
-                        merged_req["spec"] = {
-                            "variant": "VARIANT_GPU",
-                            "accelerator": rec_gpu,
-                            "shape": rec_shape,
-                        }
+                    if own_warm is not None and isinstance(own_warm.get("spec"), dict):
+                        merged_req["spec"] = dict(own_warm["spec"])
+                        if own_warm.get("endpoint") and own_warm.get("state") == "idle":
+                            merged_req["reuse_endpoint"] = own_warm["endpoint"]
+                            merged_req["_reuse_runtime"] = dict(own_warm)
+                    else:
+                        rec_gpu = nb.get("recommended_gpu") or studio_cfg["default_gpu"]
+                        if str(rec_gpu).upper() == "AUTO":
+                            merged_req["auto_gpu"] = True
+                        else:
+                            rec_shape = (
+                                "SHAPE_STANDARD"
+                                if str(rec_gpu).upper() in ("L4", "H100", "G4")
+                                else (nb.get("recommended_shape") or studio_cfg["default_shape"])
+                            )
+                            merged_req["spec"] = {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": rec_gpu,
+                                "shape": rec_shape,
+                            }
                 merged_req.setdefault("keep_alive_seconds", studio_cfg["keep_alive_seconds"])
                 merged_req.setdefault("use_drive_cache", studio_cfg["use_drive_cache"])
                 merged_req.setdefault("save_outputs_to_drive", studio_cfg.get("save_outputs_to_drive", True))

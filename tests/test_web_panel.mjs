@@ -987,8 +987,8 @@ function createStudioHarness({
       openedTabs.push(tab);
       return tab;
     },
-    confirm() {
-      return confirmAnswer;
+    confirm(msg) {
+      return typeof confirmAnswer === "function" ? confirmAnswer(msg) : confirmAnswer;
     },
   };
 
@@ -6776,6 +6776,111 @@ test("Slice 54: per-Notebook Pi concurrency — switching away from running H3 e
   await h3SubmitPromise;
   assert.equal(h.$("btn-chat-send").textContent, "Send");
   assert.equal(h.$("btn-chat-stop").hidden, true);
+
+  h.app.destroy();
+});
+
+test("Slice 55: Reload Service pins reuse_endpoint to own live GPU, syncs dropdown to own live GPU on boot, and Switch GPU requires explicit confirm", async () => {
+  const nb = {
+    id: "nb-voice",
+    title: "语音助手三模型服务",
+    kind: "inference",
+    runner: "custom",
+    model: "org/voice-trio",
+    recommended_gpu: "G4",
+    min_vram_gb: 32,
+    updated_at: "2026-12-22T09:08:00.000+00:00",
+    ui_schema: { inputs: [{ name: "prompt", label: "提示词", type: "textarea" }], hud: [], output_type: "text" },
+    chat_history: [],
+  };
+  const a100Spec = { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_STANDARD" };
+  const g4Spec = { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" };
+  const warmA100 = {
+    endpoint: "gpu-a100-live-1",
+    notebook_id: "nb-voice",
+    model: "org/voice-trio",
+    gpu: "A100",
+    spec: a100Spec,
+    state: "idle",
+    always_on: true,
+    keep_alive_seconds: -1,
+    loaded_at: "2026-12-22T08:57:00.000+00:00",
+    needs_kernel_restart: false,
+  };
+  const startCalls = [];
+  const confirmPrompts = [];
+  let confirmReply = false;
+
+  const h = createStudioHarness({
+    confirmAnswer: (msg) => {
+      confirmPrompts.push(String(msg));
+      return confirmReply;
+    },
+    routes: baseStudioRoutes({
+      "GET /api/account": {
+        status: 200,
+        data: {
+          connected: true,
+          identity_verified: true,
+          email: "test@example.com",
+          specs: [
+            { key: a100Spec, eligible: true, vram_gb: 80 },
+            { key: g4Spec, eligible: true, vram_gb: 96 },
+          ],
+          usage: { paid_compute_units_balance: 500, consumption_rate_hourly: 0 },
+          active_assignments: [],
+        },
+      },
+      "GET /api/notebooks": { status: 200, data: { notebooks: [nb] } },
+      "GET /api/notebooks/nb-voice": { status: 200, data: { notebook: nb } },
+      "GET /api/runtime": { status: 200, data: { warm: warmA100, runtimes: [warmA100] } },
+      "POST /api/notebooks/nb-voice/start": (req) => {
+        startCalls.push(req.body);
+        return {
+          status: 202,
+          data: {
+            id: "11112222333344445555666677778888",
+            notebook_id: "nb-voice",
+            load_only: true,
+            status: "succeeded",
+            endpoint: warmA100.endpoint,
+            spec: req.body.spec || a100Spec,
+          },
+        };
+      },
+    }),
+  });
+
+  await h.app.boot();
+
+  // 1. Booting a G4-recommended notebook that is live on A100 syncs dropdown to A100 -> Reload Service pins reuse_endpoint
+  assert.equal(h.$("btn-start-service").textContent, "Reload Service");
+  await h.$("btn-start-service").click();
+  assert.equal(confirmPrompts.length, 0, "Reload Service on same GPU must not prompt confirm");
+  assert.equal(startCalls.length, 1);
+  assert.equal(startCalls[0].reuse_endpoint, "gpu-a100-live-1", "Reload Service must pin reuse_endpoint");
+  assert.equal(startCalls[0].spec.accelerator, "A100");
+
+  // 2. Switching dropdown to G4 shows Switch GPU; cancelling confirm must abort without calling /start
+  const g4Opt = h.$("spec").options.find((o) => o.value && o.value.includes('"G4"'));
+  assert.ok(g4Opt);
+  h.$("spec").value = g4Opt.value;
+  await h.$("spec").dispatchEvent({ type: "change" });
+  assert.equal(h.$("btn-start-service").textContent, "Switch GPU");
+
+  confirmReply = false;
+  await h.$("btn-start-service").click();
+  assert.equal(confirmPrompts.length, 1, "Switch GPU must ask confirmation before releasing live GPU");
+  assert.match(confirmPrompts[0], /A100.*G4|release/i);
+  assert.equal(startCalls.length, 1, "Declining Switch GPU confirm must NOT call /start");
+
+  // 3. Confirming Switch GPU proceeds with G4 and without reuse_endpoint
+  confirmReply = true;
+  await h.$("btn-start-service").click();
+  assert.equal(confirmPrompts.length, 2);
+  assert.equal(startCalls.length, 2);
+  assert.equal(startCalls[1].spec.accelerator, "G4");
+  assert.equal(startCalls[1].reuse_endpoint, undefined);
 
   h.app.destroy();
 });
