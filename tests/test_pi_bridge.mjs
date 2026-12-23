@@ -232,3 +232,89 @@ test("pi-bridge chat fails visibly with pi_model_not_configured when no credenti
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("pi-bridge repairSessionFileIfNeeded heals broken parentId seams before orphan toolResult", () => {
+  const bridgeSrc = fs.readFileSync(BRIDGE, "utf8");
+  const m = bridgeSrc.match(/function repairSessionFileIfNeeded[\s\S]*?\n\}\n\nasync function handleChat/);
+  assert.ok(m, "expected repairSessionFileIfNeeded in pi-bridge.mjs");
+  const fnSrc = m[0].replace(/\n\nasync function handleChat$/, "");
+  const repairFn = new Function("fs", `${fnSrc}\nreturn repairSessionFileIfNeeded;`)(fs);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-repair-"));
+  try {
+    const sf = path.join(tmp, "nb-broken.jsonl");
+    const brokenEntries = [
+      { type: "session", version: 3, id: "sess-1", timestamp: "2026-12-23T10:00:00.000Z" },
+      { type: "message", id: "u1", parentId: null, timestamp: "2026-12-23T10:00:01.000Z", message: { role: "user", content: "fix it", timestamp: 1000 } },
+      {
+        type: "message",
+        id: "a1",
+        parentId: "u1",
+        timestamp: "2026-12-23T10:00:02.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "call_1", name: "update_notebook", arguments: {} }],
+          stopReason: "toolUse",
+          timestamp: 2000,
+        },
+      },
+      // Missing parentId 'a2' (e.g. truncated by stale sync) -> next entry is a toolResult!
+      {
+        type: "message",
+        id: "tr2",
+        parentId: "a2_missing",
+        timestamp: "2026-12-23T10:01:00.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_2",
+          toolName: "test_notebook",
+          content: [{ type: "text", text: '{"ok":true}' }],
+          isError: false,
+          timestamp: 60000,
+        },
+      },
+      {
+        type: "message",
+        id: "a3",
+        parentId: "tr2",
+        timestamp: "2026-12-23T10:01:05.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Done!" }], stopReason: "stop", timestamp: 65000 },
+      },
+    ];
+    fs.writeFileSync(sf, brokenEntries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+
+    const repaired = repairFn(sf);
+    assert.equal(repaired, true, "expected broken session file to be repaired");
+
+    // Re-running must be a no-op
+    assert.equal(repairFn(sf), false, "repaired session must be idempotent");
+
+    const lines = fs.readFileSync(sf, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const byId = new Map(lines.filter((e) => e.id).map((e) => [e.id, e]));
+    // Walk from leaf a3 to root u1 — must have zero broken links and valid tool pairing
+    const chain = [];
+    let cur = byId.get("a3");
+    while (cur) {
+      chain.push(cur);
+      cur = cur.parentId ? byId.get(cur.parentId) : null;
+    }
+    chain.reverse();
+    assert.equal(chain[0].id, "u1", "chain must reconnect all the way back to u1");
+    const pending = new Set();
+    for (const e of chain) {
+      if (e.type !== "message") continue;
+      if (e.message.role === "assistant") {
+        assert.equal(pending.size, 0, "no unanswered toolCalls before next assistant");
+        for (const c of e.message.content || []) {
+          if (c.type === "toolCall") pending.add(c.id);
+        }
+      } else if (e.message.role === "toolResult") {
+        assert.ok(pending.has(e.message.toolCallId), `toolResult ${e.message.toolCallId} must match pending toolCall`);
+        pending.delete(e.message.toolCallId);
+      }
+    }
+    assert.equal(pending.size, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

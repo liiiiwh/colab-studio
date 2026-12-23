@@ -34,7 +34,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.35"
+VERSION = "0.1.36"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -268,6 +268,10 @@ class Handler(BaseHTTPRequestHandler):
             data_dir = self._data_dir()
             mgr = drive_state.DriveStateManager(data_dir, data_dir / "pi-agent", data_dir / "notebooks")
             self.server.drive_state = mgr
+        if getattr(mgr, "active_sessions_getter", None) is None:
+            pi = getattr(self.server, "pi", None)
+            if pi is not None and hasattr(pi, "active_session_ids"):
+                mgr.active_sessions_getter = pi.active_session_ids
         return mgr
 
     def _pi(self):
@@ -282,7 +286,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sync_notebook_to_drive(self, backend, store, drive_mgr, pi, nb):
         sess_path = pi.agent_dir / "sessions" / f"{nb['id']}.jsonl"
-        has_sess = sess_path.is_file()
+        nb_id_str = str(nb.get("id") or "")
+        active_sids = pi.active_session_ids() if hasattr(pi, "active_session_ids") else set()
+        # Never upload a live session .jsonl mid-turn (e.g. when Pi calls update_notebook before test_notebook);
+        # wait until the turn finishes or idle reconcile_all runs so Drive never races against active writes.
+        has_sess = sess_path.is_file() and (nb_id_str not in active_sids)
         sess_size = 0
         if has_sess:
             try:
@@ -1960,6 +1968,7 @@ def main():
     colab_backend.set_quota_project_callback(lambda pid: server.drive_state.set_quota_project(pid, persist=True))
     server.jobs = Jobs(DATA)
     server.pi = pi_agent.PiAssistant(server.notebooks, server.pi_agent_dir, doc_fetcher=hub.fetch_repo_docs)
+    server.drive_state.active_sessions_getter = server.pi.active_session_ids
     server.jobs.locale_getter = lambda: server.drive_state.get_settings().get("ui_locale", "en")
     server.tokens = {}
     server.tokens_lock = Lock()

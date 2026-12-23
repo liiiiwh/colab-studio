@@ -77,6 +77,7 @@ class FakeDriveSession:
                     "name": f["name"],
                     "mimeType": f["mimeType"],
                     "modifiedTime": f.get("modifiedTime"),
+                    "size": str(len(f.get("content") or b"")),
                 })
             return self._resp(200, json_data={"files": matched})
         fid = url.rstrip("/").rsplit("/", 1)[-1]
@@ -628,6 +629,57 @@ class DriveStateSyncTests(unittest.TestCase):
             updated = store.update(created["id"], {"title": "Renamed NB"})
             mgr.push_notebook(drive, updated, ipynb=nb_mod.export_ipynb(updated), session_file=sess_file)
             self.assertFalse(any(name.endswith(".jsonl") for _, name in drive.upload_calls))
+
+    def test_pull_never_clobbers_active_or_longer_local_session_jsonl(self):
+        import os
+        drive = FakeDriveSession()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            sess_dir = p / "pi" / "sessions"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            mgr = drive_state.DriveStateManager(p, p / "pi", p / "notebooks", retry_delay=0.0)
+
+            # Seed Drive with a shorter, stale session snapshot stamped with a NEWER modifiedTime
+            # (reproducing a slow earlier background upload finishing after newer local writes).
+            sess_file = sess_dir / "nb-active123.jsonl"
+            short_remote = b'{"type":"session","id":"s1"}\n{"type":"message","id":"m1","parentId":null,"message":{"role":"user","content":"hi"}}\n'
+            sess_file.write_bytes(short_remote)
+            mgr.push_session_file(drive, "nb-active123", sess_file)
+
+            # Stamp remote modifiedTime +60s into the future and give it an explicit size
+            remote_item = [f for f in drive.files.values() if f["name"] == "nb-active123.jsonl"][0]
+            future_mod = drive_state.datetime.fromtimestamp(
+                drive_state.time.time() + 60.0, tz=drive_state.timezone.utc
+            ).isoformat(timespec="milliseconds")
+            remote_item["modifiedTime"] = future_mod
+            remote_item["size"] = str(len(short_remote))
+
+            # Local session now has an extra appended turn (longer valid JSONL) and old mtime (>15s ago)
+            longer_local = (
+                short_remote
+                + b'{"type":"message","id":"m2","parentId":"m1","message":{"role":"assistant","content":"ok"}}\n'
+            )
+            sess_file.write_bytes(longer_local)
+            old_ts = drive_state.time.time() - 40.0
+            os.utime(sess_file, (old_ts, old_ts))
+
+            # 1) While session is active in Pi Agent, reconcile_all MUST neither pull nor push it!
+            active = {"nb-active123"}
+            mgr.active_sessions_getter = lambda: set(active)
+            res_active = mgr.reconcile_all(drive)
+            self.assertEqual(res_active["pulled_sessions"], 0)
+            self.assertEqual(res_active["pushed_sessions"], 0)
+            self.assertEqual(sess_file.read_bytes(), longer_local)
+
+            # 2) Once idle, pull MUST STILL refuse to overwrite the longer valid local JSONL
+            #    with the shorter remote copy, and push MUST upload the longer local file!
+            active.clear()
+            res_idle = mgr.reconcile_all(drive)
+            self.assertEqual(res_idle["pulled_sessions"], 0)
+            self.assertEqual(res_idle["pushed_sessions"], 1)
+            self.assertEqual(sess_file.read_bytes(), longer_local)
+            updated_remote = [f for f in drive.files.values() if f["name"] == "nb-active123.jsonl"][0]
+            self.assertEqual(updated_remote["content"].strip(), longer_local.strip())
 
 
 if __name__ == "__main__":

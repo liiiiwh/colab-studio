@@ -1072,6 +1072,21 @@ class PiAssistant:
                     "send": send_fn,
                 }
 
+    def active_session_ids(self) -> set[str]:
+        """Return session IDs (notebook IDs or 'studio-global') currently running a Pi Agent turn."""
+        active: set[str] = set()
+        with self._control_lock:
+            for key, info in self._active_controls.items():
+                sid = str(info.get("session_id") or "").strip()
+                if sid:
+                    active.add(sid)
+                active.add("studio-global" if key == _GLOBAL_ACTIVITY_KEY else key)
+        with self._activity_lock:
+            for key, act in self._activities.items():
+                if act.get("running"):
+                    active.add("studio-global" if key == _GLOBAL_ACTIVITY_KEY else key)
+        return active
+
     def steer(
         self,
         message: str,

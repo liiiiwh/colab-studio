@@ -1342,6 +1342,190 @@ function createStdinControlChannel() {
   };
 }
 
+function repairSessionFileIfNeeded(sessionFile) {
+  if (!sessionFile || !fs.existsSync(sessionFile)) return false;
+  let raw;
+  try {
+    raw = fs.readFileSync(sessionFile, "utf8");
+  } catch {
+    return false;
+  }
+  const lines = raw.split(/\r?\n/);
+  const parsed = [];
+  let changed = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === "object") {
+        parsed.push(obj);
+      } else {
+        changed = true;
+      }
+    } catch {
+      changed = true;
+    }
+  }
+  if (parsed.length === 0) return false;
+
+  // 1. Repair broken parentId seams (e.g. if an external sync truncated mid-turn)
+  //    so toolCall/toolResult pairing and branch continuity are preserved.
+  const out = [];
+  const seenIds = new Set();
+  let repSeq = 0;
+
+  for (let i = 0; i < parsed.length; i++) {
+    let entry = parsed[i];
+    const pid = entry.parentId;
+    if (i > 0 && typeof pid === "string" && pid && !seenIds.has(pid)) {
+      changed = true;
+      let prev = null;
+      for (let j = out.length - 1; j >= 0; j--) {
+        if (out[j] && typeof out[j].id === "string" && out[j].id) {
+          prev = out[j];
+          break;
+        }
+      }
+      let anchorId = prev ? prev.id : null;
+      const tsStr = entry.timestamp || (prev && prev.timestamp) || new Date().toISOString();
+      const tsMs = Number(entry?.message?.timestamp || Date.now());
+
+      if (prev && prev.type === "message" && prev.message?.role === "assistant" && Array.isArray(prev.message.content)) {
+        const tcs = prev.message.content.filter((c) => c && typeof c === "object" && c.type === "toolCall");
+        for (const tc of tcs) {
+          repSeq += 1;
+          let rid = `reptr${String(repSeq).padStart(3, "0")}`;
+          while (seenIds.has(rid)) {
+            repSeq += 1;
+            rid = `reptr${String(repSeq).padStart(3, "0")}`;
+          }
+          const trEntry = {
+            type: "message",
+            id: rid,
+            parentId: anchorId,
+            timestamp: tsStr,
+            message: {
+              role: "toolResult",
+              toolCallId: tc.id || `call_repaired_${repSeq}`,
+              toolName: tc.name || "tool",
+              content: [{ type: "text", text: '{"ok":true,"repaired":true}' }],
+              isError: false,
+              timestamp: Math.max(0, tsMs - 2000),
+            },
+          };
+          out.push(trEntry);
+          seenIds.add(rid);
+          anchorId = rid;
+        }
+      }
+
+      if (entry.type === "message" && entry.message?.role === "toolResult") {
+        const pmsg = prev && prev.message && typeof prev.message === "object" ? prev.message : {};
+        const asstEntry = {
+          type: "message",
+          id: pid,
+          parentId: anchorId,
+          timestamp: tsStr,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: entry.message.toolCallId || `call_repaired_parent_${++repSeq}`,
+                name: entry.message.toolName || "tool",
+                arguments: {},
+              },
+            ],
+            api: pmsg.api || "openai-completions",
+            provider: pmsg.provider || "unknown",
+            model: pmsg.model || "unknown",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "toolUse",
+            timestamp: Math.max(0, tsMs - 1000),
+          },
+        };
+        out.push(asstEntry);
+        seenIds.add(pid);
+      } else {
+        entry = { ...entry, parentId: anchorId };
+      }
+    }
+    out.push(entry);
+    if (typeof entry.id === "string" && entry.id) {
+      seenIds.add(entry.id);
+    }
+  }
+
+  // 2. Ensure active branch doesn't start on an orphaned toolResult after a compaction boundary
+  const byId = new Map();
+  for (const e of out) {
+    if (e && typeof e.id === "string" && e.id) byId.set(e.id, e);
+  }
+  const chain = [];
+  let cur = out[out.length - 1];
+  const visited = new Set();
+  while (cur && typeof cur.id === "string" && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    chain.push(cur);
+    cur = cur.parentId ? byId.get(cur.parentId) || null : null;
+  }
+  chain.reverse();
+  let lastCompIdx = -1;
+  for (let i = 0; i < chain.length; i++) {
+    if (chain[i].type === "compaction") lastCompIdx = i;
+  }
+  let startIdx = 0;
+  if (lastCompIdx >= 0) {
+    const fk = chain[lastCompIdx].firstKeptEntryId;
+    const found = chain.findIndex((e) => e.id === fk);
+    if (found >= 0) startIdx = found;
+  }
+  const pendingTc = new Set();
+  const orphanIndices = [];
+  for (let i = startIdx; i < chain.length; i++) {
+    const e = chain[i];
+    if (e.type !== "message" || !e.message) continue;
+    const role = e.message.role;
+    if (role === "assistant") {
+      pendingTc.clear();
+      if (Array.isArray(e.message.content)) {
+        for (const c of e.message.content) {
+          if (c && typeof c === "object" && c.type === "toolCall" && c.id) pendingTc.add(c.id);
+        }
+      }
+    } else if (role === "toolResult") {
+      const tid = e.message.toolCallId;
+      if (!tid || !pendingTc.has(tid)) {
+        orphanIndices.push(i);
+      } else {
+        pendingTc.delete(tid);
+      }
+    } else if (role === "user") {
+      pendingTc.clear();
+    }
+  }
+
+  if (orphanIndices.length > 0 && lastCompIdx >= 0) {
+    let firstValid = startIdx;
+    while (firstValid < chain.length && orphanIndices.includes(firstValid)) {
+      firstValid += 1;
+    }
+    if (firstValid > startIdx && firstValid < chain.length) {
+      chain[lastCompIdx].firstKeptEntryId = chain[firstValid].id;
+      changed = true;
+    }
+  }
+
+  if (!changed) return false;
+
+  const tmp = `${sessionFile}.${process.pid}.repair.tmp`;
+  const serialized = out.map((e) => JSON.stringify(e)).join("\n") + "\n";
+  fs.writeFileSync(tmp, serialized, { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmp, sessionFile);
+  return true;
+}
+
 async function handleChat(req, controlChannel = null) {
   const isZh = String(req.locale || "en").trim().toLowerCase().startsWith("zh");
   const agentDir = ensureAgentDir(req.agent_dir);
@@ -1412,6 +1596,7 @@ async function handleChat(req, controlChannel = null) {
   const sessionsDir = path.join(agentDir, "sessions");
   fs.mkdirSync(sessionsDir, { recursive: true });
   const sessionFile = path.join(sessionsDir, `${sessionId}.jsonl`);
+  repairSessionFileIfNeeded(sessionFile);
   const sessionManager = SessionManager.open(sessionFile, sessionsDir);
 
   const resourceLoader = new DefaultResourceLoader({

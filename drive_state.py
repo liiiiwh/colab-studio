@@ -178,6 +178,7 @@ class DriveStateManager:
         self._sync_lock = RLock()
         self._folder_cache: dict[tuple[str, str], str] = {}
         self._synced_file_sigs: dict[str, tuple[float, int]] = {}
+        self.active_sessions_getter = None
         init_qp = self._read_raw_settings().get("drive_quota_project")
         self._quota_project: str | None = init_qp.strip() if isinstance(init_qp, str) and init_qp.strip() else None
         self.last_sync = self._load_sync_status()
@@ -501,7 +502,7 @@ class DriveStateManager:
         for _ in range(25):
             params = {
                 "q": q,
-                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime)",
+                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
                 "pageSize": 200,
             }
             if page_token:
@@ -1097,6 +1098,38 @@ class DriveStateManager:
         with self._sync_lock:
             return self._pull_all_locked(session)
 
+    def _active_session_ids(self) -> set[str]:
+        getter = getattr(self, "active_sessions_getter", None)
+        if not callable(getter):
+            return set()
+        try:
+            res = getter()
+            return {str(x).strip() for x in (res or ()) if str(x).strip()}
+        except Exception:
+            return set()
+
+    @staticmethod
+    def _is_valid_jsonl_file(path: Path) -> bool:
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                return False
+            with path.open("rb") as f:
+                first_line = f.readline().strip()
+                if not first_line:
+                    return False
+                json.loads(first_line.decode("utf-8"))
+                size = path.stat().st_size
+                seek_pos = max(0, size - 65536)
+                f.seek(seek_pos)
+                tail = f.read().splitlines()
+                last_line = next((ln.strip() for ln in reversed(tail) if ln.strip()), b"")
+                if not last_line:
+                    return False
+                json.loads(last_line.decode("utf-8"))
+            return True
+        except Exception:
+            return False
+
     def _pull_all_locked(self, session) -> dict:
         self._folder_cache.clear()
         root_id = self._resolve_root_folder(session, create=True)
@@ -1196,25 +1229,58 @@ class DriveStateManager:
                     _write_bytes_atomic(local_path, data, 0o600)
                     pulled_notebooks += 1
 
-        # 3. pi-sessions/*.jsonl (never overwrite a newer or actively-written local session with remote copy)
+        # 3. pi-sessions/*.jsonl (never overwrite an active, newer, or longer valid local session with a stale remote copy)
         sess_folder = self._ensure_folder(session, root_id, "pi-sessions", create=False)
         if sess_folder:
             sess_dir = self.pi_agent_dir / "sessions"
             sess_dir.mkdir(parents=True, exist_ok=True)
             now_epoch = time.time()
+            active_sids = self._active_session_ids()
             for item in self._drive_list_children(session, sess_folder):
                 fname = item.get("name") or ""
                 if not fname.endswith(".jsonl") or not SAFE_FILE_ID_RE.fullmatch(fname):
+                    continue
+                sid = fname[: -len(".jsonl")]
+                if sid in active_sids:
+                    # Never overwrite a session file while Pi Agent is actively executing a turn on it
                     continue
                 local_path = sess_dir / fname
                 remote_ts = _parse_iso_epoch(item.get("modifiedTime"))
                 local_ts = _file_mtime(local_path)
                 if local_ts is not None and remote_ts is not None and local_ts >= remote_ts - 1.0:
                     continue
-                if local_ts is not None and (now_epoch - local_ts) < 5.0:
+                if local_ts is not None and (now_epoch - local_ts) < 15.0:
                     # Avoid clobbering a session file actively being appended to right now
                     continue
+                try:
+                    remote_size = int(item.get("size")) if item.get("size") is not None else None
+                except (TypeError, ValueError):
+                    remote_size = None
+                local_size = None
+                if local_path.is_file():
+                    try:
+                        local_size = local_path.stat().st_size
+                    except OSError:
+                        local_size = None
+                if (
+                    local_size is not None
+                    and remote_size is not None
+                    and local_size > remote_size
+                    and self._is_valid_jsonl_file(local_path)
+                ):
+                    # Append-only session log is strictly longer locally than Drive (e.g. a slow earlier
+                    # background upload finished after newer local turns); keep local and let push upload it.
+                    continue
                 data = self._download_file(session, item["id"])
+                if sid in self._active_session_ids():
+                    continue
+                if local_path.is_file():
+                    try:
+                        cur_size = local_path.stat().st_size
+                    except OSError:
+                        cur_size = 0
+                    if cur_size > len(data) and self._is_valid_jsonl_file(local_path):
+                        continue
                 _write_bytes_atomic(local_path, data, 0o600)
                 _set_mtime(local_path, remote_ts)
                 pulled_sig = _file_sig(local_path)
@@ -1282,6 +1348,7 @@ class DriveStateManager:
                 pushed_pi = True
 
         pushed_session_names: set[str] = set()
+        active_sids = self._active_session_ids()
         if notebook_store is not None:
             for item in notebook_store.list():
                 nb = notebook_store.get(item["id"])
@@ -1289,13 +1356,14 @@ class DriveStateManager:
                 updated_at = str(nb.get("updated_at") or "")
                 if not synced_at or (updated_at and updated_at > synced_at):
                     sf = self.pi_agent_dir / "sessions" / f"{nb['id']}.jsonl"
+                    allow_sess = sf.is_file() and str(nb["id"]) not in active_sids
                     res = self.push_notebook(
                         session,
                         nb,
                         ipynb=ipynb_builder(nb) if callable(ipynb_builder) else None,
-                        session_file=sf if sf.is_file() else None,
+                        session_file=sf if allow_sess else None,
                     )
-                    if sf.is_file():
+                    if allow_sess:
                         pushed_session_names.add(sf.name)
                         if res.get("drive_session_file_id"):
                             pushed_sessions += 1
@@ -1307,7 +1375,7 @@ class DriveStateManager:
                         )
                     pushed_notebooks += 1
 
-        # Push any local Pi session files (per-notebook or studio-global.jsonl) newer than Drive
+        # Push any local Pi session files (per-notebook or studio-global.jsonl) newer or longer than Drive
         sess_dir = self.pi_agent_dir / "sessions"
         if sess_dir.is_dir():
             sess_folder = self._ensure_folder(session, root_id, "pi-sessions", create=False)
@@ -1320,11 +1388,24 @@ class DriveStateManager:
                 fname = lp.name
                 if fname in pushed_session_names or not SAFE_FILE_ID_RE.fullmatch(fname):
                     continue
+                sid = fname[: -len(".jsonl")]
+                if sid in active_sids:
+                    # Defer uploading active session log until the Pi turn finishes
+                    continue
                 ritem = remote_sessions.get(fname)
                 r_ts = _parse_iso_epoch(ritem.get("modifiedTime")) if ritem else None
                 l_ts = _file_mtime(lp)
-                if ritem is None or (l_ts is not None and r_ts is not None and l_ts > r_ts + 1.0):
-                    sid = fname[:-len(".jsonl")]
+                try:
+                    r_size = int(ritem.get("size")) if (ritem and ritem.get("size") is not None) else None
+                except (TypeError, ValueError):
+                    r_size = None
+                try:
+                    l_size = lp.stat().st_size
+                except OSError:
+                    continue
+                local_newer = l_ts is not None and r_ts is not None and l_ts > r_ts + 1.0
+                local_longer = r_size is not None and l_size > r_size
+                if ritem is None or local_newer or local_longer:
                     self.push_session_file(session, sid, lp)
                     pushed_sessions += 1
 
