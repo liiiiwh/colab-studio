@@ -480,6 +480,155 @@ class DriveStateSyncTests(unittest.TestCase):
             self.assertTrue(resp2.ok)
             self.assertEqual(len(crm_calls), 1)
 
+    def test_large_file_uses_resumable_chunked_upload_with_chunk_retry_and_no_ping_pong(self):
+        import os
+        import requests
+        import notebooks as nb_mod
+
+        class ResumableFakeDrive(FakeDriveSession):
+            def __init__(self):
+                super().__init__()
+                self.resumable_sessions = {}
+                self.put_calls = []
+                self.download_calls = []
+                self.upload_calls = []
+                self._inject_timeout_once = True
+
+            def _resp(self, status=200, *, json_data=None, content=b"", headers=None):
+                r = super()._resp(status, json_data=json_data, content=content)
+                r.headers = dict(headers or {})
+                return r
+
+            def get(self, url, params=None, headers=None, timeout=None):
+                if (params or {}).get("alt") == "media":
+                    self.download_calls.append(url)
+                return super().get(url, params=params, headers=headers, timeout=timeout)
+
+            def post(self, url, params=None, json=None, data=None, headers=None, timeout=None):
+                params = params or {}
+                if params.get("uploadType") == "resumable":
+                    meta = _json_loads(data)
+                    self._seq += 1
+                    fid = f"drv-{self._seq}"
+                    uri = f"https://upload.example/resumable/{fid}"
+                    self.resumable_sessions[uri] = {
+                        "fid": fid,
+                        "meta": meta,
+                        "buf": bytearray(),
+                        "is_update": False,
+                    }
+                    self.upload_calls.append(("resumable_init_create", meta.get("name")))
+                    return self._resp(200, headers={"Location": uri})
+                r = super().post(url, params=params, json=json, data=data, headers=headers, timeout=timeout)
+                if json is None:
+                    meta, _ = self._parse_multipart(headers or {}, data or b"")
+                    self.upload_calls.append(("multipart_create", meta.get("name")))
+                    fid = r.json()["id"]
+                    r.json.return_value = {"id": fid, "name": meta["name"], "modifiedTime": self.files[fid]["modifiedTime"]}
+                return r
+
+            def patch(self, url, params=None, data=None, headers=None, timeout=None):
+                params = params or {}
+                if params.get("uploadType") == "resumable":
+                    fid = url.rstrip("/").rsplit("/", 1)[-1]
+                    meta = _json_loads(data)
+                    uri = f"https://upload.example/resumable/{fid}-upd"
+                    self.resumable_sessions[uri] = {
+                        "fid": fid,
+                        "meta": meta,
+                        "buf": bytearray(),
+                        "is_update": True,
+                    }
+                    self.upload_calls.append(("resumable_init_update", meta.get("name")))
+                    return self._resp(200, headers={"Location": uri})
+                r = super().patch(url, params=params, data=data, headers=headers, timeout=timeout)
+                meta, _ = self._parse_multipart(headers or {}, data or b"")
+                self.upload_calls.append(("multipart_update", meta.get("name")))
+                fid = r.json()["id"]
+                r.json.return_value = {"id": fid, "name": self.files[fid]["name"], "modifiedTime": self.files[fid]["modifiedTime"]}
+                return r
+
+            def put(self, url, headers=None, data=None, timeout=None):
+                hdrs = headers or {}
+                cr = hdrs.get("Content-Range", "")
+                self.put_calls.append((url, cr, len(data or b"")))
+                sess = self.resumable_sessions[url]
+                if cr.startswith("bytes */"):
+                    if len(sess["buf"]) == 0:
+                        return self._resp(308)
+                    return self._resp(308, headers={"Range": f"bytes=0-{len(sess['buf']) - 1}"})
+                rng, total_s = cr.removeprefix("bytes ").split("/")
+                start_s, end_s = rng.split("-")
+                start, end, total = int(start_s), int(end_s), int(total_s)
+                # Inject a transient ReadTimeout on the 2nd chunk once to prove probe + resume works!
+                if start > 0 and self._inject_timeout_once:
+                    self._inject_timeout_once = False
+                    raise requests.ReadTimeout("simulated proxy read timeout on chunk 2")
+                if start == len(sess["buf"]):
+                    sess["buf"].extend(data or b"")
+                if len(sess["buf"]) < total:
+                    return self._resp(308, headers={"Range": f"bytes=0-{len(sess['buf']) - 1}"})
+                # Simulate Drive stamping modifiedTime 25s AFTER upload started (causing old ping-pong bug!)
+                future_mod = drive_state.datetime.fromtimestamp(
+                    drive_state.time.time() + 25.0, tz=drive_state.timezone.utc
+                ).isoformat(timespec="milliseconds")
+                fid = sess["fid"]
+                meta = sess["meta"]
+                self.files[fid] = {
+                    "id": fid,
+                    "name": meta["name"],
+                    "mimeType": meta.get("mimeType", "application/octet-stream"),
+                    "parents": list(meta.get("parents") or self.files.get(fid, {}).get("parents") or ["root"]),
+                    "content": bytes(sess["buf"]),
+                    "modifiedTime": future_mod,
+                }
+                return self._resp(200, json_data={"id": fid, "name": meta["name"], "modifiedTime": future_mod})
+
+        def _json_loads(raw):
+            return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+
+        drive = ResumableFakeDrive()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            store = nb_mod.NotebookStore(p / "notebooks")
+            created = store.create({"title": "Big Session NB", "model": "org/m"})
+            sess_dir = p / "pi" / "sessions"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            sess_file = sess_dir / f"{created['id']}.jsonl"
+            big_payload = (b'{"role":"assistant","text":"chunk-line"}\n' * 130000)[: 5 * 1024 * 1024]  # 5 MiB
+            sess_file.write_bytes(big_payload)
+            # Backdate mtime by 30s so pull_all won't skip due to active-write guard
+            old_ts = drive_state.time.time() - 30.0
+            os.utime(sess_file, (old_ts, old_ts))
+
+            mgr = drive_state.DriveStateManager(p, p / "pi", p / "notebooks", retry_delay=0.0)
+            res = mgr.reconcile_all(drive, store, ipynb_builder=nb_mod.export_ipynb)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pushed_notebooks"], 1)
+            self.assertEqual(res["pushed_sessions"], 1)
+
+            # Confirm resumable upload was used for the 5 MiB session file across 3 chunks + 1 probe + retry
+            self.assertIn(("resumable_init_create", f"{created['id']}.jsonl"), drive.upload_calls)
+            self.assertTrue(any(cr.startswith("bytes */") for _, cr, _ in drive.put_calls))
+            stored = [f for f in drive.files.values() if f["name"] == f"{created['id']}.jsonl"][0]
+            self.assertEqual(stored["content"], big_payload)
+
+            # Next reconcile_all MUST NOT ping-pong re-download the 5 MiB session or unchanged notebook!
+            drive.download_calls.clear()
+            drive.upload_calls.clear()
+            res2 = mgr.reconcile_all(drive, store, ipynb_builder=nb_mod.export_ipynb)
+            self.assertEqual(res2["pulled_sessions"], 0)
+            self.assertEqual(res2["pushed_sessions"], 0)
+            self.assertEqual(res2["pulled_notebooks"], 0)
+            self.assertEqual(res2["pushed_notebooks"], 0)
+            self.assertEqual(drive.download_calls, [])
+            self.assertEqual(drive.upload_calls, [])
+
+            # Editing only the notebook title MUST NOT re-upload the unchanged 5 MiB session file!
+            updated = store.update(created["id"], {"title": "Renamed NB"})
+            mgr.push_notebook(drive, updated, ipynb=nb_mod.export_ipynb(updated), session_file=sess_file)
+            self.assertFalse(any(name.endswith(".jsonl") for _, name in drive.upload_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

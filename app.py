@@ -32,7 +32,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.27"
+VERSION = "0.1.28"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -186,13 +186,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sync_notebook_to_drive(self, backend, store, drive_mgr, pi, nb):
         sess_path = pi.agent_dir / "sessions" / f"{nb['id']}.jsonl"
+        has_sess = sess_path.is_file()
+        sess_size = 0
+        if has_sess:
+            try:
+                sess_size = sess_path.stat().st_size
+            except OSError:
+                has_sess = False
+        # Sync small session files inline; offload large (>2 MiB) session logs to a background resumable upload
+        # so Pi chat replies and notebook edits never stall waiting on a multi-MB Drive upload.
+        defer_large_session = bool(
+            has_sess
+            and sess_size > drive_state.RESUMABLE_UPLOAD_THRESHOLD
+            and not drive_mgr._is_file_sig_synced(sess_path)
+        )
         sync_res = drive_mgr.sync_best_effort(
             backend,
             lambda sess: drive_mgr.push_notebook(
                 sess,
                 nb,
                 ipynb=notebooks.export_ipynb(nb),
-                session_file=sess_path if sess_path.is_file() else None,
+                session_file=sess_path if (has_sess and not defer_large_session) else None,
             ),
         )
         if sync_res.get("ok"):
@@ -201,6 +215,18 @@ class Handler(BaseHTTPRequestHandler):
                 drive_file_id=sync_res.get("drive_file_id"),
                 drive_ipynb_file_id=sync_res.get("drive_ipynb_file_id"),
             )
+            if defer_large_session:
+                nb_id_bg = str(nb["id"])
+                def _bg_push_session():
+                    try:
+                        drive_mgr.sync_best_effort(
+                            backend,
+                            lambda sess: drive_mgr.push_session_file(sess, nb_id_bg, sess_path),
+                        )
+                    except Exception as exc:
+                        logger.warning("Background session Drive sync failed for %s: %s", nb_id_bg, redact_secrets(exc))
+                import threading
+                threading.Thread(target=_bg_push_session, name=f"drive-sess-{nb_id_bg[:12]}", daemon=True).start()
         return nb, sync_res
 
     def _base_headers(self, extra_headers=None, *, csp=None):

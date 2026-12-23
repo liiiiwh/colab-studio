@@ -7649,7 +7649,8 @@
           if (token && !$("controls").hidden) {
             bgPollTick += 1;
             const tasks = [refreshJobs(), refreshRuntime(false)];
-            if (bgPollTick % 20 === 0) {
+            const settingsPollEvery = lastDriveSyncInfo && lastDriveSyncInfo.ok === false ? 4 : 20;
+            if (bgPollTick % settingsPollEvery === 0) {
               tasks.push(refreshSettings());
             }
             if (accountInfo?.connected || accountNetworkDegraded) {
