@@ -594,13 +594,16 @@
         ].join("\n");
 
         var html = String(rawHtml || "");
+        var vpMeta = /<meta[^>]+name=["']viewport["']/i.test(html)
+          ? ""
+          : "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">";
         if (/<head[^>]*>/i.test(html)) {
-          return html.replace(/<head[^>]*>/i, function (m) { return m + "\n" + bridge; });
+          return html.replace(/<head[^>]*>/i, function (m) { return m + "\n" + vpMeta + "\n" + bridge; });
         }
         if (/<html[^>]*>/i.test(html)) {
-          return html.replace(/<html[^>]*>/i, function (m) { return m + "<head>" + bridge + "</head>"; });
+          return html.replace(/<html[^>]*>/i, function (m) { return m + "<head>" + vpMeta + bridge + "</head>"; });
         }
-        return "<!doctype html><html><head><meta charset=\"utf-8\">" + bridge + "</head><body>" + html + "</body></html>";
+        return "<!doctype html><html><head><meta charset=\"utf-8\">" + vpMeta + bridge + "</head><body>" + html + "</body></html>";
       }
 
       function pushDataToStage(force) {

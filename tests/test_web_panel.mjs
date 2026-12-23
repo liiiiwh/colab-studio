@@ -7134,6 +7134,14 @@ test("Slice 58: preview-sandbox trusts private LAN host origins even inside opaq
   assert.equal(checker.isTrustedStudioOrigin("http://8.8.8.8:8870"), false);
 });
 
+test("Slice 59: preview-sandbox injects mobile viewport meta into stage documents lacking one", async () => {
+  const sandboxHtml = fs.readFileSync(path.join(ROOT, "web", "preview-sandbox.html"), "utf8");
+  assert.ok(
+    sandboxHtml.includes('<meta name=\\"viewport\\" content=\\"width=device-width, initial-scale=1\\">'),
+    "buildStageDocument should inject mobile viewport meta when preview HTML omits it"
+  );
+});
+
 
 
 
