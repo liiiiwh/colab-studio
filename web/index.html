@@ -60,6 +60,10 @@
           <button id="desktop" type="button" class="quiet small" data-i18n="btn.openBrowser">Open in Browser</button>
         </div>
       </div>
+      <form id="key-form" class="inline-bar">
+        <input id="key-input" type="password" autocomplete="off" placeholder="Paste Studio API key (.local-inference-key)" data-i18n-placeholder="unlock.keyPlaceholder">
+        <button id="btn-key-unlock" type="submit" class="small" data-i18n="btn.unlock">Unlock</button>
+      </form>
       <details id="keyfile-fallback">
         <summary data-i18n="unlock.importKey">Import Key File</summary>
         <div class="keyfile-body">

@@ -260,6 +260,16 @@ class CLITests(unittest.TestCase):
             env_vars = pl["EnvironmentVariables"]
             for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
                 self.assertNotIn(k, env_vars)
+            self.assertIn("--host", pl["ProgramArguments"])
+            self.assertIn("0.0.0.0", pl["ProgramArguments"])
+
+    def test_start_with_custom_host_and_lan_url_display(self):
+        ctrl = self._ctrl(build="build-lan")
+        code, out, err = self._run_cli(["start", "--no-open", "--host", "127.0.0.1", "--port", "9922"], ctrl)
+        self.assertEqual(code, 0, err)
+        pl = plistlib.loads(ctrl.plist_file.read_bytes())
+        idx = pl["ProgramArguments"].index("--host")
+        self.assertEqual(pl["ProgramArguments"][idx + 1], "127.0.0.1")
 
 
 if __name__ == "__main__":

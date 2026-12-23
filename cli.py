@@ -188,10 +188,11 @@ class ServiceController:
                 return
             self.sleep_fn(0.1)
 
-    def _build_plist(self, port: int) -> dict:
+    def _build_plist(self, port: int, host: str | None = None) -> dict:
         # Intentionally do NOT freeze transient shell HTTP_PROXY/HTTPS_PROXY/ALL_PROXY vars
         # into the LaunchAgent plist: follow the host Mac's live network (TUN mode, macOS
         # System Proxy via SystemConfiguration, or direct) dynamically without stale ports.
+        bind_host = (host or os.environ.get("COLAB_STUDIO_HOST") or "0.0.0.0").strip() or "0.0.0.0"
         env: dict[str, str] = {"PATH": _merge_path(self.python_bin)}
         studio_home = os.environ.get("COLAB_STUDIO_HOME", "").strip()
         if studio_home:
@@ -201,7 +202,7 @@ class ServiceController:
             env["LOCAL_INFERENCE_KEY"] = local_key
         return {
             "Label": self.label,
-            "ProgramArguments": [self.python_bin, str(self.root / "app.py"), "--port", str(port)],
+            "ProgramArguments": [self.python_bin, str(self.root / "app.py"), "--host", bind_host, "--port", str(port)],
             "WorkingDirectory": str(self.root),
             "EnvironmentVariables": env,
             "ProcessType": "Interactive",
@@ -224,8 +225,16 @@ class ServiceController:
                 f"Could not open desktop browser automatically. Open {url} manually and unlock with {self.key}."
             )
 
-    def start(self, *, open_browser: bool = True, port: int | None = None, force: bool = False) -> dict:
+    def start(
+        self,
+        *,
+        open_browser: bool = True,
+        port: int | None = None,
+        host: str | None = None,
+        force: bool = False,
+    ) -> dict:
         target_port = port if port is not None else _default_port()
+        target_host = (host or os.environ.get("COLAB_STUDIO_HOST") or "0.0.0.0").strip() or "0.0.0.0"
         lock_fh = self._lock()
         try:
             url, health = self.endpoint()
@@ -235,6 +244,8 @@ class ServiceController:
                 if health.get("build") != self.build:
                     needs_reload = True
                 elif port is not None and _extract_port(url) != port:
+                    needs_reload = True
+                elif host is not None and health.get("bind_host") and health.get("bind_host") != target_host:
                     needs_reload = True
             if health and needs_reload:
                 busy, detail = self._busy_job_summary(url)
@@ -249,7 +260,7 @@ class ServiceController:
                 reused = True
             else:
                 self._bootout_and_wait(max_steps=50)
-                self.plist_file.write_bytes(plistlib.dumps(self._build_plist(target_port)))
+                self.plist_file.write_bytes(plistlib.dumps(self._build_plist(target_port, host=target_host)))
                 self.run_cmd(["launchctl", "bootstrap", self.domain, str(self.plist_file)], check=True)
                 for _ in range(450):
                     url, health = self.endpoint()
@@ -268,6 +279,9 @@ class ServiceController:
             info = self.launchd_info()
             return {
                 "url": url,
+                "lan_url": health.get("lan_address"),
+                "bind_host": health.get("bind_host") or target_host,
+                "key_file": health.get("key_file") or str(self.key),
                 "build": self.build,
                 "version": health.get("version") or self.version,
                 "pid": info.get("pid"),
@@ -301,9 +315,16 @@ class ServiceController:
         finally:
             lock_fh.close()
 
-    def restart(self, *, open_browser: bool = False, port: int | None = None, force: bool = False) -> dict:
+    def restart(
+        self,
+        *,
+        open_browser: bool = False,
+        port: int | None = None,
+        host: str | None = None,
+        force: bool = False,
+    ) -> dict:
         self.stop(force=force)
-        return self.start(open_browser=open_browser, port=port, force=force)
+        return self.start(open_browser=open_browser, port=port, host=host, force=force)
 
     def status(self) -> dict:
         url, health = self.endpoint()
@@ -314,6 +335,9 @@ class ServiceController:
             "loaded": info["loaded"],
             "pid": info["pid"],
             "url": url if running else None,
+            "lan_url": (health or {}).get("lan_address") if running else None,
+            "bind_host": (health or {}).get("bind_host") if running else None,
+            "key_file": (health or {}).get("key_file") or str(self.key),
             "version": (health or {}).get("version") or self.version,
             "build": (health or {}).get("build") if running else self.build,
             "label": self.label,
@@ -380,10 +404,14 @@ def _format_status(st: dict) -> str:
         if gpu_list
         else "none"
     )
-    return "\n".join(
+    lines = [
+        f"Colab Studio: running{pid_part}",
+        f"  URL:     {st['url']}",
+    ]
+    if st.get("lan_url"):
+        lines.append(f"  LAN:     {st['lan_url']} (unlock key: {st.get('key_file') or ''})")
+    lines.extend(
         [
-            f"Colab Studio: running{pid_part}",
-            f"  URL:     {st['url']}",
             f"  Version: {st['version']} ({st['build']})",
             f"  Jobs:    {st['active_jobs']} active, {st['queued_jobs']} queued",
             f"  GPUs:    {gpu_text}",
@@ -391,6 +419,7 @@ def _format_status(st: dict) -> str:
             f"  Log:     {st['log_file']}",
         ]
     )
+    return "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -403,6 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser("start", help="Start Colab Studio and open the Web UI")
     p_start.add_argument("--no-open", "--serve-only", dest="no_open", action="store_true", help="Start in background without opening a browser tab")
+    p_start.add_argument("--host", default=None, help="Bind address (default: 0.0.0.0; use 127.0.0.1 for loopback-only)")
     p_start.add_argument("--port", type=int, default=None, help="Local port (default: 8870)")
     p_start.add_argument("--force", action="store_true", help="Reload even if jobs are active")
 
@@ -411,6 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_restart = sub.add_parser("restart", help="Restart the background Colab Studio service")
     p_restart.add_argument("--open", action="store_true", help="Open the Web UI after restarting")
+    p_restart.add_argument("--host", default=None, help="Bind address (default: 0.0.0.0; use 127.0.0.1 for loopback-only)")
     p_restart.add_argument("--port", type=int, default=None, help="Local port (default: 8870)")
     p_restart.add_argument("--force", action="store_true", help="Restart even if jobs are active")
 
@@ -443,11 +474,13 @@ def main(argv: list[str] | None = None, controller: ServiceController | None = N
 
     try:
         if args.command == "start":
-            res = ctrl.start(open_browser=not args.no_open, port=args.port, force=args.force)
+            res = ctrl.start(open_browser=not args.no_open, port=args.port, host=args.host, force=args.force)
             verb = "already running" if res["reused"] else "started"
             pid_part = f" (PID {res['pid']})" if res.get("pid") else ""
             print(f"Colab Studio {verb}{pid_part}")
             print(f"  URL:  {res['url']}")
+            if res.get("lan_url"):
+                print(f"  LAN:  {res['lan_url']}")
             print(f"  Data: {res['data_dir']}")
             return 0
 
@@ -460,10 +493,12 @@ def main(argv: list[str] | None = None, controller: ServiceController | None = N
             return 0
 
         if args.command == "restart":
-            res = ctrl.restart(open_browser=args.open, port=args.port, force=args.force)
+            res = ctrl.restart(open_browser=args.open, port=args.port, host=args.host, force=args.force)
             pid_part = f" (PID {res['pid']})" if res.get("pid") else ""
             print(f"Colab Studio restarted{pid_part}")
             print(f"  URL:  {res['url']}")
+            if res.get("lan_url"):
+                print(f"  LAN:  {res['lan_url']}")
             print(f"  Data: {res['data_dir']}")
             return 0
 

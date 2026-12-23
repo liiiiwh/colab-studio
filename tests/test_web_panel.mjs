@@ -7073,6 +7073,49 @@ test("Slice 56: Preview sandbox bridges full-duplex WebSocket (text+binary) and 
   }
 });
 
+test("Slice 57: LAN browser requires API key unlock via #key-form, skips auto-unlock, and hides desktop open", async () => {
+  const h = createStudioHarness({
+    routes: baseStudioRoutes({
+      "GET /health": {
+        status: 200,
+        data: {
+          build: "studio-v12-lan",
+          key_file: "/tmp/.local-inference-key",
+          bind_host: "0.0.0.0",
+          lan_address: "http://192.168.1.25:8870",
+          requires_key: true,
+        },
+      },
+      "POST /api/browser-ticket": ({ headers }) => {
+        assert.equal(headers.Authorization, "Bearer lan-secret-key-12345678901234567890");
+        return { status: 200, data: { ticket: "tk-lan-1" } };
+      },
+      "POST /api/browser-claim": ({ headers }) => {
+        assert.equal(headers.Authorization, "Bearer tk-lan-1");
+        return { status: 200, data: { session: "sess-lan-ok" } };
+      },
+    }),
+  });
+
+  await h.app.boot();
+  // Must NOT call /api/ui-session when requires_key is true; shows unlock form & hides desktop open
+  assert.equal(h.requests.filter((r) => r.url === "/api/ui-session").length, 0);
+  assert.equal(h.$("unlock").hidden, false);
+  assert.equal(h.$("controls").hidden, true);
+  assert.equal(h.$("desktop").hidden, true);
+  assert.equal(h.$("retry-unlock").hidden, true);
+
+  // Paste key and submit #key-form -> unlocks cleanly!
+  h.$("key-input").value = "lan-secret-key-12345678901234567890";
+  await h.$("key-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.equal(h.sessionStorage.getItem("panelSession"), "sess-lan-ok");
+  assert.equal(h.$("unlock").hidden, true);
+  assert.equal(h.$("controls").hidden, false);
+  assert.equal(h.$("key-input").value, "");
+
+  h.app.destroy();
+});
+
 
 
 

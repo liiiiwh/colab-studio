@@ -1,15 +1,17 @@
-"""Loopback-only Colab inference workbench and local OpenAI/sync/async HTTP API."""
+"""Colab inference workbench and OpenAI/sync/async/WebSocket HTTP API (loopback + optional LAN 0.0.0.0)."""
 import argparse
 import errno
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import signal
+import socket
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -32,7 +34,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.28"
+VERSION = "0.1.29"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -111,6 +113,80 @@ def save_summary(data_dir, name, values):
     with NamedTemporaryFile(mode="w", dir=data_dir, delete=False) as tmp:
         json.dump(values, tmp, ensure_ascii=False)
     os.replace(tmp.name, data_dir / name)
+
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_MDNS_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$", re.IGNORECASE)
+
+
+def _split_host_port(raw_host: str) -> tuple[str | None, int | None]:
+    raw = str(raw_host or "").strip()
+    if not raw or any(ch in raw for ch in (" ", "\t", "/", "@", "\\")):
+        return None, None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return None, None
+        hostname = raw[1:end]
+        rest = raw[end + 1 :]
+        if not rest.startswith(":") or not rest[1:].isdigit():
+            return None, None
+        return hostname, int(rest[1:])
+    if raw.count(":") != 1:
+        return None, None
+    hostname, port_s = raw.rsplit(":", 1)
+    if not hostname or not port_s.isdigit():
+        return None, None
+    return hostname, int(port_s)
+
+
+def _is_lan_host(raw_host: str, expected_port: int) -> bool:
+    """Allow RFC1918 / link-local / CGNAT(Tailscale) / mDNS .local hosts on expected_port (rejects public DNS rebinding)."""
+    hostname, port = _split_host_port(raw_host)
+    if not hostname or port != int(expected_port):
+        return False
+    low = hostname.lower()
+    if low in ("localhost", "127.0.0.1", "::1"):
+        return False
+    if _MDNS_HOST_RE.fullmatch(low):
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return False
+    if ip.is_private or ip.is_link_local:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    return False
+
+
+def _is_loopback_client(client_address) -> bool:
+    if not isinstance(client_address, (tuple, list)) or not client_address:
+        return False
+    raw = str(client_address[0] or "").strip()
+    if raw.startswith("::ffff:"):
+        raw = raw[len("::ffff:") :]
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return raw in ("127.0.0.1", "::1")
+
+
+def _detect_lan_ip() -> str | None:
+    """Return the host's primary non-loopback IPv4 LAN address without sending any packets."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+        parsed = ipaddress.ip_address(ip)
+        if not parsed.is_loopback and not parsed.is_link_local:
+            return ip
+    except OSError:
+        pass
+    return None
 
 
 def open_desktop(url):
@@ -550,29 +626,42 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
 
-        host = f"127.0.0.1:{s.server_port}"
+        loopback_host = f"127.0.0.1:{s.server_port}"
         preview_host = f"localhost:{s.server_port}"
+        bind_host = getattr(s, "bind_host", None)
+        if not bind_host:
+            srv_addr = getattr(s, "server_address", None)
+            bind_host = srv_addr[0] if isinstance(srv_addr, tuple) and srv_addr else "127.0.0.1"
+        allow_lan = str(bind_host).strip() not in ("127.0.0.1", "::1", "localhost")
         req_hosts = self.headers.get_all("Host")
         if method == "GET" and path == "/preview-sandbox" and req_hosts == [preview_host]:
             # Cross-origin isolated loopback alias strictly for /preview-sandbox:
             # has zero access to 127.0.0.1 cookies/session/API while being a real Secure Context
             # so browser media APIs (getUserMedia camera/microphone) work safely.
             origin_hdr = self.headers.get("Origin")
-            if origin_hdr not in (None, "http://" + host, "http://" + preview_host):
+            if origin_hdr not in (None, "http://" + loopback_host, "http://" + preview_host):
                 raise Problem(403, "只接受本机同源请求。")
             sandbox_path = ROOT / "web" / "preview-sandbox.html"
             if not sandbox_path.is_file():
                 raise Problem(404, "预览沙箱页面缺失。")
             cross_csp = PREVIEW_SANDBOX_CSP.replace(
                 "frame-ancestors 'self'",
-                f"frame-ancestors 'self' http://{host}",
+                f"frame-ancestors 'self' http://{loopback_host}",
             )
             return self.send(200, sandbox_path.read_bytes(), "text/html", csp=cross_csp)
 
-        if req_hosts != [host]:
-            raise Problem(400, "请使用启动时显示的本机地址。")
+        is_lan_host_req = False
+        if req_hosts == [loopback_host]:
+            host = loopback_host
+        elif allow_lan and isinstance(req_hosts, list) and len(req_hosts) == 1 and _is_lan_host(req_hosts[0], s.server_port):
+            host = req_hosts[0]
+            is_lan_host_req = True
+        else:
+            raise Problem(400, "请使用启动时显示的本机或局域网地址。")
         if self.headers.get("Origin") not in (None, "http://" + host):
-            raise Problem(403, "只接受本机同源请求。")
+            raise Problem(403, "只接受同源请求。")
+
+        is_local_client = (not is_lan_host_req) and _is_loopback_client(getattr(self, "client_address", None))
 
         assets = {
             "/": ("index.html", "text/html"),
@@ -584,13 +673,12 @@ class Handler(BaseHTTPRequestHandler):
             asset_path = ROOT / "web" / name
             if not asset_path.is_file():
                 raise Problem(404, "前端静态资源缺失。")
-            page_csp = (
-                CSP.replace("frame-src 'self'", f"frame-src 'self' http://{preview_host}").replace(
-                    "connect-src 'self'", f"connect-src 'self' ws://{host}"
-                )
-                if path == "/"
-                else CSP
-            )
+            if path == "/":
+                page_csp = CSP.replace("connect-src 'self'", f"connect-src 'self' ws://{host}")
+                if not is_lan_host_req:
+                    page_csp = page_csp.replace("frame-src 'self'", f"frame-src 'self' http://{preview_host}")
+            else:
+                page_csp = CSP
             return self.send(200, asset_path.read_bytes(), mime, csp=page_csp)
 
         if method == "GET" and path == "/favicon.ico":
@@ -603,13 +691,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, sandbox_path.read_bytes(), "text/html", csp=PREVIEW_SANDBOX_CSP)
 
         if method == "GET" and path == "/health":
+            lan_ip = getattr(s, "lan_ip", None)
+            if allow_lan and lan_ip is None:
+                lan_ip = _detect_lan_ip()
             return self.send(
                 200,
                 {
                     "version": VERSION,
                     "build": BUILD,
                     "mode": "real",
-                    "address": f"http://{host}",
+                    "address": f"http://{loopback_host}",
+                    "bind_host": bind_host,
+                    "lan_address": f"http://{lan_ip}:{s.server_port}" if (allow_lan and lan_ip) else None,
+                    "requires_key": not is_local_client,
                     "key_file": str(KEY),
                     "runners": list(runners.VALID_RUNNER_INPUTS),
                 },
@@ -627,6 +721,8 @@ class Handler(BaseHTTPRequestHandler):
             cookie_role = s.tokens.get(cookie_tok, (None, 0))[0] if cookie_tok else None
 
             if path == "/api/ui-session" and method == "POST":
+                if not is_local_client:
+                    raise Problem(403, "局域网访问请输入本机 API 密钥解锁。")
                 if self.headers.get("Origin") != "http://" + host or self.headers.get("Sec-Fetch-Site") != "same-origin":
                     raise Problem(403, "仅允许本机推理台页面同源建立会话。")
                 token = secrets.token_urlsafe(32)
@@ -634,6 +730,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"session": token}, extra_headers=self._ui_cookie_header(token))
 
             if path == "/ui/open" and method == "POST":
+                if not is_local_client:
+                    raise Problem(403, "仅允许本机请求打开桌面浏览器。")
                 if self.headers.get("Origin") != "http://" + host or self.headers.get("Sec-Fetch-Site") != "same-origin":
                     raise Problem(403, "请从本机面板点击解锁。")
                 if now < s.next_open:
@@ -641,7 +739,7 @@ class Handler(BaseHTTPRequestHandler):
                 s.next_open = now + 10
                 ticket = secrets.token_urlsafe(32)
                 s.tokens[ticket] = ("ticket", now + 60)
-                if not open_desktop(f"http://{host}/#" + ticket):
+                if not open_desktop(f"http://{loopback_host}/#" + ticket):
                     s.tokens.pop(ticket, None)
                     raise Problem(503, "系统浏览器未打开，请双击项目内的打开推理台.command。")
                 return self.send(200, {"opened": True})
@@ -880,7 +978,7 @@ class Handler(BaseHTTPRequestHandler):
                 session.close()
             return self.send(200, {"ok": True, "pushed_notebooks": pushed_nbs, "drive_sync": dict(drive_mgr.last_sync)})
 
-        studio_api = {"base_url": f"http://{host}", "token": s.key}
+        studio_api = {"base_url": f"http://{loopback_host}", "token": s.key}
         if path == "/api/pi/status" and method == "GET":
             return self.send(200, pi.status())
         if path == "/api/pi/activity" and method == "GET":
@@ -1790,12 +1888,15 @@ def main():
     os.umask(0o077)
     configure_logging()
     parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default=os.environ.get("COLAB_STUDIO_HOST") or "0.0.0.0")
     parser.add_argument("--port", type=int, default=8870)
     parser.add_argument("--generate-key", action="store_true")
     args = parser.parse_args()
     if args.generate_key:
         print(secrets.token_urlsafe(32))
         return
+
+    bind_host = str(args.host or "0.0.0.0").strip() or "0.0.0.0"
 
     DATA.mkdir(parents=True, exist_ok=True)
     lock = (DATA / "service.lock").open("a")
@@ -1808,12 +1909,14 @@ def main():
         parser.error("本机密钥格式无效")
 
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        server = ThreadingHTTPServer((bind_host, args.port), Handler)
     except OSError as e:
         if e.errno != errno.EADDRINUSE:
             raise
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = ThreadingHTTPServer((bind_host, 0), Handler)
 
+    server.bind_host = bind_host
+    server.lan_ip = _detect_lan_ip() if bind_host not in ("127.0.0.1", "::1", "localhost") else None
     server.key = key
     server.login = Login()
     server.pi_agent_dir = DATA / "pi-agent"

@@ -322,6 +322,11 @@
       "先连接 Google 账号，自动同步设置与 Notebooks",
     ],
     "unlock.needed": ["Unlock Required", "需要解锁"],
+    "unlock.keyPlaceholder": [
+      "Paste Studio API key (.local-inference-key)",
+      "粘贴本机 API 密钥（位于 .local-inference-key）",
+    ],
+    "btn.unlock": ["Unlock", "解锁"],
     "btn.retryUnlock": ["Retry Unlock", "重试解锁"],
     "btn.openBrowser": ["Open in Browser", "浏览器打开"],
     "unlock.importKey": ["Import Key File", "导入密钥文件"],
@@ -1376,6 +1381,7 @@
     const NET_POLL_INTERVAL_MS = 60000;
     let jobPollTimer = null;
     let healthKeyFile = "../.local-inference-key";
+    let healthRequiresKey = false;
     let runtimeState = null;
     let accountInfo = null;
     let accountUsageAt = 0;
@@ -7698,19 +7704,38 @@
       setSettingsOpen($("settings-panel").hidden);
     });
 
+    async function unlockWithPrimaryKey(rawKey) {
+      const primary = String(rawKey || "").trim();
+      if (!primary) {
+        throw new Error(L("Please paste the API key first", "请先粘贴访问密钥"));
+      }
+      const { ticket } = await api("browser-ticket", "POST", undefined, primary);
+      const claimed = await api("browser-claim", "POST", undefined, ticket);
+      token = claimed.session;
+      sessionStorage.setItem("panelSession", token);
+      notice(L("Unlocked", "已解锁"));
+      await unlock();
+    }
+
+    if ($("key-form")) {
+      $("key-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await unlockWithPrimaryKey($("key-input")?.value || "");
+          if ($("key-input")) $("key-input").value = "";
+        } catch (err) {
+          notice(formatError(err), true);
+        }
+      });
+    }
+
     $("keyfile").addEventListener("change", async (e) => {
       try {
         const file = e.target.files[0];
         if (!file || file.size > 256) {
           throw new Error(L("Invalid key file", "无效的密钥文件"));
         }
-        const primary = (await file.text()).trim();
-        const { ticket } = await api("browser-ticket", "POST", undefined, primary);
-        const claimed = await api("browser-claim", "POST", undefined, ticket);
-        token = claimed.session;
-        sessionStorage.setItem("panelSession", token);
-        notice(L("Unlocked", "已解锁"));
-        await unlock();
+        await unlockWithPrimaryKey(await file.text());
       } catch (err) {
         notice(formatError(err), true);
       } finally {
@@ -9441,6 +9466,11 @@
         $("build").textContent = health.build || "";
         $("key-path").textContent = health.key_file || "";
         if (health.key_file) healthKeyFile = health.key_file;
+        healthRequiresKey = Boolean(health.requires_key);
+        if (healthRequiresKey) {
+          if ($("desktop")) $("desktop").hidden = true;
+          if ($("retry-unlock")) $("retry-unlock").hidden = true;
+        }
       } catch (err) {
         notice(L(`Failed to reach local server: ${formatError(err)}`, `读取服务状态失败：${formatError(err)}`), true);
       }
@@ -9457,6 +9487,16 @@
           return;
         }
       } else if (!token) {
+        if (healthRequiresKey) {
+          setLockedState(
+            L(
+              "LAN access requires the Studio API key to unlock",
+              "局域网访问请粘贴本机 API 密钥解锁（位于 .local-inference-key）"
+            )
+          );
+          scheduleBgPoll();
+          return;
+        }
         try {
           await tryAutoUiSession();
         } catch (err) {

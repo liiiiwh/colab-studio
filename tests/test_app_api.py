@@ -1817,6 +1817,97 @@ class AppHttpIntegrationTests(unittest.TestCase):
             with self.server.jobs.changed:
                 self.server.jobs.warm_runtimes.pop("gpu-a100-ws", None)
 
+    def test_lan_bind_allows_private_lan_hosts_with_key_auth_and_blocks_auto_unlock_and_dns_rebinding(self):
+        port = self.server.server_port
+        lan_host = f"192.168.1.25:{port}"
+        ts_host = f"100.88.1.2:{port}"
+        mdns_host = f"macbook-pro.local:{port}"
+
+        # 1) When bound to 127.0.0.1 (default in unit harness), LAN Host is rejected with 400
+        st_closed, _, _ = self._req("/health", headers={"Host": lan_host})
+        self.assertEqual(st_closed, 400)
+
+        # 2) Enable 0.0.0.0 bind_host on the server
+        orig_bind = getattr(self.server, "bind_host", None)
+        orig_lan_ip = getattr(self.server, "lan_ip", None)
+        self.server.bind_host = "0.0.0.0"
+        self.server.lan_ip = "192.168.1.25"
+        try:
+            # Private RFC1918, Tailscale CGNAT, and .local mDNS hosts succeed on /health and require key auth
+            for ok_host in (lan_host, ts_host, mdns_host):
+                st, _, raw = self._req("/health", headers={"Host": ok_host})
+                self.assertEqual(st, 200, f"Expected 200 for LAN Host {ok_host}")
+                data = json.loads(raw)
+                self.assertTrue(data["requires_key"], f"LAN Host {ok_host} must require key unlock")
+                self.assertEqual(data["bind_host"], "0.0.0.0")
+                self.assertEqual(data["lan_address"], f"http://192.168.1.25:{port}")
+
+            # Loopback 127.0.0.1 still reports requires_key=False
+            st_lo, _, raw_lo = self._req("/health")
+            self.assertEqual(st_lo, 200)
+            self.assertFalse(json.loads(raw_lo)["requires_key"])
+
+            # Page "/" on LAN Host includes ws://<lan_host> in CSP connect-src
+            st_idx, hdr_idx, _ = self._req("/", headers={"Host": lan_host})
+            self.assertEqual(st_idx, 200)
+            self.assertIn(f"ws://{lan_host}", hdr_idx.get("Content-Security-Policy", ""))
+
+            # DNS rebinding / public hosts / wrong ports / localhost on non-sandbox MUST still be rejected with 400
+            for bad_host in (f"evil.example.com:{port}", f"8.8.8.8:{port}", "192.168.1.25:9999", f"localhost:{port}"):
+                st_bad, _, _ = self._req("/health", headers={"Host": bad_host})
+                self.assertEqual(st_bad, 400, f"Bad Host {bad_host} must be rejected")
+
+            # Auto-unlock (/api/ui-session) and desktop opener (/ui/open) MUST be rejected with 403 on LAN Host
+            st_ui, _, _ = self._req(
+                "/api/ui-session",
+                method="POST",
+                headers={"Host": lan_host, "Origin": f"http://{lan_host}", "Sec-Fetch-Site": "same-origin"},
+            )
+            self.assertEqual(st_ui, 403)
+            st_open, _, _ = self._req(
+                "/ui/open",
+                method="POST",
+                headers={"Host": lan_host, "Origin": f"http://{lan_host}", "Sec-Fetch-Site": "same-origin"},
+            )
+            self.assertEqual(st_open, 403)
+
+            # Key-based unlock (/api/browser-ticket -> /api/browser-claim) succeeds on LAN Host and issues session cookie
+            st_tk, _, raw_tk = self._req(
+                "/api/browser-ticket",
+                method="POST",
+                headers={
+                    "Host": lan_host,
+                    "Origin": f"http://{lan_host}",
+                    "Authorization": f"Bearer {self.server.key}",
+                },
+            )
+            self.assertEqual(st_tk, 200)
+            tk_data = json.loads(raw_tk)
+            st_cl, cl_hdrs, raw_cl = self._req(
+                "/api/browser-claim",
+                method="POST",
+                headers={
+                    "Host": lan_host,
+                    "Origin": f"http://{lan_host}",
+                    "Authorization": f"Bearer {tk_data['ticket']}",
+                },
+            )
+            self.assertEqual(st_cl, 200)
+            cl_data = json.loads(raw_cl)
+            self.assertTrue(cl_data.get("session"))
+            self.assertIn("panel_session=", cl_hdrs.get("Set-Cookie", ""))
+
+            # Authenticated LAN session accesses /api/runtime and receives LAN studio_origin
+            st_rt, _, raw_rt = self._req(
+                "/api/runtime",
+                headers={"Host": lan_host, "Authorization": f"Bearer {cl_data['session']}"},
+            )
+            self.assertEqual(st_rt, 200)
+            self.assertEqual(json.loads(raw_rt)["studio_origin"], f"http://{lan_host}")
+        finally:
+            self.server.bind_host = orig_bind
+            self.server.lan_ip = orig_lan_ip
+
 
 if __name__ == "__main__":
     unittest.main()

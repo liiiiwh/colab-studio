@@ -20,8 +20,16 @@
       var deliveredToken = 0;
       var currentToken = 0;
 
-      function isLoopbackOrigin(origin) {
-        return typeof origin === "string" && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+      var studioHostname = "";
+      try { studioHostname = String(location.hostname || "").toLowerCase(); } catch (e) {}
+
+      function isTrustedStudioOrigin(origin) {
+        if (typeof origin !== "string" || !origin) return false;
+        if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) return true;
+        try {
+          if (location.origin && origin === location.origin) return true;
+        } catch (e) {}
+        return false;
       }
 
       function normalizePayload(rawPayload) {
@@ -59,6 +67,8 @@
           "  var pendingApi = {};",
           "  var pendingStreams = {};",
           "  var activeSockets = {};",
+          "  var studioHostname = " + JSON.stringify(studioHostname) + ";",
+          "  function isAllowedApiHost(h){ var low = String(h || '').toLowerCase(); return low === '127.0.0.1' || low === 'localhost' || (Boolean(studioHostname) && low === studioHostname); }",
           "  function toBase64(buf){",
           "    var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);",
           "    var chunk = 8192, bin = '';",
@@ -218,7 +228,7 @@
           "      if (/^https?:\\/\\//i.test(rawUrl)) {",
           "        try {",
           "          var parsed = new URL(rawUrl);",
-          "          if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') return null;",
+          "          if (!isAllowedApiHost(parsed.hostname)) return null;",
           "          pathOnly = parsed.pathname;",
           "          queryPart = parsed.search || '';",
           "        } catch (e) { return null; }",
@@ -311,7 +321,7 @@
           "      if (/^wss?:\\/\\//i.test(s) || /^https?:\\/\\//i.test(s)) {",
           "        try {",
           "          var p = new URL(s);",
-          "          if (p.hostname !== '127.0.0.1' && p.hostname !== 'localhost') return null;",
+          "          if (!isAllowedApiHost(p.hostname)) return null;",
           "          pathOnly = p.pathname;",
           "          queryPart = p.search || '';",
           "        } catch (e) { return null; }",
@@ -681,7 +691,7 @@
           return;
         }
         if (!hostWin || ev.source !== hostWin) return;
-        if (ev.origin && ev.origin !== "null" && !isLoopbackOrigin(ev.origin)) return;
+        if (ev.origin && ev.origin !== "null" && !isTrustedStudioOrigin(ev.origin)) return;
         if (msg.frameId && frameId && msg.frameId !== frameId) return;
         if (msg.type === "colab-preview:render") {
           currentToken += 1;
