@@ -7116,6 +7116,24 @@ test("Slice 57: LAN browser requires API key unlock via #key-form, skips auto-un
   h.app.destroy();
 });
 
+test("Slice 58: preview-sandbox trusts private LAN host origins even inside opaque sandbox='allow-scripts' iframe", async () => {
+  const sandboxHtml = fs.readFileSync(path.join(ROOT, "web", "preview-sandbox.html"), "utf8");
+  const m = sandboxHtml.match(/function isPrivateLanHostname[\s\S]*?function isTrustedStudioOrigin[\s\S]*?\n      \}/);
+  assert.ok(m, "expected isTrustedStudioOrigin helper in preview-sandbox.html");
+  const checker = new Function(
+    "location",
+    `${m[0]}\nreturn { isTrustedStudioOrigin };`
+  )({ origin: "null", hostname: "" });
+  assert.equal(checker.isTrustedStudioOrigin("http://127.0.0.1:8870"), true);
+  assert.equal(checker.isTrustedStudioOrigin("http://172.20.10.3:8870"), true);
+  assert.equal(checker.isTrustedStudioOrigin("http://192.168.3.120:8870"), true);
+  assert.equal(checker.isTrustedStudioOrigin("http://10.0.0.5:8870"), true);
+  assert.equal(checker.isTrustedStudioOrigin("http://100.88.1.2:8870"), true);
+  assert.equal(checker.isTrustedStudioOrigin("https://macbook.local:8870"), true);
+  assert.equal(checker.isTrustedStudioOrigin("https://evil.example.com"), false);
+  assert.equal(checker.isTrustedStudioOrigin("http://8.8.8.8:8870"), false);
+});
+
 
 
 

@@ -5531,7 +5531,7 @@
         iframe.src = `${crossBase}/preview-sandbox#${frameId}`;
       } else {
         iframe.setAttribute("sandbox", "allow-scripts");
-        iframe.setAttribute("allow", "fullscreen");
+        iframe.setAttribute("allow", "fullscreen *; autoplay *");
         iframe.src = `/preview-sandbox#${frameId}`;
       }
       if (iframe.style) iframe.style.height = `${defaultHeight}px`;

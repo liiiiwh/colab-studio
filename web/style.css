@@ -2038,15 +2038,21 @@ pre::-webkit-scrollbar-track {
   .pane-left {
     border-right: 0;
     border-bottom: 1px solid var(--border);
-    max-height: 320px;
+    max-height: 260px;
+  }
+
+  .pane-center {
+    max-height: none;
+    overflow: visible;
+    padding: 0.7rem;
+  }
+
+  .preview-frame {
+    min-height: 520px;
   }
 
   .settings-grid,
   .drawer-grid {
     grid-template-columns: 1fr;
-  }
-
-  .pane-center {
-    padding: 0.8rem;
   }
 }
