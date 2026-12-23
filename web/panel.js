@@ -598,7 +598,8 @@
     notebook,
     runPayload,
     origin = "http://127.0.0.1:8870",
-    keyFile = "../.local-inference-key"
+    keyFile = "../.local-inference-key",
+    authEnabled = true
   ) {
     if (!notebook || !notebook.id) {
       return { curl: "", python: "" };
@@ -615,39 +616,59 @@
     const safeShellKeyPath = keyPath.replace(/'/g, "'\\''");
     const safeShellJson = jsonPretty.replace(/'/g, "'\\''");
 
-    const curl = [
-      `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
-      `curl -sS -X POST '${fullUrl}' \\`,
-      `  -H "Authorization: Bearer \${KEY}" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      `  -d '${safeShellJson}'`,
-    ].join("\n");
+    const curl = authEnabled
+      ? [
+          `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
+          `curl -sS -X POST '${fullUrl}' \\`,
+          `  -H "Authorization: Bearer \${KEY}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '${safeShellJson}'`,
+        ].join("\n")
+      : [
+          `curl -sS -X POST '${fullUrl}' \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '${safeShellJson}'`,
+        ].join("\n");
 
     const openAiRelevant =
       notebook.kind === "inference" &&
       Boolean(notebook.model) &&
       (notebook.runner === "sglang" || notebook.runner === "transformers");
+    const openAiKeyArg = authEnabled ? "KEY" : '"local"';
     const openAiHint = openAiRelevant
       ? L(
-          `# OpenAI-compatible API: OpenAI(base_url="${baseOrigin}/v1", api_key=KEY) -> POST /v1/chat/completions\n`,
-          `# OpenAI 兼容接口: OpenAI(base_url="${baseOrigin}/v1", api_key=KEY) -> POST /v1/chat/completions\n`
+          `# OpenAI-compatible API: OpenAI(base_url="${baseOrigin}/v1", api_key=${openAiKeyArg}) -> POST /v1/chat/completions\n`,
+          `# OpenAI 兼容接口: OpenAI(base_url="${baseOrigin}/v1", api_key=${openAiKeyArg}) -> POST /v1/chat/completions\n`
         )
       : "";
     const safePyJson = jsonPretty.replace(/\\/g, "\\\\").replace(/'''/g, "\\'\\'\\'");
-    const python = [
-      "import json, pathlib, requests",
-      "",
-      `KEY = pathlib.Path(${JSON.stringify(keyPath)}).read_text().strip()`,
-      openAiHint + `payload = json.loads('''\n${safePyJson}\n''')`,
-      "resp = requests.post(",
-      `    ${JSON.stringify(fullUrl)},`,
-      '    headers={"Authorization": f"Bearer {KEY}"},',
-      "    json=payload,",
-      "    timeout=600,",
-      ")",
-      "resp.raise_for_status()",
-      "print(json.dumps(resp.json(), ensure_ascii=False, indent=2))",
-    ].join("\n");
+    const python = authEnabled
+      ? [
+          "import json, pathlib, requests",
+          "",
+          `KEY = pathlib.Path(${JSON.stringify(keyPath)}).read_text().strip()`,
+          openAiHint + `payload = json.loads('''\n${safePyJson}\n''')`,
+          "resp = requests.post(",
+          `    ${JSON.stringify(fullUrl)},`,
+          '    headers={"Authorization": f"Bearer {KEY}"},',
+          "    json=payload,",
+          "    timeout=600,",
+          ")",
+          "resp.raise_for_status()",
+          "print(json.dumps(resp.json(), ensure_ascii=False, indent=2))",
+        ].join("\n")
+      : [
+          "import json, requests",
+          "",
+          openAiHint + `payload = json.loads('''\n${safePyJson}\n''')`,
+          "resp = requests.post(",
+          `    ${JSON.stringify(fullUrl)},`,
+          "    json=payload,",
+          "    timeout=600,",
+          ")",
+          "resp.raise_for_status()",
+          "print(json.dumps(resp.json(), ensure_ascii=False, indent=2))",
+        ].join("\n");
 
     return { curl, python };
   }
@@ -656,7 +677,8 @@
     notebook,
     warmRuntime = null,
     origin = "http://127.0.0.1:8870",
-    keyFile = "../.local-inference-key"
+    keyFile = "../.local-inference-key",
+    authEnabled = true
   ) {
     if (!notebook || !notebook.id) {
       return { declaresService: false, isOpenAi: false, live: false };
@@ -687,27 +709,46 @@
     const serviceModel = String(warmRuntime?.service_model || notebook.model || "").trim();
     const servicePort = warmRuntime?.service_port ? Number(warmRuntime.service_port) : null;
     const directCurl = isOpenAi
-      ? [
-          `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
-          `curl -N -sS -X POST '${openaiBaseUrl}/chat/completions' \\`,
-          `  -H "Authorization: Bearer \${KEY}" \\`,
-          `  -H "Content-Type: application/json" \\`,
-          `  -d '${JSON.stringify(
-            {
-              model: serviceModel || "default",
-              messages: [{ role: "user", content: "Hello" }],
-              stream: true,
-            },
-            null,
-            2
-          ).replace(/'/g, "'\\''")}'`,
-        ].join("\n")
-      : [
-          `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
-          `# Append any HTTP route exposed by the VM service (GET/POST/PUT/PATCH/DELETE, SSE, multipart upload, binary):`,
-          `curl -sS '${serviceBaseUrl}/health' \\`,
-          `  -H "Authorization: Bearer \${KEY}"`,
-        ].join("\n");
+      ? authEnabled
+        ? [
+            `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
+            `curl -N -sS -X POST '${openaiBaseUrl}/chat/completions' \\`,
+            `  -H "Authorization: Bearer \${KEY}" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '${JSON.stringify(
+              {
+                model: serviceModel || "default",
+                messages: [{ role: "user", content: "Hello" }],
+                stream: true,
+              },
+              null,
+              2
+            ).replace(/'/g, "'\\''")}'`,
+          ].join("\n")
+        : [
+            `curl -N -sS -X POST '${openaiBaseUrl}/chat/completions' \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '${JSON.stringify(
+              {
+                model: serviceModel || "default",
+                messages: [{ role: "user", content: "Hello" }],
+                stream: true,
+              },
+              null,
+              2
+            ).replace(/'/g, "'\\''")}'`,
+          ].join("\n")
+      : authEnabled
+        ? [
+            `KEY="$(tr -d '\\n' < '${safeShellKeyPath}')"`,
+            `# Append any HTTP route exposed by the VM service (GET/POST/PUT/PATCH/DELETE, SSE, multipart upload, binary):`,
+            `curl -sS '${serviceBaseUrl}/health' \\`,
+            `  -H "Authorization: Bearer \${KEY}"`,
+          ].join("\n")
+        : [
+            `# Append any HTTP route exposed by the VM service (GET/POST/PUT/PATCH/DELETE, SSE, multipart upload, binary):`,
+            `curl -sS '${serviceBaseUrl}/health'`,
+          ].join("\n");
     return {
       declaresService,
       isOpenAi,
@@ -1382,6 +1423,7 @@
     let jobPollTimer = null;
     let healthKeyFile = "../.local-inference-key";
     let healthRequiresKey = false;
+    let healthAuthEnabled = true;
     let runtimeState = null;
     let accountInfo = null;
     let accountUsageAt = 0;
@@ -4519,7 +4561,13 @@
       }
 
       const matchedWarm = getWarmRuntimeForNotebook(runtimeState, activeNotebook);
-      const svcInfo = detectNotebookServiceInfo(activeNotebook, matchedWarm, location.origin, healthKeyFile);
+      const svcInfo = detectNotebookServiceInfo(
+        activeNotebook,
+        matchedWarm,
+        location.origin,
+        healthKeyFile,
+        healthAuthEnabled
+      );
       const customExample = activeNotebook.api_example;
       const customExampleText = customExample
         ? typeof customExample === "string"
@@ -4633,7 +4681,8 @@
         activeNotebook,
         samplePayload,
         location.origin,
-        healthKeyFile
+        healthKeyFile,
+        healthAuthEnabled
       );
       $("snippet-curl").textContent = curl;
       $("snippet-python").textContent = python;
@@ -9466,6 +9515,7 @@
         $("build").textContent = health.build || "";
         $("key-path").textContent = health.key_file || "";
         if (health.key_file) healthKeyFile = health.key_file;
+        healthAuthEnabled = health.auth_enabled !== false;
         healthRequiresKey = Boolean(health.requires_key);
         if (healthRequiresKey) {
           if ($("desktop")) $("desktop").hidden = true;

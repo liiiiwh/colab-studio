@@ -34,7 +34,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.30"
+VERSION = "0.1.31"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -678,6 +678,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem(403, "只接受同源请求。")
 
         is_local_client = (not is_lan_host_req) and _is_loopback_client(getattr(self, "client_address", None))
+        auth_enabled = bool(getattr(s, "auth_enabled", False))
 
         assets = {
             "/": ("index.html", "text/html"),
@@ -719,7 +720,8 @@ class Handler(BaseHTTPRequestHandler):
                     "address": f"http://{loopback_host}",
                     "bind_host": bind_host,
                     "lan_address": f"http://{lan_ip}:{s.server_port}" if (allow_lan and lan_ip) else None,
-                    "requires_key": not is_local_client,
+                    "auth_enabled": auth_enabled,
+                    "requires_key": bool(auth_enabled and not is_local_client),
                     "key_file": str(KEY),
                     "runners": list(runners.VALID_RUNNER_INPUTS),
                 },
@@ -737,10 +739,10 @@ class Handler(BaseHTTPRequestHandler):
             cookie_role = s.tokens.get(cookie_tok, (None, 0))[0] if cookie_tok else None
 
             if path == "/api/ui-session" and method == "POST":
-                if not is_local_client:
+                if auth_enabled and not is_local_client:
                     raise Problem(403, "局域网访问请输入本机 API 密钥解锁。")
                 if self.headers.get("Origin") != "http://" + host or self.headers.get("Sec-Fetch-Site") != "same-origin":
-                    raise Problem(403, "仅允许本机推理台页面同源建立会话。")
+                    raise Problem(403, "仅允许同源推理台页面建立会话。")
                 token = secrets.token_urlsafe(32)
                 s.tokens[token] = ("ui", now + 8 * 3600)
                 return self.send(200, {"session": token}, extra_headers=self._ui_cookie_header(token))
@@ -774,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
         # Safe GET artifact & ipynb downloads allow HttpOnly SameSite=Strict session cookie in addition to Bearer.
         art_match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})/artifacts/([^/]+)", path)
         if art_match and method == "GET":
-            if not (primary or role == "ui" or cookie_role == "ui"):
+            if auth_enabled and not (primary or role == "ui" or cookie_role == "ui"):
                 raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
             art_path, mime = s.jobs.artifact_path(art_match.group(1), art_match.group(2))
             return self.send_file(art_path, mime)
@@ -793,7 +795,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     fwd_pairs.append((qk, qv))
             query_key_ok = bool(q_api_key) and hmac.compare_digest(q_api_key.encode(), s.key.encode())
-            if not (primary or role == "ui" or cookie_role == "ui" or query_key_ok):
+            if auth_enabled and not (primary or role == "ui" or cookie_role == "ui" or query_key_ok):
                 raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
             nb_id = svc_ws_match.group(1)
             self._notebooks().get(nb_id)
@@ -814,7 +816,7 @@ class Handler(BaseHTTPRequestHandler):
 
         ipynb_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})/export\.ipynb", path)
         if ipynb_match and method == "GET":
-            if not (primary or role == "ui" or cookie_role == "ui"):
+            if auth_enabled and not (primary or role == "ui" or cookie_role == "ui"):
                 raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
             nb = self._notebooks().get(ipynb_match.group(1))
             raw_ipynb = json.dumps(
@@ -831,7 +833,7 @@ class Handler(BaseHTTPRequestHandler):
 
         task_export_match = re.fullmatch(r"/api/notebooks/([a-z0-9][a-z0-9_-]{0,63})/export\.json", path)
         if task_export_match and method == "GET":
-            if not (primary or role == "ui" or cookie_role == "ui"):
+            if auth_enabled and not (primary or role == "ui" or cookie_role == "ui"):
                 raise Problem(401, "请先解锁推理台或提供本机 API 密钥。")
             nb = self._notebooks().get(task_export_match.group(1))
             bundle = notebooks.export_task_bundle(nb, app_version=VERSION)
@@ -845,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
                 extra_headers=[("Content-Disposition", disp)],
             )
 
-        if not primary and role != "ui":
+        if auth_enabled and not primary and role != "ui":
             raise Problem(401, "请解锁推理台或提供有效的本机 API 密钥（Authorization: Bearer <key>）。")
 
         backend = self._backend()
@@ -1906,6 +1908,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default=os.environ.get("COLAB_STUDIO_HOST") or "0.0.0.0")
     parser.add_argument("--port", type=int, default=8870)
+    parser.add_argument(
+        "--require-key",
+        action="store_true",
+        default=os.environ.get("COLAB_STUDIO_REQUIRE_KEY", "").strip().lower() in ("1", "true", "yes"),
+        help="Require API key authentication for API calls and non-loopback UI access (off by default)",
+    )
     parser.add_argument("--generate-key", action="store_true")
     args = parser.parse_args()
     if args.generate_key:
@@ -1933,6 +1941,7 @@ def main():
 
     server.bind_host = bind_host
     server.lan_ip = _detect_lan_ip() if bind_host not in ("127.0.0.1", "::1", "localhost") else None
+    server.auth_enabled = bool(args.require_key)
     server.key = key
     server.login = Login()
     server.pi_agent_dir = DATA / "pi-agent"

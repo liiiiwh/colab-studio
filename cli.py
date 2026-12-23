@@ -188,7 +188,7 @@ class ServiceController:
                 return
             self.sleep_fn(0.1)
 
-    def _build_plist(self, port: int, host: str | None = None) -> dict:
+    def _build_plist(self, port: int, host: str | None = None, require_key: bool = False) -> dict:
         # Intentionally do NOT freeze transient shell HTTP_PROXY/HTTPS_PROXY/ALL_PROXY vars
         # into the LaunchAgent plist: follow the host Mac's live network (TUN mode, macOS
         # System Proxy via SystemConfiguration, or direct) dynamically without stale ports.
@@ -200,9 +200,12 @@ class ServiceController:
         local_key = os.environ.get("LOCAL_INFERENCE_KEY", "").strip()
         if local_key:
             env["LOCAL_INFERENCE_KEY"] = local_key
+        prog_args = [self.python_bin, str(self.root / "app.py"), "--host", bind_host, "--port", str(port)]
+        if require_key:
+            prog_args.append("--require-key")
         return {
             "Label": self.label,
-            "ProgramArguments": [self.python_bin, str(self.root / "app.py"), "--host", bind_host, "--port", str(port)],
+            "ProgramArguments": prog_args,
             "WorkingDirectory": str(self.root),
             "EnvironmentVariables": env,
             "ProcessType": "Interactive",
@@ -231,6 +234,7 @@ class ServiceController:
         open_browser: bool = True,
         port: int | None = None,
         host: str | None = None,
+        require_key: bool = False,
         force: bool = False,
     ) -> dict:
         target_port = port if port is not None else _default_port()
@@ -247,6 +251,8 @@ class ServiceController:
                     needs_reload = True
                 elif host is not None and health.get("bind_host") and health.get("bind_host") != target_host:
                     needs_reload = True
+                elif bool(health.get("auth_enabled", False)) != bool(require_key):
+                    needs_reload = True
             if health and needs_reload:
                 busy, detail = self._busy_job_summary(url)
                 if busy and not force:
@@ -260,7 +266,9 @@ class ServiceController:
                 reused = True
             else:
                 self._bootout_and_wait(max_steps=50)
-                self.plist_file.write_bytes(plistlib.dumps(self._build_plist(target_port, host=target_host)))
+                self.plist_file.write_bytes(
+                    plistlib.dumps(self._build_plist(target_port, host=target_host, require_key=require_key))
+                )
                 self.run_cmd(["launchctl", "bootstrap", self.domain, str(self.plist_file)], check=True)
                 for _ in range(450):
                     url, health = self.endpoint()
@@ -321,10 +329,11 @@ class ServiceController:
         open_browser: bool = False,
         port: int | None = None,
         host: str | None = None,
+        require_key: bool = False,
         force: bool = False,
     ) -> dict:
         self.stop(force=force)
-        return self.start(open_browser=open_browser, port=port, host=host, force=force)
+        return self.start(open_browser=open_browser, port=port, host=host, require_key=require_key, force=force)
 
     def status(self) -> dict:
         url, health = self.endpoint()
@@ -337,6 +346,7 @@ class ServiceController:
             "url": url if running else None,
             "lan_url": (health or {}).get("lan_address") if running else None,
             "bind_host": (health or {}).get("bind_host") if running else None,
+            "auth_enabled": bool((health or {}).get("auth_enabled", False)) if running else False,
             "key_file": (health or {}).get("key_file") or str(self.key),
             "version": (health or {}).get("version") or self.version,
             "build": (health or {}).get("build") if running else self.build,
@@ -409,7 +419,8 @@ def _format_status(st: dict) -> str:
         f"  URL:     {st['url']}",
     ]
     if st.get("lan_url"):
-        lines.append(f"  LAN:     {st['lan_url']} (unlock key: {st.get('key_file') or ''})")
+        lan_suffix = f" (unlock key: {st.get('key_file') or ''})" if st.get("auth_enabled") else ""
+        lines.append(f"  LAN:     {st['lan_url']}{lan_suffix}")
     lines.extend(
         [
             f"  Version: {st['version']} ({st['build']})",
@@ -434,6 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--no-open", "--serve-only", dest="no_open", action="store_true", help="Start in background without opening a browser tab")
     p_start.add_argument("--host", default=None, help="Bind address (default: 0.0.0.0; use 127.0.0.1 for loopback-only)")
     p_start.add_argument("--port", type=int, default=None, help="Local port (default: 8870)")
+    p_start.add_argument("--require-key", dest="require_key", action="store_true", help="Enable API key authentication (off by default)")
     p_start.add_argument("--force", action="store_true", help="Reload even if jobs are active")
 
     p_stop = sub.add_parser("stop", help="Stop the background Colab Studio service")
@@ -443,6 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_restart.add_argument("--open", action="store_true", help="Open the Web UI after restarting")
     p_restart.add_argument("--host", default=None, help="Bind address (default: 0.0.0.0; use 127.0.0.1 for loopback-only)")
     p_restart.add_argument("--port", type=int, default=None, help="Local port (default: 8870)")
+    p_restart.add_argument("--require-key", dest="require_key", action="store_true", help="Enable API key authentication (off by default)")
     p_restart.add_argument("--force", action="store_true", help="Restart even if jobs are active")
 
     p_status = sub.add_parser("status", help="Show service status, URL, jobs, and active GPUs")
@@ -474,7 +487,13 @@ def main(argv: list[str] | None = None, controller: ServiceController | None = N
 
     try:
         if args.command == "start":
-            res = ctrl.start(open_browser=not args.no_open, port=args.port, host=args.host, force=args.force)
+            res = ctrl.start(
+                open_browser=not args.no_open,
+                port=args.port,
+                host=args.host,
+                require_key=args.require_key,
+                force=args.force,
+            )
             verb = "already running" if res["reused"] else "started"
             pid_part = f" (PID {res['pid']})" if res.get("pid") else ""
             print(f"Colab Studio {verb}{pid_part}")
@@ -493,7 +512,13 @@ def main(argv: list[str] | None = None, controller: ServiceController | None = N
             return 0
 
         if args.command == "restart":
-            res = ctrl.restart(open_browser=args.open, port=args.port, host=args.host, force=args.force)
+            res = ctrl.restart(
+                open_browser=args.open,
+                port=args.port,
+                host=args.host,
+                require_key=args.require_key,
+                force=args.force,
+            )
             pid_part = f" (PID {res['pid']})" if res.get("pid") else ""
             print(f"Colab Studio restarted{pid_part}")
             print(f"  URL:  {res['url']}")

@@ -1755,8 +1755,10 @@ class AppHttpIntegrationTests(unittest.TestCase):
             return _FakeWsBridge(on_text, on_bytes, on_close)
 
         self.fake_executor.open_ws_service = fake_open_ws
+        orig_auth = getattr(self.server, "auth_enabled", False)
         try:
-            # 1) Unauthenticated WS upgrade must be rejected with 401
+            # 1) When auth_enabled=True, unauthenticated WS upgrade must be rejected with 401
+            self.server.auth_enabled = True
             ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
             with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as s_unauth:
                 req = (
@@ -1813,6 +1815,7 @@ class AppHttpIntegrationTests(unittest.TestCase):
             self.assertTrue(closed_evt.wait(3.0))
             self.assertEqual(seen_from_client, [("text", "hello-ws"), ("bin", pcm)])
         finally:
+            self.server.auth_enabled = orig_auth
             delattr(self.fake_executor, "open_ws_service")
             with self.server.jobs.changed:
                 self.server.jobs.warm_runtimes.pop("gpu-a100-ws", None)
@@ -1827,25 +1830,35 @@ class AppHttpIntegrationTests(unittest.TestCase):
         st_closed, _, _ = self._req("/health", headers={"Host": lan_host})
         self.assertEqual(st_closed, 400)
 
-        # 2) Enable 0.0.0.0 bind_host on the server
+        # 2) Enable 0.0.0.0 bind_host on the server (default auth_enabled=False: no key required on LAN!)
         orig_bind = getattr(self.server, "bind_host", None)
         orig_lan_ip = getattr(self.server, "lan_ip", None)
+        orig_auth = getattr(self.server, "auth_enabled", False)
         self.server.bind_host = "0.0.0.0"
         self.server.lan_ip = "192.168.1.25"
+        self.server.auth_enabled = False
         try:
-            # Private RFC1918, Tailscale CGNAT, and .local mDNS hosts succeed on /health and require key auth
+            # Default no-key mode: private RFC1918, Tailscale CGNAT, and .local mDNS hosts succeed without key!
             for ok_host in (lan_host, ts_host, mdns_host):
                 st, _, raw = self._req("/health", headers={"Host": ok_host})
                 self.assertEqual(st, 200, f"Expected 200 for LAN Host {ok_host}")
                 data = json.loads(raw)
-                self.assertTrue(data["requires_key"], f"LAN Host {ok_host} must require key unlock")
+                self.assertFalse(data["auth_enabled"])
+                self.assertFalse(data["requires_key"])
                 self.assertEqual(data["bind_host"], "0.0.0.0")
                 self.assertEqual(data["lan_address"], f"http://192.168.1.25:{port}")
 
-            # Loopback 127.0.0.1 still reports requires_key=False
-            st_lo, _, raw_lo = self._req("/health")
-            self.assertEqual(st_lo, 200)
-            self.assertFalse(json.loads(raw_lo)["requires_key"])
+            # Default no-key mode: LAN /api/ui-session auto-unlocks and LAN /api/runtime works with zero auth header!
+            st_ui_open, _, raw_ui_open = self._req(
+                "/api/ui-session",
+                method="POST",
+                headers={"Host": lan_host, "Origin": f"http://{lan_host}", "Sec-Fetch-Site": "same-origin"},
+            )
+            self.assertEqual(st_ui_open, 200)
+            self.assertTrue(json.loads(raw_ui_open).get("session"))
+            st_rt_nokey, _, raw_rt_nokey = self._req("/api/runtime", headers={"Host": lan_host})
+            self.assertEqual(st_rt_nokey, 200)
+            self.assertEqual(json.loads(raw_rt_nokey)["studio_origin"], f"http://{lan_host}")
 
             # Page "/" on LAN Host includes ws://<lan_host> in CSP connect-src
             st_idx, hdr_idx, _ = self._req("/", headers={"Host": lan_host})
@@ -1857,13 +1870,7 @@ class AppHttpIntegrationTests(unittest.TestCase):
                 st_bad, _, _ = self._req("/health", headers={"Host": bad_host})
                 self.assertEqual(st_bad, 400, f"Bad Host {bad_host} must be rejected")
 
-            # Auto-unlock (/api/ui-session) and desktop opener (/ui/open) MUST be rejected with 403 on LAN Host
-            st_ui, _, _ = self._req(
-                "/api/ui-session",
-                method="POST",
-                headers={"Host": lan_host, "Origin": f"http://{lan_host}", "Sec-Fetch-Site": "same-origin"},
-            )
-            self.assertEqual(st_ui, 403)
+            # Desktop opener (/ui/open) stays loopback-only even when auth_enabled=False
             st_open, _, _ = self._req(
                 "/ui/open",
                 method="POST",
@@ -1871,7 +1878,24 @@ class AppHttpIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(st_open, 403)
 
-            # Key-based unlock (/api/browser-ticket -> /api/browser-claim) succeeds on LAN Host and issues session cookie
+            # 3) Opt-in --require-key mode (auth_enabled=True): enforces key auth on LAN & API
+            self.server.auth_enabled = True
+            st_h2, _, raw_h2 = self._req("/health", headers={"Host": lan_host})
+            self.assertEqual(st_h2, 200)
+            self.assertTrue(json.loads(raw_h2)["auth_enabled"])
+            self.assertTrue(json.loads(raw_h2)["requires_key"])
+
+            st_ui_block, _, _ = self._req(
+                "/api/ui-session",
+                method="POST",
+                headers={"Host": lan_host, "Origin": f"http://{lan_host}", "Sec-Fetch-Site": "same-origin"},
+            )
+            self.assertEqual(st_ui_block, 403)
+
+            st_rt_401, _, _ = self._req("/api/runtime", headers={"Host": lan_host})
+            self.assertEqual(st_rt_401, 401)
+
+            # Key-based unlock (/api/browser-ticket -> /api/browser-claim) succeeds when auth_enabled=True
             st_tk, _, raw_tk = self._req(
                 "/api/browser-ticket",
                 method="POST",
@@ -1897,7 +1921,6 @@ class AppHttpIntegrationTests(unittest.TestCase):
             self.assertTrue(cl_data.get("session"))
             self.assertIn("panel_session=", cl_hdrs.get("Set-Cookie", ""))
 
-            # Authenticated LAN session accesses /api/runtime and receives LAN studio_origin
             st_rt, _, raw_rt = self._req(
                 "/api/runtime",
                 headers={"Host": lan_host, "Authorization": f"Bearer {cl_data['session']}"},
@@ -1907,6 +1930,7 @@ class AppHttpIntegrationTests(unittest.TestCase):
         finally:
             self.server.bind_host = orig_bind
             self.server.lan_ip = orig_lan_ip
+            self.server.auth_enabled = orig_auth
 
 
 if __name__ == "__main__":
