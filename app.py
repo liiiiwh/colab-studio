@@ -34,7 +34,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.29"
+VERSION = "0.1.30"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -176,7 +176,23 @@ def _is_loopback_client(client_address) -> bool:
 
 
 def _detect_lan_ip() -> str | None:
-    """Return the host's primary non-loopback IPv4 LAN address without sending any packets."""
+    """Return the host's primary physical LAN IPv4 address (prefers en0/en1 on macOS so TUN/VPN won't shadow LAN)."""
+    for iface in ("en0", "en1", "en2"):
+        try:
+            proc = subprocess.run(
+                ["/usr/sbin/ipconfig", "getifaddr", iface],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            cand = (proc.stdout or "").strip()
+            if cand:
+                parsed = ipaddress.ip_address(cand)
+                if isinstance(parsed, ipaddress.IPv4Address) and not parsed.is_loopback and not parsed.is_link_local:
+                    return cand
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect(("8.8.8.8", 80))
