@@ -1848,14 +1848,21 @@ class AppHttpIntegrationTests(unittest.TestCase):
                 self.assertEqual(data["bind_host"], "0.0.0.0")
                 self.assertEqual(data["lan_address"], f"http://192.168.1.25:{port}")
 
-            # Default no-key mode: LAN /api/ui-session auto-unlocks and LAN /api/runtime works with zero auth header!
+            # Default no-key mode: LAN /api/ui-session auto-unlocks even WITHOUT Sec-Fetch-Site (plain HTTP mobile/Safari!)
             st_ui_open, _, raw_ui_open = self._req(
                 "/api/ui-session",
                 method="POST",
-                headers={"Host": lan_host, "Origin": f"http://{lan_host}", "Sec-Fetch-Site": "same-origin"},
+                headers={"Host": lan_host, "Origin": f"http://{lan_host}"},
             )
             self.assertEqual(st_ui_open, 200)
             self.assertTrue(json.loads(raw_ui_open).get("session"))
+            # Cross-site Sec-Fetch-Site on LAN MUST still be rejected with 403
+            st_ui_xsite, _, _ = self._req(
+                "/api/ui-session",
+                method="POST",
+                headers={"Host": lan_host, "Origin": f"http://{lan_host}", "Sec-Fetch-Site": "cross-site"},
+            )
+            self.assertEqual(st_ui_xsite, 403)
             st_rt_nokey, _, raw_rt_nokey = self._req("/api/runtime", headers={"Host": lan_host})
             self.assertEqual(st_rt_nokey, 200)
             self.assertEqual(json.loads(raw_rt_nokey)["studio_origin"], f"http://{lan_host}")

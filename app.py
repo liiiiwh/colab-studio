@@ -34,7 +34,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.31"
+VERSION = "0.1.32"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -741,7 +741,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/ui-session" and method == "POST":
                 if auth_enabled and not is_local_client:
                     raise Problem(403, "局域网访问请输入本机 API 密钥解锁。")
-                if self.headers.get("Origin") != "http://" + host or self.headers.get("Sec-Fetch-Site") != "same-origin":
+                origin_ok = self.headers.get("Origin") == "http://" + host
+                sfs = self.headers.get("Sec-Fetch-Site")
+                # Browsers omit Sec-Fetch-Site on non-HTTPS LAN origins per W3C Fetch Metadata spec,
+                # while still sending exact same-origin Origin on POST requests.
+                sfs_ok = (sfs == "same-origin") or (is_lan_host_req and sfs is None)
+                if not origin_ok or not sfs_ok:
                     raise Problem(403, "仅允许同源推理台页面建立会话。")
                 token = secrets.token_urlsafe(32)
                 s.tokens[token] = ("ui", now + 8 * 3600)
