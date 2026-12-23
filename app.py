@@ -34,7 +34,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.34"
+VERSION = "0.1.35"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -238,6 +238,10 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(60)
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def log_message(self, fmt, *args):
         logger.debug("HTTP %s - %s", self.address_string(), fmt % args)

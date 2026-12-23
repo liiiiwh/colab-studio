@@ -2387,7 +2387,8 @@
             } else if (data instanceof ArrayBuffer) {
               targetWin.postMessage(
                 { type: "colab-preview:ws-message", frameId: msg.frameId, wsId, kind: "bin", bytes: new Uint8Array(data) },
-                "*"
+                "*",
+                [data]
               );
             } else if (data && ArrayBuffer.isView(data)) {
               targetWin.postMessage(
