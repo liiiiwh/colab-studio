@@ -20,11 +20,29 @@
       var deliveredToken = 0;
       var currentToken = 0;
 
+      var expectedStudioHost = "";
+      var allowOpenHost = false;
+      try {
+        var metaHost = document.querySelector('meta[name="colab-studio-host"]');
+        if (metaHost && metaHost.content) {
+          expectedStudioHost = String(metaHost.content || "").trim().toLowerCase();
+        }
+        var metaOpen = document.querySelector('meta[name="colab-studio-open"]');
+        if (metaOpen && metaOpen.content === "1") {
+          allowOpenHost = true;
+        }
+      } catch (e) {}
+
       var studioHostname = "";
       try {
         var lh = String(location.hostname || "").toLowerCase();
         if (lh && lh !== "null") studioHostname = lh;
       } catch (e) {}
+      if (!studioHostname && expectedStudioHost) {
+        try {
+          studioHostname = String(new URL("http://" + expectedStudioHost).hostname || "").toLowerCase();
+        } catch (e) {}
+      }
 
       function isPrivateLanHostname(h) {
         var low = String(h || "").toLowerCase();
@@ -48,8 +66,16 @@
         } catch (e) {}
         try {
           var u = new URL(origin);
-          if ((u.protocol === "http:" || u.protocol === "https:") && isPrivateLanHostname(u.hostname)) {
-            return true;
+          if (u.protocol === "http:" || u.protocol === "https:") {
+            if (allowOpenHost) return true;
+            if (isPrivateLanHostname(u.hostname)) return true;
+            if (expectedStudioHost) {
+              var expHostname = "";
+              try { expHostname = String(new URL("http://" + expectedStudioHost).hostname || "").toLowerCase(); } catch (e) {}
+              if (u.host.toLowerCase() === expectedStudioHost || (expHostname && u.hostname.toLowerCase() === expHostname)) {
+                return true;
+              }
+            }
           }
         } catch (e) {}
         return false;

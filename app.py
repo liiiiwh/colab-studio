@@ -34,7 +34,7 @@ from jobs import Jobs
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.1.36"
+VERSION = "0.1.37"
 ROOT = Path(__file__).resolve().parent
 _STUDIO_HOME = os.environ.get("COLAB_STUDIO_HOME", "").strip()
 _BASE_DIR = Path(_STUDIO_HOME).expanduser().resolve() if _STUDIO_HOME else ROOT.parent
@@ -138,6 +138,26 @@ def _split_host_port(raw_host: str) -> tuple[str | None, int | None]:
     if not hostname or not port_s.isdigit():
         return None, None
     return hostname, int(port_s)
+
+
+_VALID_HOST_RE = re.compile(
+    r"^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?)(?::(\d{1,5}))?$"
+)
+
+
+def _is_valid_host_header(raw_host: str) -> bool:
+    """Validate syntactically safe HTTP Host header (hostname / IPv4 / [IPv6], optional :port)."""
+    raw = str(raw_host or "").strip()
+    if not raw or len(raw) > 260:
+        return False
+    m = _VALID_HOST_RE.fullmatch(raw)
+    if not m:
+        return False
+    if m.group(1) is not None:
+        port = int(m.group(1))
+        if port < 1 or port > 65535:
+            return False
+    return True
 
 
 def _is_lan_host(raw_host: str, expected_port: int) -> bool:
@@ -678,18 +698,49 @@ class Handler(BaseHTTPRequestHandler):
             )
             return self.send(200, sandbox_path.read_bytes(), "text/html", csp=cross_csp)
 
-        is_lan_host_req = False
+        is_external_host_req = False
         if req_hosts == [loopback_host]:
             host = loopback_host
-        elif allow_lan and isinstance(req_hosts, list) and len(req_hosts) == 1 and _is_lan_host(req_hosts[0], s.server_port):
-            host = req_hosts[0]
-            is_lan_host_req = True
+        elif allow_lan and isinstance(req_hosts, list) and len(req_hosts) == 1 and _is_valid_host_header(req_hosts[0]):
+            host = req_hosts[0].strip()
+            is_external_host_req = True
         else:
             raise Problem(400, "请使用启动时显示的本机或局域网地址。")
-        if self.headers.get("Origin") not in (None, "http://" + host):
-            raise Problem(403, "只接受同源请求。")
 
-        is_local_client = (not is_lan_host_req) and _is_loopback_client(getattr(self, "client_address", None))
+        raw_xfh = str(self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        forwarded_host = raw_xfh if (allow_lan and raw_xfh and _is_valid_host_header(raw_xfh)) else ""
+        effective_host = forwarded_host or host
+        origin_hdr = self.headers.get("Origin")
+        sfs = self.headers.get("Sec-Fetch-Site")
+        allowed_origin_hosts = {host}
+        if forwarded_host:
+            allowed_origin_hosts.add(forwarded_host)
+        allowed_origins = {None}
+        for oh in allowed_origin_hosts:
+            allowed_origins.add("http://" + oh)
+            if allow_lan:
+                allowed_origins.add("https://" + oh)
+        origin_valid_http = False
+        origin_host_only = ""
+        if isinstance(origin_hdr, str) and origin_hdr:
+            try:
+                ou = urlsplit(origin_hdr)
+                if ou.scheme in ("http", "https") and ou.netloc and _is_valid_host_header(ou.netloc) and not ou.path and not ou.query:
+                    origin_valid_http = True
+                    origin_host_only = ou.netloc
+            except Exception:
+                origin_valid_http = False
+        # When bound to 0.0.0.0 (allow_lan), also accept valid http(s) Origin from reverse-proxy / tunnel
+        # setups that rewrite Host to 127.0.0.1 without X-Forwarded-Host, as long as not cross-site.
+        if origin_hdr not in allowed_origins:
+            if not (allow_lan and origin_valid_http and sfs != "cross-site"):
+                raise Problem(403, "只接受同源请求。")
+            if origin_host_only and not forwarded_host:
+                effective_host = origin_host_only
+        xfp = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        req_scheme = "https" if (allow_lan and (xfp == "https" or (origin_hdr and origin_hdr.startswith("https://")))) else "http"
+
+        is_local_client = (not is_external_host_req) and (not forwarded_host) and (not (origin_host_only and origin_host_only != loopback_host)) and _is_loopback_client(getattr(self, "client_address", None))
         auth_enabled = bool(getattr(s, "auth_enabled", False))
 
         assets = {
@@ -703,8 +754,11 @@ class Handler(BaseHTTPRequestHandler):
             if not asset_path.is_file():
                 raise Problem(404, "前端静态资源缺失。")
             if path == "/":
-                page_csp = CSP.replace("connect-src 'self'", f"connect-src 'self' ws://{host}")
-                if not is_lan_host_req:
+                if allow_lan:
+                    page_csp = CSP.replace("connect-src 'self'", "connect-src 'self' ws: wss:")
+                else:
+                    page_csp = CSP.replace("connect-src 'self'", f"connect-src 'self' ws://{host}")
+                if not is_external_host_req and not forwarded_host:
                     page_csp = page_csp.replace("frame-src 'self'", f"frame-src 'self' http://{preview_host}")
             else:
                 page_csp = CSP
@@ -717,7 +771,13 @@ class Handler(BaseHTTPRequestHandler):
             sandbox_path = ROOT / "web" / "preview-sandbox.html"
             if not sandbox_path.is_file():
                 raise Problem(404, "预览沙箱页面缺失。")
-            return self.send(200, sandbox_path.read_bytes(), "text/html", csp=PREVIEW_SANDBOX_CSP)
+            raw_html = sandbox_path.read_text(encoding="utf-8")
+            extra_metas = [f'<meta name="colab-studio-host" content="{effective_host}">']
+            if allow_lan:
+                extra_metas.append('<meta name="colab-studio-open" content="1">')
+            if "<head>" in raw_html:
+                raw_html = raw_html.replace("<head>", "<head>\n  " + "\n  ".join(extra_metas), 1)
+            return self.send(200, raw_html.encode("utf-8"), "text/html", csp=PREVIEW_SANDBOX_CSP)
 
         if method == "GET" and path == "/health":
             lan_ip = getattr(s, "lan_ip", None)
@@ -752,12 +812,13 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/ui-session" and method == "POST":
                 if auth_enabled and not is_local_client:
-                    raise Problem(403, "局域网访问请输入本机 API 密钥解锁。")
-                origin_ok = self.headers.get("Origin") == "http://" + host
-                sfs = self.headers.get("Sec-Fetch-Site")
-                # Browsers omit Sec-Fetch-Site on non-HTTPS LAN origins per W3C Fetch Metadata spec,
-                # while still sending exact same-origin Origin on POST requests.
-                sfs_ok = (sfs == "same-origin") or (is_lan_host_req and sfs is None)
+                    raise Problem(403, "局域网或公网访问请输入本机 API 密钥解锁。")
+                origin_ok = origin_hdr is not None and (
+                    origin_hdr in allowed_origins or (allow_lan and origin_valid_http)
+                )
+                # Browsers omit Sec-Fetch-Site on non-HTTPS LAN/tunnel origins per W3C Fetch Metadata spec,
+                # while still sending Origin on POST requests.
+                sfs_ok = (sfs == "same-origin") or (allow_lan and sfs is None)
                 if not origin_ok or not sfs_ok:
                     raise Problem(403, "仅允许同源推理台页面建立会话。")
                 token = secrets.token_urlsafe(32)
@@ -1182,7 +1243,7 @@ class Handler(BaseHTTPRequestHandler):
             live = query.get("live", ["0"])[0] in ("1", "true", "yes")
             adopt = query.get("adopt", ["1"])[0] not in ("0", "false", "no")
             rt_res = s.jobs.runtime_status(live=live, adopt=adopt)
-            studio_origin = f"http://{host}"
+            studio_origin = f"{req_scheme}://{effective_host}"
             rt_res["studio_origin"] = studio_origin
             rt_res["key_file"] = str(KEY)
             rt_res["openai_base_url"] = f"{studio_origin}/v1"
@@ -1409,7 +1470,7 @@ class Handler(BaseHTTPRequestHandler):
             nb_id, sub = nb_match.group(1), nb_match.group(2)
             if sub is None:
                 if method == "GET":
-                    studio_origin = f"http://{host}"
+                    studio_origin = f"{req_scheme}://{effective_host}"
                     nb_q = quote(nb_id, safe="")
                     return self.send(
                         200,

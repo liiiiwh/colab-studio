@@ -1867,15 +1867,58 @@ class AppHttpIntegrationTests(unittest.TestCase):
             self.assertEqual(st_rt_nokey, 200)
             self.assertEqual(json.loads(raw_rt_nokey)["studio_origin"], f"http://{lan_host}")
 
-            # Page "/" on LAN Host includes ws://<lan_host> in CSP connect-src
+            # Page "/" on 0.0.0.0 includes ws: wss: in CSP connect-src (works for LAN & public HTTPS tunnels)
             st_idx, hdr_idx, _ = self._req("/", headers={"Host": lan_host})
             self.assertEqual(st_idx, 200)
-            self.assertIn(f"ws://{lan_host}", hdr_idx.get("Content-Security-Policy", ""))
+            self.assertIn("connect-src 'self' ws: wss:", hdr_idx.get("Content-Security-Policy", ""))
 
-            # DNS rebinding / public hosts / wrong ports / localhost on non-sandbox MUST still be rejected with 400
-            for bad_host in (f"evil.example.com:{port}", f"8.8.8.8:{port}", "192.168.1.25:9999", f"localhost:{port}"):
+            # Public tunnel hosts (Cloudflare Tunnel, ngrok, custom domains, public IPs, Host-rewriting proxies)
+            # MUST all be accepted when bound to 0.0.0.0!
+            for pub_host in ("my-studio.trycloudflare.com", "studio.example.com:8443", "203.0.113.10:8870", f"localhost:{port}"):
+                st_pub, _, raw_pub = self._req("/health", headers={"Host": pub_host})
+                self.assertEqual(st_pub, 200, f"Public tunnel Host {pub_host} must succeed on 0.0.0.0")
+                st_sbx, _, raw_sbx = self._req("/preview-sandbox", headers={"Host": pub_host})
+                self.assertEqual(st_sbx, 200)
+                if pub_host != f"localhost:{port}":
+                    self.assertIn(f'content="{pub_host}"'.encode(), raw_sbx)
+                    self.assertIn(b'name="colab-studio-open" content="1"', raw_sbx)
+
+            # HTTPS public tunnel: Origin https://<tunnel> + X-Forwarded-Proto: https unlocks UI & sets https studio_origin
+            tunnel_host = "my-studio.trycloudflare.com"
+            st_tui, _, raw_tui = self._req(
+                "/api/ui-session",
+                method="POST",
+                headers={
+                    "Host": tunnel_host,
+                    "Origin": f"https://{tunnel_host}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            self.assertEqual(st_tui, 200, raw_tui.decode(errors="ignore"))
+            self.assertTrue(json.loads(raw_tui).get("session"))
+            st_trt, _, raw_trt = self._req(
+                "/api/runtime",
+                headers={"Host": tunnel_host, "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(st_trt, 200)
+            self.assertEqual(json.loads(raw_trt)["studio_origin"], f"https://{tunnel_host}")
+
+            # Host-rewriting proxy (Host: 127.0.0.1:<port>, Origin: https://abc.cpolar.top) also succeeds on 0.0.0.0
+            st_rw, _, raw_rw = self._req(
+                "/api/ui-session",
+                method="POST",
+                headers={
+                    "Origin": "https://abc.cpolar.top",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+            self.assertEqual(st_rw, 200, raw_rw.decode(errors="ignore"))
+
+            # Syntactically malformed / header-injection Host values MUST still be rejected with 400
+            for bad_host in ("evil.com; script-src *", "bad host", "evil.com:99999", "evil.com/path"):
                 st_bad, _, _ = self._req("/health", headers={"Host": bad_host})
-                self.assertEqual(st_bad, 400, f"Bad Host {bad_host} must be rejected")
+                self.assertEqual(st_bad, 400, f"Malformed Host {bad_host} must be rejected")
 
             # Desktop opener (/ui/open) stays loopback-only even when auth_enabled=False
             st_open, _, _ = self._req(

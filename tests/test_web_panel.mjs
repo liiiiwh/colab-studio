@@ -7116,22 +7116,35 @@ test("Slice 57: LAN browser requires API key unlock via #key-form, skips auto-un
   h.app.destroy();
 });
 
-test("Slice 58: preview-sandbox trusts private LAN host origins even inside opaque sandbox='allow-scripts' iframe", async () => {
+test("Slice 58: preview-sandbox trusts private LAN host origins and configured public tunnel origins under sandbox='allow-scripts'", async () => {
   const sandboxHtml = fs.readFileSync(path.join(ROOT, "web", "preview-sandbox.html"), "utf8");
   const m = sandboxHtml.match(/function isPrivateLanHostname[\s\S]*?function isTrustedStudioOrigin[\s\S]*?\n      \}/);
   assert.ok(m, "expected isTrustedStudioOrigin helper in preview-sandbox.html");
-  const checker = new Function(
-    "location",
-    `${m[0]}\nreturn { isTrustedStudioOrigin };`
-  )({ origin: "null", hostname: "" });
-  assert.equal(checker.isTrustedStudioOrigin("http://127.0.0.1:8870"), true);
-  assert.equal(checker.isTrustedStudioOrigin("http://172.20.10.3:8870"), true);
-  assert.equal(checker.isTrustedStudioOrigin("http://192.168.3.120:8870"), true);
-  assert.equal(checker.isTrustedStudioOrigin("http://10.0.0.5:8870"), true);
-  assert.equal(checker.isTrustedStudioOrigin("http://100.88.1.2:8870"), true);
-  assert.equal(checker.isTrustedStudioOrigin("https://macbook.local:8870"), true);
-  assert.equal(checker.isTrustedStudioOrigin("https://evil.example.com"), false);
-  assert.equal(checker.isTrustedStudioOrigin("http://8.8.8.8:8870"), false);
+  const makeChecker = (expectedStudioHost = "", allowOpenHost = false) =>
+    new Function(
+      "location",
+      "expectedStudioHost",
+      "allowOpenHost",
+      `${m[0]}\nreturn { isTrustedStudioOrigin };`
+    )({ origin: "null", hostname: "" }, expectedStudioHost, allowOpenHost);
+
+  const lanChecker = makeChecker("", false);
+  assert.equal(lanChecker.isTrustedStudioOrigin("http://127.0.0.1:8870"), true);
+  assert.equal(lanChecker.isTrustedStudioOrigin("http://172.20.10.3:8870"), true);
+  assert.equal(lanChecker.isTrustedStudioOrigin("http://192.168.3.120:8870"), true);
+  assert.equal(lanChecker.isTrustedStudioOrigin("http://10.0.0.5:8870"), true);
+  assert.equal(lanChecker.isTrustedStudioOrigin("http://100.88.1.2:8870"), true);
+  assert.equal(lanChecker.isTrustedStudioOrigin("https://macbook.local:8870"), true);
+  assert.equal(lanChecker.isTrustedStudioOrigin("https://evil.example.com"), false);
+  assert.equal(lanChecker.isTrustedStudioOrigin("http://8.8.8.8:8870"), false);
+
+  const tunnelChecker = makeChecker("my-studio.trycloudflare.com", false);
+  assert.equal(tunnelChecker.isTrustedStudioOrigin("https://my-studio.trycloudflare.com"), true);
+  assert.equal(tunnelChecker.isTrustedStudioOrigin("https://evil.example.com"), false);
+
+  const openChecker = makeChecker("my-studio.trycloudflare.com", true);
+  assert.equal(openChecker.isTrustedStudioOrigin("https://any-tunnel.example.com"), true);
+  assert.equal(openChecker.isTrustedStudioOrigin("javascript:alert(1)"), false);
 });
 
 test("Slice 59: preview-sandbox injects mobile viewport meta into stage documents lacking one", async () => {
